@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from src.utils.danmaku.p_fields import normalize_p_attr
+from src.utils.misc.common import clean_xml_string
 
 
 def generate_xml_from_comments(
@@ -42,4 +43,5 @@ def generate_xml_from_comments(
             p_attr = ','.join(fields)
         d = ET.SubElement(root, 'd', p=p_attr)
         d.text = comment.get('m', '')
-    return ET.tostring(root, encoding='unicode', xml_declaration=True)
+    # 标签由本函数生成，动态文本和属性已由 ET 转义；统一在落盘前剔除 XML 禁止的码点。
+    return clean_xml_string(ET.tostring(root, encoding='unicode', xml_declaration=True))
