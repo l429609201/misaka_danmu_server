@@ -15,8 +15,9 @@ from src.services.ai_service import AIService
 from src.services.config_service import ConfigService
 from src.services.metadata_service import MetadataService
 from src.services.scraper_manager import ScraperManager
-from src.services.service_container import get_database_service
+from src.services.service_container import get_database_service, get_scheduler_manager
 from src.services.task_manager import TaskManager
+from src.workflows.scheduled_tasks import ScheduledTaskWorkflow
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +25,9 @@ logger = logging.getLogger(__name__)
 async def update_metadata_provider_config(
     metadata_service: MetadataService, provider: str, payload: dict[str, Any],
 ) -> Any:
-    """先保存并重载源配置，再独立同步配置驱动的私人订阅。"""
+    """先保存并重载源配置，再独立同步配置驱动的私人订阅与调度任务。"""
+    # why：updateProviderConfig 会 pop 部分字段，副作用判断需基于原始 payload。
+    original = dict(payload)
     result = await metadata_service.updateProviderConfig(provider, payload)
     source = metadata_service.sources.get(provider)
     if source is not None and hasattr(source, "sync_config_subscriptions"):
@@ -32,7 +35,31 @@ async def update_metadata_provider_config(
             await source.sync_config_subscriptions()
         except Exception as exc:
             logger.error("元数据源 '%s' 同步订阅目标失败: %s", provider, exc, exc_info=True)
+    if source is not None and getattr(source, "config_schedules", None):
+        await _sync_config_schedules(metadata_service, provider, source.config_schedules, original)
     return result
+
+
+async def _sync_config_schedules(
+    metadata_service: MetadataService, provider: str,
+    schedules: list[dict[str, str]], payload: dict[str, Any],
+) -> None:
+    """按源类声明的「开关 + cron」维护调度任务；失败不影响配置保存。"""
+    touched = [s for s in schedules if s["enabledKey"] in payload or s["cronKey"] in payload]
+    if not touched:
+        return
+    # why：以落库后的配置为准，避免只改 cron 时误用缺省开关。
+    config = await metadata_service.getProviderConfig(provider)
+    workflow = ScheduledTaskWorkflow(get_scheduler_manager(), get_database_service())
+    for schedule in touched:
+        try:
+            enabled = str(config.get(schedule["enabledKey"], "false")).lower() == "true"
+            await workflow.sync_config_schedule(
+                schedule["jobType"], schedule["name"], enabled,
+                str(config.get(schedule["cronKey"]) or ""), schedule["defaultCron"],
+            )
+        except Exception as exc:
+            logger.error("元数据源 '%s' 维护调度任务 '%s' 失败: %s", provider, schedule["jobType"], exc, exc_info=True)
 
 
 @dataclass(frozen=True)

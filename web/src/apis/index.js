@@ -527,9 +527,6 @@ export const runWebhookTasksNow = data =>
 /** ---------------------------------------------- Bangumi  ----------------------------------------------*/
 /** 获取bangumi api配置 */
 export const getBangumiConfig = () => api.get('/api/ui/config/provider/bangumi')
-/** 设置bangumi api配置 */
-export const setBangumiConfig = data =>
-  api.put('/api/ui/config/provider/bangumi', data)
 /** 查询 bangumi-data 离线索引状态（库内条数） */
 export const getBangumiDataStatus = () =>
   api.get('/api/ui/bangumi-data/status')
@@ -554,19 +551,10 @@ export const refreshOAuth = provider =>
 /** ------------------------------------------ 豆瓣、tmdb、tvdb配置、代理------------------------------------------  */
 /** 获取tmdb配置 */
 export const getTmdbConfig = () => api.get('/api/ui/config/provider/tmdb')
-/** 设置tmdb配置 */
-export const setTmdbConfig = data =>
-  api.put('/api/ui/config/provider/tmdb', data)
 /** 获取豆瓣配置 */
 export const getDoubanConfig = () => api.get('/api/ui/config/provider/douban')
-/** 设置豆瓣配置 */
-export const setDoubanConfig = data =>
-  api.put('/api/ui/config/provider/douban', data)
 /** 获取tvdb配置 */
 export const getTvdbConfig = () => api.get('/api/ui/config/provider/tvdb')
-/** 设置tvdb配置 */
-export const setTvdbConfig = data =>
-  api.put('/api/ui/config/provider/tvdb', data)
 
 /** 获取代理配置 */
 export const getProxyConfig = () => api.get('/api/ui/config/proxy')

@@ -105,6 +105,11 @@ class BangumiMetadataSource(BaseMetadataSource):
     config_keys = ["bangumiClientId", "bangumiClientSecret", "bangumiToken", "authMode", "bangumiApiBaseUrl", "bangumiImageBaseUrl", "bangumiDataSyncEnabled", "bangumiDataOfflineEnabled", "bangumiDataSyncCron", "bangumiDataUrl"]
     # 需要做布尔转换的配置 key（getProviderConfig 时返回 true/false 布尔值）
     bool_config_keys = ["bangumiDataSyncEnabled", "bangumiDataOfflineEnabled"]
+    config_schedules = [{
+        "jobType": "bangumiDataSync", "name": "bangumi-data 离线索引同步",
+        "enabledKey": "bangumiDataSyncEnabled", "cronKey": "bangumiDataSyncCron",
+        "defaultCron": "0 4 * * *",
+    }]
 
     # ============ 订阅助手能力 ============
     # 注意：这里的「订阅」是【弹幕库内订阅】(自动建库追更)，不是 Bangumi 站内的「在看」。
