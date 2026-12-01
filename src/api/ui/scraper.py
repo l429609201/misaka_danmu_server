@@ -18,6 +18,7 @@ from src.services.service_container import get_database_service
 from src.scrapers.base import COMMON_EPISODE_BLACKLIST_REGEX
 from src._version import APP_VERSION
 from src.api.dependencies import get_scraper_manager, get_config_service
+from src.workflows.scraper_config import apply_scraper_common_config
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -331,13 +332,8 @@ async def update_scraper_config(
         # 移除不需要持久化的虚拟字段（二维码登录组件、认证模式切换仅用于前端渲染）
         payload.pop('biliQrcodeLogin', None)
 
-        # 1. 单独处理 useProxy 字段,它更新的是 scrapers 表
-        if 'useProxy' in payload:
-            use_proxy = payload.pop('useProxy')
-            db = get_database_service()
-            async with db.transaction():
-                # 代理配置属于写操作，使用服务已注册的 CRUD 仓储而非只读查询仓储。
-                await db.scraper_crud.update_proxy(providerName, use_proxy)
+        # 1. useProxy 写 scrapers 表，由通用配置写入统一处理（见步骤 3）
+        use_proxy = payload.pop('useProxy', None)
 
         # 2. 处理其他配置字段,它们更新的是 config 表
         # 注意: scraper 类中定义的是 configurable_fields,不是 config_fields
@@ -370,14 +366,14 @@ async def update_scraper_config(
                         # 先转换为标准 boolean，再转为 'true'/'false' 字符串
                         bool_value = bool(value) if not isinstance(value, str) else value.lower() in ('true', '1', 'yes', 'on')
                         value = 'true' if bool_value else 'false'
-                        await config_service.set(field_key, value)
+                    await config_service.set(field_key, value)
                 elif field_key in payload:
                     value = payload[field_key]
                     if field_type == "boolean":
                         # 先转换为标准 boolean，再转为 'true'/'false' 字符串
                         bool_value = bool(value) if not isinstance(value, str) else value.lower() in ('true', '1', 'yes', 'on')
                         value = 'true' if bool_value else 'false'
-                        await config_service.set(field_key, value)
+                    await config_service.set(field_key, value)
             elif field_key in payload:
                 value = payload[field_key]
                 # 布尔类型转换为字符串存储
@@ -385,57 +381,24 @@ async def update_scraper_config(
                     # 先转换为标准 boolean，再转为 'true'/'false' 字符串
                     bool_value = bool(value) if not isinstance(value, str) else value.lower() in ('true', '1', 'yes', 'on')
                     value = 'true' if bool_value else 'false'
-                    await config_service.set(field_key, value)
+                await config_service.set(field_key, value)
 
-        # 3. 处理分集黑名单字段(动态字段,每个源都有)
-        # 前端发送驼峰命名: gamerEpisodeBlacklistRegex
-        # 数据库存储下划线命名: gamer_episode_blacklist_regex
-        blacklist_key_camel = f"{providerName}EpisodeBlacklistRegex"
-        blacklist_key_db = f"{providerName}_episode_blacklist_regex"
-        if blacklist_key_camel in payload:
-            await config_service.set(blacklist_key_db, payload[blacklist_key_camel])
-
-        # 4. 处理"记录原始响应"字段(动态字段,每个源都有)
-        # 前端发送驼峰命名: scraperGamerLogResponses
-        # 数据库存储下划线命名: scraper_gamer_log_responses
+        # 3. 每个源都有的通用字段，与外部控制 API 共用同一套归一化和写入逻辑
+        # 前端 key 映射：{p}EpisodeBlacklistRegex、scraper{P}LogResponses 为驼峰，
+        # 其余与 DB key 一致
         provider_name_capitalized = providerName[0].upper() + providerName[1:]
-        log_responses_key_camel = f"scraper{provider_name_capitalized}LogResponses"
-        log_responses_key_db = f"scraper_{providerName}_log_responses"
-        if log_responses_key_camel in payload:
-            # 转换布尔值为字符串存储
-            value = payload[log_responses_key_camel]
-            await config_service.set(log_responses_key_db, str(value).lower())
-            logger.info(f"[{providerName}] 记录原始响应设置已更新: {log_responses_key_db} = {str(value).lower()}")
-        else:
-            logger.warning(f"[{providerName}] payload 中未找到 '{log_responses_key_camel}' 字段，记录原始响应设置未更新。payload keys: {list(payload.keys())}")
+        await apply_scraper_common_config(
+            providerName,
+            config_service,
+            use_proxy=use_proxy,
+            episode_blacklist_regex=payload.get(f"{providerName}EpisodeBlacklistRegex"),
+            log_raw_responses=payload.get(f"scraper{provider_name_capitalized}LogResponses"),
+            search_timeout=payload.get(f"scraper_{providerName}_search_timeout"),
+            enrich_enabled=payload.get(f"scraper_{providerName}_enrich_enabled"),
+            enrich_fields=payload.get(f"scraper_{providerName}_enrich_fields"),
+        )
 
-        # 5. 处理"搜索超时"字段(动态字段,每个源都有)
-        # why：前端发送的 key 与 DB key 一致；范围与 scraper_manager 注入时的 clamp 保持一致(5-100)
-        timeout_key = f"scraper_{providerName}_search_timeout"
-        if timeout_key in payload:
-            try:
-                timeout_val = max(5, min(100, int(payload[timeout_key])))
-            except (ValueError, TypeError):
-                timeout_val = 30
-            await config_service.set(timeout_key, str(timeout_val))
-            logger.info(f"[{providerName}] 搜索超时设置已更新: {timeout_key} = {timeout_val}")
-
-        # 6. 处理"信息增强"字段(动态字段,每个源都有)
-        # 前端发送的 key 与 DB key 一致，开关值统一存为 'true'/'false' 字符串
-        enrich_enabled_key = f"scraper_{providerName}_enrich_enabled"
-        if enrich_enabled_key in payload:
-            raw = payload[enrich_enabled_key]
-            bool_value = raw.lower() in ('true', '1', 'yes', 'on') if isinstance(raw, str) else bool(raw)
-            await config_service.set(enrich_enabled_key, 'true' if bool_value else 'false')
-            logger.info(f"[{providerName}] 信息增强开关已更新: {enrich_enabled_key} = {bool_value}")
-
-        enrich_fields_key = f"scraper_{providerName}_enrich_fields"
-        if enrich_fields_key in payload:
-            fields_val = payload[enrich_fields_key] or ""
-            await config_service.set(enrich_fields_key, str(fields_val).strip())
-            logger.info(f"[{providerName}] 信息增强字段已更新: {enrich_fields_key} = '{fields_val}'")
-
-        # 6. 重新加载该搜索源
+        # 4. 重新加载该搜索源
         await manager.reload_scraper(providerName)
         logger.info(f"用户 '{current_user.username}' 更新了搜索源 '{providerName}' 的配置,已重新加载。")
         return

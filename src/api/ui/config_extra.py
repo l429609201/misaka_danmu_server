@@ -671,10 +671,9 @@ async def update_config_item(
     config_key: str,
     payload: Dict[str, Any],  # 修正：允许任意类型的值,避免前端传递undefined时报错
     current_user: User = Depends(get_current_user),
-    db: DatabaseService = Depends(get_database_service),
     config_service: ConfigService = Depends(get_config_service)
 ):
-    """更新数据库中单个配置项的值。"""
+    """校验单项配置后，由配置服务统一写入并失效缓存。"""
     value = payload.get("value")
     if value is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing 'value' in request body")
@@ -688,12 +687,7 @@ async def update_config_item(
         if not 1 <= expire_minutes <= 30 * 24 * 60:
             raise HTTPException(status_code=400, detail="JWT 有效期必须在 1～43200 分钟之间")
 
-    # 确保value是字符串类型
-    value_str = str(value) if value is not None else ""
-
-    async with db.transaction():
-        await db.config.upsert(config_key, value_str)
-    config_service.invalidate(config_key)
+    await config_service.set(config_key, str(value))
 
     logger.info(f"用户 '{current_user.username}' 更新了配置项 '{config_key}'。")
 

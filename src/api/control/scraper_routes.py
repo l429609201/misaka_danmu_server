@@ -13,6 +13,7 @@ from src.services.service_container import get_database_service
 from src.services.config_service import ConfigService
 from src.services.scraper_manager import ScraperManager
 from src.schemas.control import ControlActionResponse, ScraperConfigItem, ScraperConfigUpdate
+from src.workflows.scraper_config import apply_scraper_common_config
 from .dependencies import get_scraper_manager, get_config_service
 
 logger = logging.getLogger(__name__)
@@ -94,7 +95,7 @@ async def update_scraper_config(
     - **useProxy**: 是否启用代理
     - **episodeBlacklistRegex**: 分集标题正则黑名单
     - **logRawResponses**: 是否记录原始响应到日志文件
-    - **searchTimeout**: 搜索超时时间(秒), 范围 1-120
+    - **searchTimeout**: 搜索超时时间(秒), 范围 5-100，超出会被截断到边界值
     - **enrichEnabled**: 搜索时是否拉取补齐缺失字段（如简介、海报等）
     - **enrichFields**: 增强字段列表，逗号分隔；留空则继承全局配置。
     """
@@ -107,46 +108,23 @@ async def update_scraper_config(
     if provider not in manager.scrapers:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"弹幕源 '{provider}' 数据库有记录但未加载，可能源文件已被移除。")
 
-    updated_fields = []
-
-    # 更新代理设置（写 scrapers 表）
-    if payload.useProxy is not None:
-        async with db.transaction():
-            await db.scraper.update_proxy(provider, payload.useProxy)
-        updated_fields.append(f"useProxy={payload.useProxy}")
-
-    # 更新分集黑名单（写 config 表）
-    if payload.episodeBlacklistRegex is not None:
-        key = f"{provider}_episode_blacklist_regex"
-        await config_service.set(key, payload.episodeBlacklistRegex)
-        updated_fields.append(f"episodeBlacklistRegex='{payload.episodeBlacklistRegex}'")
-
-    # 更新日志开关（写 config 表）
-    if payload.logRawResponses is not None:
-        key = f"scraper_{provider}_log_responses"
-        await config_service.set(key, str(payload.logRawResponses).lower())
-        updated_fields.append(f"logRawResponses={payload.logRawResponses}")
-
-    # 更新搜索超时（写 config 表）
-    if payload.searchTimeout is not None:
-        key = f"scraper_{provider}_search_timeout"
-        await config_service.set(key, str(payload.searchTimeout))
-        updated_fields.append(f"searchTimeout={payload.searchTimeout}")
-
-    # 更新信息增强开关（写 config 表）
-    if payload.enrichEnabled is not None:
-        key = f"scraper_{provider}_enrich_enabled"
-        await config_service.set(key, str(payload.enrichEnabled).lower())
-        updated_fields.append(f"enrichEnabled={payload.enrichEnabled}")
-
-    # 更新信息增强字段列表（写 config 表）
-    if payload.enrichFields is not None:
-        key = f"scraper_{provider}_enrich_fields"
-        await config_service.set(key, payload.enrichFields)
-        updated_fields.append(f"enrichFields='{payload.enrichFields}'")
+    # 与 UI 接口共用同一套归一化和写入逻辑
+    updated_fields = await apply_scraper_common_config(
+        provider,
+        config_service,
+        use_proxy=payload.useProxy,
+        episode_blacklist_regex=payload.episodeBlacklistRegex,
+        log_raw_responses=payload.logRawResponses,
+        search_timeout=payload.searchTimeout,
+        enrich_enabled=payload.enrichEnabled,
+        enrich_fields=payload.enrichFields,
+    )
 
     if not updated_fields:
         return {"message": "未提供任何需要更新的字段。"}
+
+    # 与 UI 接口一致：配置变更后重新加载该源，使新配置立即生效
+    await manager.reload_scraper(provider)
 
     logger.info(f"外部API更新了弹幕源 '{provider}' 的配置: {', '.join(updated_fields)}")
     return {"message": f"弹幕源 '{provider}' 配置已更新: {', '.join(updated_fields)}"}

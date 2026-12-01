@@ -4,9 +4,10 @@
 import logging
 from typing import Dict, Any, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from src.api.auth import get_current_user
 from src.notification.subscription_matcher import ScopeKey, SubscriptionMatcher
 from src.notification.template_resolver import TemplateResolver
 from src.services.service_container import get_database_service
@@ -26,7 +27,9 @@ _PREVIEW_IMAGE_URL = (
     "%3EPoster Preview%3C/text%3E%3C/svg%3E"
 )
 
-router = APIRouter(prefix="/api/ui/notification/templates", tags=["notification_templates"])
+# 此路由器独立挂载，不能依赖其他 UI 路由器提供认证。
+router = APIRouter(prefix="/api/ui/notification/templates", tags=["notification_templates"],
+                   dependencies=[Depends(get_current_user)])
 
 
 class TemplateUpdateRequest(BaseModel):
