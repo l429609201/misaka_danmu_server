@@ -4,6 +4,7 @@ import asyncio
 import json as _json
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, ValidationError, model_validator
@@ -636,24 +637,29 @@ class BangumiMetadataSource(BaseMetadataSource):
             5: "dropped",
         }
 
-        # 检查 OAuth 授权（必须有 access_token 才能调 /v0/users/-/collections）
-        auth_info = await get_oauth_service().credentials("bangumi", user.id, auto_refresh=False)
-        if not (auth_info and auth_info.get("accessToken")):
-            self.logger.debug("Bangumi: 未授权，跳过 get_user_watching_collection")
-            return {}
-
         result: Dict[str, Dict[str, Any]] = {}
         try:
             async with await self._create_client(user) as client:
-                # subject_type=2 表示动画；不传 type 则返回全部状态
-                # /v0/users/-/collections 是私有接口，必须带 Authorization
+                # 同一客户端确定身份并读取收藏，兼容个人令牌和 OAuth，避免串用账户。
+                if not client.headers.get("Authorization"):
+                    return {}
+                profile = await client.get("/v0/me")
+                if profile.status_code != 200:
+                    self.logger.warning("Bangumi 无法确认收藏所属账号：/v0/me status=%s", profile.status_code)
+                    return {}
+                username = (profile.json() or {}).get("username")
+                if not isinstance(username, str) or not username.strip() or username in (".", ".."):
+                    self.logger.warning("Bangumi 账号响应缺少有效 username，已跳过收藏同步")
+                    return {}
+                collections_path = f"/v0/users/{quote(username, safe='')}/collections"
+                # subject_type=2 表示动画；不传 type 则保留全部收藏状态。
                 offset = 0
                 limit = 50  # API 默认 30，最大 50
                 page_count = 0
                 MAX_PAGES = 20  # 安全上限：最多 1000 条收藏，避免循环失控
                 while page_count < MAX_PAGES:
                     resp = await client.get(
-                        "/v0/users/-/collections",
+                        collections_path,
                         params={"subject_type": 2, "limit": limit, "offset": offset},
                     )
                     if resp.status_code != 200:
