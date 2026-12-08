@@ -1,8 +1,8 @@
 @font-face {
   font-family: "iconfont"; /* Project id 4997004 */
-  src: url('iconfont.woff2?t=1793800466642') format('woff2'),
-       url('iconfont.woff?t=1793800466642') format('woff'),
-       url('iconfont.ttf?t=1793800466642') format('truetype');
+  src: url('//at.alicdn.com/t/c/font_4997004_ck9waaejm3.woff2?t=1796743040392') format('woff2'),
+       url('//at.alicdn.com/t/c/font_4997004_ck9waaejm3.woff?t=1796743040392') format('woff'),
+       url('//at.alicdn.com/t/c/font_4997004_ck9waaejm3.ttf?t=1796743040392') format('truetype');
 }
 
 .iconfont {
@@ -11,6 +11,10 @@
   font-style: normal;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+.icon-wangluodaili:before {
+  content: "\e645";
 }
 
 .icon-sousuojieguo:before {
