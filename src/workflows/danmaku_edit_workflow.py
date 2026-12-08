@@ -7,15 +7,16 @@
 
 import logging
 from collections import defaultdict
+from math import isfinite
 from typing import Optional, Dict, Any, List
 
 from src.services.service_container import get_database_service
 from src.services.file_storage_service import get_file_storage_service
 from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
-from src.utils.danmaku import generate_xml_from_comments
+from src.utils.danmaku.timing import scale_timestamp
 # 编辑业务状态归入现有编排模块，不再保留独立文件管理辅助入口。
 from src.workflows.danmaku_edit_operations import (
-    DanmakuEditWriteContext, shift_comments,
+    DanmakuEditWriteContext, retime_xml,
     split_episode_danmaku, merge_episodes_danmaku,
 )
 
@@ -184,22 +185,37 @@ class DanmakuEditWorkflow:
 
         return {"total": total, "comments": result_comments, "page": page, "pageSize": page_size}
 
-    async def apply_time_offset(self, episode_id: int, offset_seconds: float) -> Dict[str, Any]:
-        """独立提交单集偏移，文件写入或提交失败时恢复原内容。"""
+    async def apply_time_offset(
+        self, episode_id: int, offset_seconds: Optional[float] = None, *, mode: str = 'fixed',
+        source_duration: Optional[float] = None, target_duration: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """独立提交单集校时，两种模式复用防共享覆盖和事务补偿流程。"""
         ctx = DanmakuEditWriteContext()
         try:
+            if mode == 'fixed' and offset_seconds is not None and isfinite(offset_seconds):
+                def transform(seconds: float) -> float:
+                    return max(0.0, seconds + offset_seconds)
+            elif mode == 'scale' and source_duration is not None and target_duration is not None:
+                def transform(seconds: float) -> float:
+                    value = scale_timestamp(seconds, source_duration, target_duration)
+                    # 单集详情按分钟展开直方图，拒绝写入会导致海量空桶的异常时间。
+                    if value > 7 * 24 * 3600:
+                        raise ValueError('比例校时后的单集时间不能超过 7 天')
+                    return value
+                transform(0.0)  # 空弹幕也不能绕过时长校验。
+            else:
+                raise ValueError('无效的校时参数')
             async with ctx.transaction():
                 episode = await ctx.db.episode.get_by_id_with_relations(episode_id)
                 if not episode:
                     raise ValueError("分集不存在")
-                comments = shift_comments(await ctx.read(episode), offset_seconds, clamp=True)
+                root, _ = await ctx.read_xml(episode)
+                xml, count = retime_xml(root, transform)
                 path = ctx.fs.resolve_fs_path(episode.danmakuFilePath)
-                xml = generate_xml_from_comments(comments, episode_id, episode.source.providerName)
-                # 偏移也通过写时分离回写当前分集路径，其他引用不受影响。
-                await ctx.write(path, xml, episode_id, len(comments))
-            return {"success": True, "modifiedCount": len(comments)}
+                await ctx.write(path, xml, episode_id, count)
+            return {"success": True, "modifiedCount": count}
         except Exception:
-            logger.exception("分集 %s 时间偏移失败，已尝试恢复文件", episode_id)
+            logger.exception("分集 %s 校时失败，已尝试恢复文件", episode_id)
             return {"success": False, "modifiedCount": 0}
 
     async def split_episode_danmaku(

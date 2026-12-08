@@ -54,7 +54,7 @@ async def get_danmaku_comments(
     return CommentsPageResponse(**result)
 
 
-@router.post('/danmaku/offset', response_model=TimeOffsetResponse, summary='时间偏移调整')
+@router.post('/danmaku/offset', response_model=TimeOffsetResponse, summary='分集时间校正（固定偏移或比例）')
 async def apply_time_offset(
     request: TimeOffsetRequest, current_user: Any = Depends(get_current_user),
 ) -> TimeOffsetResponse:
@@ -62,9 +62,12 @@ async def apply_time_offset(
     modified = total = 0
     workflow = DanmakuEditWorkflow()
     for episode_id in dict.fromkeys(request.episodeIds):
-        result = await workflow.apply_time_offset(episode_id, request.offsetSeconds)
+        result = await workflow.apply_time_offset(
+            episode_id, request.offsetSeconds, mode=request.mode,
+            source_duration=request.sourceDurationSeconds, target_duration=request.targetDurationSeconds,
+        )
         if not result.get('success'):
-            raise HTTPException(status_code=500, detail=f'分集 {episode_id} 偏移失败，已完成 {modified} 集')
+            raise HTTPException(status_code=500, detail=f'分集 {episode_id} 校时失败，已完成 {modified} 集')
         modified += 1
         total += result.get('modifiedCount', 0)
     return TimeOffsetResponse(success=True, modifiedCount=modified, totalComments=total)

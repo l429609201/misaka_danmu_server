@@ -26,6 +26,9 @@ src/scrapers/*
 tests/*
 tests/*
 venv/*
+!tests/test_danmaku_scale_edit.py
+!tests/test_playback_timing_rules.py
+!tests/test_playback_timing_route.py
 !tests/test_assistant_choice_timeline.py
 !tests/test_assistant_config_query_boundary.py
 !tests/test_metadata_search_cache.py

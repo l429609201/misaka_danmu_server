@@ -49,6 +49,8 @@ def get_default_configs(settings=None, ai_prompts=None):
         'externalApiDuplicateTaskThresholdHours': (3, '（外部API）重复任务提交阈值（小时）。在此时长内，不允许为同一媒体提交重复的自动导入任务。0为禁用。'),
         'webhookCustomDomain': ('', '用于拼接Webhook URL的自定义域名。'),
 
+        'danmakuTimingRules': ('[]', '类 DandanPlay 接口输出校时规则，仅影响播放响应，不改库内时间轴。'),
+
         # Telegram 搜索体验
         'telegramSearchPosterCollage': ('true', 'Telegram 搜索结果是否将各条目海报聚合为一张带序号的九宫格图先发出。'),
 
