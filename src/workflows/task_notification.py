@@ -380,6 +380,7 @@ class TaskNotificationWorkflow:
                 "unique_key": task.unique_key or "",
                 "image_url": image_url,
                 "task_parameters": params,
+                "result": getattr(task, "completion_result", {}),
                 **extra,
             })
         except Exception as e:

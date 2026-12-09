@@ -299,7 +299,10 @@ def _get_sample_variables(template_id: str, status: str) -> Dict[str, Any]:
         "webhook_source": "",
         "image_url": _PREVIEW_IMAGE_URL,
     })
-    if template_id == TemplateID.WEBHOOK:
+    # 手动入库预览使用真实事件的操作名，不沿用刷新示例。
+    if template_id == TemplateID.DANMAKU_IMPORT:
+        base_vars.update({"action_name": "导入", "trigger_name": "手动"})
+    elif template_id == TemplateID.WEBHOOK:
         base_vars.update({"action_name": "导入", "trigger_name": "Webhook", "webhook_source": "emby"})
     elif template_id == TemplateID.SCHEDULED_TASK:
         base_vars.update({"action_name": "定时任务", "task_title": "清理缓存", "image_url": ""})

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from thefuzz import fuzz
 
-from src.schemas.import_schemas import DanmakuEpisodeCreate
+from src.schemas.import_schemas import DanmakuEpisodeCreate, ImportCounts
 from src.services.config_service import get_config_service
 from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
 from src.services.service_container import get_database_service
@@ -119,6 +119,7 @@ async def save_danmaku_for_episode(
     fire_threshold: int = 1000,
     chat_server: Optional[str] = None,
     *,
+    counts: Optional[ImportCounts] = None,
     force: bool = False,
     update_fetch_time_on_skip: bool = False,
     create_episode: Optional[DanmakuEpisodeCreate] = None,
@@ -286,6 +287,9 @@ async def save_danmaku_for_episode(
             if outcome.status == "committed" and backups:
                 await wait_for_settlement(_invalidate_import_cache(episode_id))
         logger.info(f"弹幕已成功写入文件: {absolute_path} (共 {new_comment_count} 条)")
+    # 事务提交后才计入新增，覆盖写入时不能把旧弹幕重复计数。
+    if counts is not None:
+        counts.added_count += max(0, new_comment_count - old_comment_count)
     return new_comment_count
 
 

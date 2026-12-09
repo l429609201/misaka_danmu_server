@@ -1,6 +1,7 @@
 """编辑导入执行流程：协调准备、下载与业务结果。"""
 from typing import Any, Callable
 
+from src.schemas.import_schemas import ImportCounts
 from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
 from src.utils.parsing.filename_parser import format_episode_ranges
 from src.workflows.edited_import import prepare_edited_import
@@ -9,7 +10,7 @@ from src.workflows.episode_import import import_episodes_iteratively
 
 async def execute_edited_import(
     request_data: Any, progress_callback: Callable, config_service: Any,
-    manager: Any, rate_limiter: Any, title_recognition_manager: Any,
+    manager: Any, rate_limiter: Any, title_recognition_manager: Any, counts: ImportCounts | None = None,
 ) -> str:
     """执行编辑导入并返回完成文案；流控由任务入口转换为暂停。"""
     if not request_data.episodes:
@@ -24,7 +25,7 @@ async def execute_edited_import(
         scraper=scraper, rate_limiter=rate_limiter,
         progress_callback=progress_callback, episodes=episodes,
         anime_id=anime_id, source_id=source_id,
-        first_episode_comments=first_comments, config_service=config_service,
+        first_episode_comments=first_comments, config_service=config_service, counts=counts,
     )
     details = "\n".join(
         f"第{index}集: {error}" for index, error in sorted(failed_details.items())

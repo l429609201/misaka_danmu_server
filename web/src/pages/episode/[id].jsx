@@ -35,6 +35,7 @@ import {
   Typography,
 } from 'antd'
 import dayjs from 'dayjs'
+import { matchingEpisodes, parseEpisodeRanges } from './episodeRangeSelection.mjs'
 import { MyIcon } from '@/components/MyIcon'
 import {
   EditOutlined,
@@ -83,6 +84,41 @@ export const EpisodeDetail = () => {
   const [animeDetail, setAnimeDetail] = useState({})
   const [episodeList, setEpisodeList] = useState([])
   const [selectedRows, setSelectedRows] = useState([])
+  const [rangeOpen, setRangeOpen] = useState(false)
+  const [rangeText, setRangeText] = useState('')
+  const [rangeBusy, setRangeBusy] = useState(false)
+  const rangeRequest = useRef(0)
+  useEffect(() => {
+    setSelectedRows([])
+    setRangeOpen(false)
+    setRangeBusy(false)
+    return () => { rangeRequest.current++ }
+  }, [id, animeId])
+
+  const selectByRange = async () => {
+    const ranges = parseEpisodeRanges(rangeText)
+    if (ranges.some(range => !range)) return messageApi.warning(t('episodePage.rangeInvalid'))
+    const request = ++rangeRequest.current
+    setRangeBusy(true)
+    try {
+      // 仅操作当前来源，跨页按集号匹配，全部取齐后才更新已有选择。
+      let rows = episodeList
+      if (episodeList.length < pagination.total) {
+        const res = await getEpisodes({ sourceId: Number(id), page: 1, pageSize: pagination.total })
+        rows = res.data.list
+        if (!Array.isArray(rows) || rows.length < res.data.total) throw new Error('incomplete')
+      }
+      if (request !== rangeRequest.current) return
+      const matches = matchingEpisodes(rows, ranges)
+      if (!matches.length) return messageApi.warning(t('episodePage.rangeEmpty'))
+      setSelectedRows(prev => [...new Map([...prev, ...matches].map(row => [row.episodeId, row])).values()])
+      setRangeOpen(false)
+    } catch {
+      if (request === rangeRequest.current) messageApi.error(t('episodePage.fetchDetailFailed'))
+    } finally {
+      if (request === rangeRequest.current) setRangeBusy(false)
+    }
+  }
   const [sourceInfo, setSourceInfo] = useState({})
   const [pagination, setPagination] = useState({
     current: 1,
@@ -1330,6 +1366,19 @@ export const EpisodeDetail = () => {
         <div className="mb-3 text-sm text-gray-600 dark:text-gray-400">
           💡 {isMobile ? t('episodePage.selectTipMobile') : t('episodePage.selectTipDesktop')}{t('episodePage.selectTipSuffix')}
         </div>
+        {!sortMode && (
+          <Space wrap className="mb-3">
+            <Button onClick={() => { setRangeText(''); setRangeOpen(true) }}>{t('episodePage.rangeSelect')}</Button>
+            <span>{t('episodePage.rangeCount', { count: selectedRows.length })}</span>
+            {!!selectedRows.length && <Button type="link" onClick={() => setSelectedRows([])}>{t('episodePage.rangeClear')}</Button>}
+            <Modal title={t('episodePage.rangeSelect')} open={rangeOpen} confirmLoading={rangeBusy}
+              okText={t('episodePage.rangeAdd')} onOk={selectByRange} onCancel={() => { rangeRequest.current++; setRangeBusy(false); setRangeOpen(false) }}>
+              <p>{t('episodePage.rangeHint')}</p>
+              <Input aria-label={t('episodePage.rangeSelect')} placeholder="1-12, 15, 20-24" value={rangeText} maxLength={512}
+                disabled={rangeBusy} onChange={e => setRangeText(e.target.value)} onPressEnter={selectByRange} />
+            </Modal>
+          </Space>
+        )}
         {sortMode ? (
           // 排序模式下整条工具栏切换成排序栏，吸顶便于长列表随时保存
           <div

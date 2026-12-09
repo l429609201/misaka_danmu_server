@@ -49,6 +49,7 @@ class TaskStatus(str, Enum):
 
 class Task:
     def __init__(self, task_id: str, title: str, coro_factory: Callable[[Callable], Coroutine], scheduled_task_id: Optional[str] = None, unique_key: Optional[str] = None, task_type: Optional[str] = None, task_parameters: Optional[Dict] = None, queue_type: str = "download"):
+        self.completion_result: dict = {}
         self.task_id = task_id
         self.title = title
         self.coro_factory: Callable[[AsyncSession, Callable], Coroutine] = coro_factory
@@ -371,6 +372,8 @@ class TaskManager:
             paused_for_rate_limit = True
             return
         except TaskSuccess as e:
+            if e.result is not None:
+                task.completion_result = {**e.result, "duration": round(time.monotonic() - execution_started_at, 3)}
             self.logger.debug(f"捕获到 TaskSuccess 异常: {e}")
             final_message = str(e) if str(e) else "任务成功完成"
             final_message = f"{final_message}{self._format_execution_time(execution_started_at)}"

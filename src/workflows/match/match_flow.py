@@ -660,8 +660,8 @@ async def get_match_for_item(
                         score += 1000
                         logger.debug(f"  - {result.provider} - {result.title}: 类型匹配 +1000")
 
-                    # 2. 标题相似度 (0-100分)
-                    similarity = fuzz.token_set_ratio(base_title, result.title)
+                    # 2. 标题相似度 (0-100分，使用严格字符串相似度，避免 token_set_ratio 忽略额外 token)
+                    similarity = fuzz.ratio(base_title, result.title)
                     score += similarity
                     logger.debug(f"  - {result.provider} - {result.title}: 相似度{similarity} +{similarity}")
 

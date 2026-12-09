@@ -4,7 +4,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from src.rate_limiter import RateLimiter, RateLimitExceededError
-from src.schemas.import_schemas import DanmakuEpisodeCreate
+from src.schemas.import_schemas import DanmakuEpisodeCreate, ImportCounts
 from src.utils.diagnostics.error_message import extract_short_error_message
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import download_episode_comments_concurrent
@@ -19,7 +19,7 @@ async def import_episodes_iteratively(
     is_single_episode: bool = False, smart_refresh: bool = False,
     is_fallback: bool = False, fallback_type: Optional[str] = None,
     title_recognition_manager: Any = None, anime_title: Optional[str] = None,
-    only_missing: bool = False,
+    only_missing: bool = False, counts: Optional[ImportCounts] = None,
 ) -> Tuple[int, List[int], List[int], int, Dict[int, str]]:
     """下载并逐集保存，保持首集复用、流控等待和部分成功统计语义。"""
     # 保存流程自持事务，不接收或借用任务会话。
@@ -33,6 +33,8 @@ async def import_episodes_iteratively(
 
     async def save_episode(episode: Any, comments: Optional[List]) -> None:
         nonlocal total_added, failed_count
+        if counts is not None:
+            counts.comment_count += len(comments or [])
         if not comments:
             failed_count += 1
             failures[episode.episodeIndex] = "获取弹幕失败" if comments is None else "获取弹幕为空"
@@ -49,7 +51,7 @@ async def import_episodes_iteratively(
                     stored_index = converted
             added = await save_danmaku_for_episode(
                 episode_id=None, comments=comments, config_service=config_service,
-                chat_server=chat_server,
+                chat_server=chat_server, counts=counts,
                 create_episode=DanmakuEpisodeCreate(
                     anime_id=anime_id, source_id=source_id, episode_index=stored_index,
                     title=episode.title, url=episode.url,

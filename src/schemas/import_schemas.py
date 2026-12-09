@@ -6,6 +6,13 @@ from typing import List, Optional
 from pydantic import BaseModel, Field
 
 
+class ImportCounts(BaseModel):
+    """本次任务实际获取条数与提交后的净增长条数。"""
+
+    comment_count: int = 0
+    added_count: int = 0
+
+
 class DanmakuEpisodeCreate(BaseModel):
     """保存弹幕时的明确建集信息，不携带会话或可执行回调。"""
 

@@ -810,7 +810,10 @@ class TelegramChannel(BaseNotificationChannel):
                     f"已降级为传统发送方式：{err}"
                 )
             return True
-        self.logger.warning(f"{context}富消息发送失败，本条降级处理: {err}")
+        if "rich_message_photo_no_media_found" in err_str:
+            self.logger.debug("Telegram %s：富消息未找到可用图片，本条改走传统发送（RICH_MESSAGE_PHOTO_NO_MEDIA_FOUND）", context)
+        else:
+            self.logger.warning("Telegram %s：富消息失败，本条降级处理: %s", context, err)
         return False
 
     def _mark_rich_ok(self) -> None:
@@ -1324,6 +1327,10 @@ class TelegramChannel(BaseNotificationChannel):
         # why：过去 text 进来就已经是 MarkdownV2，等于把平台方言当成了模块间的
         # 传输格式，换发送方式就得反向还原一遍。现在统一为标准 Markdown 入、
         # 各自转义出，新增发送方式不必再关心历史包袱。
+        # 标准通知把模板标题放在 article_title；恢复标题，纯标题通知不重复拼接。
+        article_title = kwargs.get("article_title")
+        if not title and article_title and article_title != text:
+            title = article_title
         md_body = f"**{title}**\n{text}" if title else text
         # 空模板不能交给 Telegram，也不能被上层记录成发送成功。
         if not md_body.strip() and not (image or image_bytes):
@@ -1459,7 +1466,10 @@ class TelegramChannel(BaseNotificationChannel):
                         # 会把 [海报](URL) 原样打印到消息里（TG 纯文本不渲染 Markdown 链接）。
                         # 改为就地降级，plain_caption 已经过 _strip_markdown_v2 完整清洗。
                         # Telegram 无法抓取 URL 时由服务器读取再上传，避免直接丢掉海报。
-                        self.logger.warning(f"send_photo URL 发送失败，尝试字节上传: {photo_err}")
+                        if "wrong type of the web page content" in photo_err_str:
+                            self.logger.debug("Telegram 未将封面 URL 识别为图片（wrong type of the web page content），改由本机读取")
+                        else:
+                            self.logger.warning("Telegram 封面 URL 发送失败，尝试备用方式: %s", photo_err)
                         raw = None
                         if image.startswith(("http://", "https://")):
                             try:
@@ -1472,6 +1482,7 @@ class TelegramChannel(BaseNotificationChannel):
                                 sent = await asyncio.to_thread(
                                     self._bot.send_photo, chat_id, photo, caption=plain_caption, reply_markup=markup,
                                 )
+                                self.logger.info("Telegram 封面 URL 发送失败，已改用字节上传发送成功（%d 字节）", len(raw))
                                 if msg_id_out is not None and sent:
                                     msg_id_out.append(sent.message_id)
                                 return
@@ -1484,6 +1495,7 @@ class TelegramChannel(BaseNotificationChannel):
                             # markup 中可能也包含不可访问的 URL（如按钮链接），最后降级为无 markup 的纯文本
                             self.logger.warning(f"带 markup 的纯文本消息也失败，移除 markup 重试: {text_err}")
                             sent = await asyncio.to_thread(self._bot.send_message, chat_id, plain_caption)
+                        self.logger.warning("Telegram 封面未能发送，本条通知已按纯文本送达")
                 if msg_id_out is not None and sent:
                     msg_id_out.append(sent.message_id)
             else:

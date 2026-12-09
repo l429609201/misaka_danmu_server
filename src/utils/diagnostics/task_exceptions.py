@@ -11,7 +11,9 @@ why：TaskSuccess / TaskFailed / TaskPauseForRateLimit 被 task_manager.py 和
 
 class TaskSuccess(Exception):
     """自定义异常，用于表示任务成功完成并附带一条最终消息。"""
-    pass
+    def __init__(self, *args: object, result: dict | None = None) -> None:
+        super().__init__(*args)
+        self.result = result
 
 
 class TaskFailed(Exception):
