@@ -26,6 +26,8 @@ src/scrapers/*
 tests/*
 tests/*
 venv/*
+!tests/test_match_online_selection.py
+!tests/test_split_match_visibility.py
 !tests/test_danmaku_scale_edit.py
 !tests/test_playback_timing_rules.py
 !tests/test_playback_timing_route.py

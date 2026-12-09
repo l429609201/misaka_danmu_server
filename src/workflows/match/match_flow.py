@@ -36,11 +36,8 @@ from src.services.service_container import (
     get_title_recognition_manager,
 )
 from src.services.config_service import get_config_service
-from src.workflows.match.helpers import (
-    _build_match_info_from_row,
-    _matched_response_from_row,
-    parse_filename_for_match,
-)
+from src.workflows.match.helpers import library_match_response, parse_filename_for_match
+from src.workflows.match.online_selection import filter_online_series_candidates, mapped_source_episode, online_type_matches
 from src.schemas.dandan.constants import (
     FALLBACK_SEARCH_CACHE_PREFIX,
     FALLBACK_SEARCH_CACHE_TTL,
@@ -138,6 +135,9 @@ async def get_match_for_item(
         logger.info(f"发送匹配响应 (解析失败): {response.model_dump_json(indent=2)}")
         return response
 
+    # 从解析结果读取意图，而不是从后备流程补上的默认 S1/E1 推断。
+    episodic_intent = parsed_info.get('season') is not None or parsed_info.get('episode') is not None
+
     # --- 步骤 1: 优先进行库内直接搜索 ---
     logger.info("正在进行库内直接搜索...")
     # 查询仓储必须使用事务内的会话；不复用已关闭的会话。
@@ -149,53 +149,16 @@ async def get_match_for_item(
         )
     logger.info(f"直接搜索为 '{parsed_info['title']}' (季:{parsed_info.get('season')} 集:{parsed_info.get('episode')}) 找到 {len(results)} 条记录")
 
-    if results:
-        # 对结果进行严格的标题过滤，避免模糊匹配带来的问题
-        normalized_search_title = parsed_info["title"].replace("：", ":").replace(" ", "")
-        exact_matches = []
-        for r in results:
-            all_titles_to_check = [
-                r.get('animeTitle'), r.get('nameEn'), r.get('nameJp'), r.get('nameRomaji'),
-                r.get('aliasCn1'), r.get('aliasCn2'), r.get('aliasCn3'),
-            ]
-            aliases_to_check = {t for t in all_titles_to_check if t}
-            # 使用normalized_search_title进行更精确的匹配
-            if any(fuzz.partial_ratio(alias.replace("：", ":").replace(" ", ""), normalized_search_title) > 85 for alias in aliases_to_check):
-                exact_matches.append(r)
-
-        if len(exact_matches) < len(results):
-            logger.info(f"过滤掉 {len(results) - len(exact_matches)} 条模糊匹配的结果。")
-            results = exact_matches
-
-        if results:
-            # 优先处理被精确标记的源
-            favorited_results = [r for r in results if r.get('isFavorited')]
-            if favorited_results:
-                res = favorited_results[0]
-                response = _matched_response_from_row(res, "精确标记匹配")
-                return response
-
-            # 如果没有精确标记，检查所有匹配项是否都指向同一个番剧ID
-            first_animeId = results[0]['animeId']
-            all_from_same_anime = all(res['animeId'] == first_animeId for res in results)
-
-            if all_from_same_anime:
-                res = results[0]
-                response = _matched_response_from_row(res, "单一作品匹配")
-                return response
-
-            # 如果匹配到了多个不同的番剧，则返回所有结果让用户选择
-            matches = []
-            for res in results:
-                matches.append(_build_match_info_from_row(res))
-            response = DandanMatchResponse(isMatched=False, matches=matches)
-            logger.info(f"发送匹配响应 (多个匹配): {response.model_dump_json(indent=2)}")
-            return response
+    response = library_match_response(results, parsed_info['title'], episodic_intent, mapped=False)
+    if response is not None:
+        return response
 
     # --- 步骤 2: 如果直接搜索无果，则回退到 TMDB 映射 ---
     # 注意：TMDB映射仅适用于TV系列，电影跳过此步骤
     potential_animes = []
-    if not parsed_info.get("is_movie"):
+    if parsed_info.get('season') is not None and parsed_info.get('episode') is not None:
+        mapped_rows = []
+        checked_groups = set()
         logger.info("直接搜索未找到精确匹配，回退到 TMDB 映射匹配。")
         db = get_database_service()
         async with db.transaction():
@@ -205,6 +168,10 @@ async def get_match_for_item(
 
         for anime in potential_animes:
             if anime.get("tmdbId") and anime.get("tmdbEpisodeGroupId"):
+                group = (anime['tmdbId'], anime['tmdbEpisodeGroupId'])
+                if group in checked_groups:
+                    continue
+                checked_groups.add(group)
                 logger.info(f"正在为作品 ID {anime['animeId']} (TMDB ID: {anime['tmdbId']}) 尝试 TMDB 映射匹配...")
                 async with db.transaction():
                     tmdb_results = await db.episode.find_episode_via_tmdb_mapping(
@@ -215,9 +182,7 @@ async def get_match_for_item(
                     )
                 if tmdb_results:
                     logger.info(f"TMDB 映射匹配成功，找到 {len(tmdb_results)} 个结果。")
-                    res = tmdb_results[0]
-                    response = _matched_response_from_row(res, "TMDB 映射匹配")
-                    return response
+                    mapped_rows.extend(tmdb_results)
 
             elif anime.get("tmdbId"):
                 # AI剧集组自动选择增强：有tmdbId但没有tmdbEpisodeGroupId
@@ -281,16 +246,17 @@ async def get_match_for_item(
                         )
                     if tmdb_results:
                         logger.info(f"AI剧集组选择 + TMDB映射匹配成功，找到 {len(tmdb_results)} 个结果。")
-                        res = tmdb_results[0]
-                        response = _matched_response_from_row(res, "AI剧集组 + TMDB映射")
-                        return response
+                        mapped_rows.extend(tmdb_results)
                     else:
                         logger.info(f"AI剧集组选择: 映射已保存但当前集数未在映射中找到匹配，继续后备搜索")
 
                 except Exception as e:
                     logger.error(f"AI剧集组选择失败: {e}", exc_info=True)
+        response = library_match_response(mapped_rows, parsed_info['title'], episodic_intent, mapped=True)
+        if response is not None:
+            return response
     else:
-        logger.info("检测到电影文件，跳过 TMDB 映射匹配。")
+        logger.info("没有完整季集坐标，跳过 TMDB 映射匹配。")
 
     # --- 步骤 3: 如果所有方法都失败 ---
     # 新增：后备机制 (Fallback Mechanism)
@@ -333,7 +299,11 @@ async def get_match_for_item(
                 logger.warning(f"黑名单正则表达式 '{blacklist_pattern}' 格式错误: {e}，忽略黑名单检查")
 
         # 方案C: 防重复机制 - 检查5分钟内是否已完成过相同的后备任务
-        recent_fallback_key = f"recent_fallback_{parsed_info['title']}_{parsed_info.get('season')}_{parsed_info.get('episode')}"
+        # 旧缓存可能把剧集包装成 tvseries 实际却指向电影；不复用旧版本。
+        cache_identity = json.dumps([parsed_info['title'], parsed_info.get('year'), parsed_info.get('season'),
+                                     episodic_intent], ensure_ascii=False, separators=(',', ':'))
+        recent_fallback_key = f"recent_fallback_v2_{cache_identity}_{parsed_info.get('episode')}"
+        season_cache_key = f"match_season_v2_{cache_identity}"
         recent_fallback_data = await get_db_cache(None, FALLBACK_SEARCH_CACHE_PREFIX, recent_fallback_key)
         if recent_fallback_data:
             cached_time = recent_fallback_data.get("timestamp", 0)
@@ -342,16 +312,20 @@ async def get_match_for_item(
                 cached_response = recent_fallback_data.get("response")
                 if cached_response:
                     # 缓存后端返回字典，统一恢复响应模型，避免内存与持久化后端行为不同。
-                    return DandanMatchResponse.model_validate(cached_response)
+                    cached = DandanMatchResponse.model_validate(cached_response)
+                    if not episodic_intent or (online_type_matches(recent_fallback_data.get('media_type'), False)
+                                               and all(match.type == 'tvseries' for match in cached.matches)):
+                        return cached
 
         # 方案D: 整季缓存复用 - 同标题同季的不同集，复用之前的匹配结果
-        season_cache_key = f"match_season_{parsed_info['title']}_{parsed_info.get('season', 1)}"
         season_cache = await get_db_cache(None, FALLBACK_SEARCH_CACHE_PREFIX, season_cache_key)
-        if season_cache and not parsed_info.get("is_movie"):
+        episode_number = parsed_info.get('episode') if parsed_info.get('episode') is not None else 1
+        if (season_cache and episodic_intent and online_type_matches(season_cache.get('media_type'), False)
+                and season_cache.get('final_season') == parsed_info['season']
+                and episode_number in season_cache.get('available_episode_numbers', [])):
             cached_time = season_cache.get("timestamp", 0)
             if time.time() - cached_time < 3600:  # 1小时内
                 logger.info(f"整季缓存命中: {season_cache_key}，复用匹配结果（跳过搜索）")
-                episode_number = parsed_info.get("episode") or 1
 
                 # 从缓存中恢复匹配信息
                 cached_provider = season_cache["provider"]
@@ -420,10 +394,13 @@ async def get_match_for_item(
                 # 解析搜索关键词，提取纯标题
                 search_parsed_info = parse_search_keyword(parsed_info["title"])
                 base_title = search_parsed_info["title"]
-                is_movie = parsed_info.get("is_movie", False)
-                season = parsed_info.get("season") or 1
+                is_movie = not episodic_intent and parsed_info.get("is_movie", False)
+                # 特别篇的第 0 季是有效季号，不应套用默认第一季。
+                season = parsed_info["season"] if parsed_info.get("season") is not None else 1
                 # 电影不设置episode_number,保持为None
-                episode_number = None if is_movie else (parsed_info.get("episode") or 1)
+                episode_number = None if is_movie else (
+                    parsed_info["episode"] if parsed_info.get("episode") is not None else 1
+                )
 
                 # 【性能优化】并行预获取所有配置值
                 _cfg_tasks = await asyncio.gather(
@@ -444,12 +421,6 @@ async def get_match_for_item(
 
                 if match_fallback_tmdb_enabled.lower() != "true":
                     logger.info("○ 匹配后备 统一AI映射: 功能未启用")
-
-                # 【性能优化】AI初始化预热：如果AI匹配已启用，提前开始初始化（不阻塞）
-                ai_matcher_warmup_task = None
-                if ai_match_enabled:
-                    ai_matcher_warmup_task = asyncio.create_task(ai_service.get_matcher())
-                    logger.debug("AI匹配器预热已启动（并行）")
 
                 match_timer.step_end()
 
@@ -522,6 +493,12 @@ async def get_match_for_item(
                 _prefetch_tmdb_id = tmdb_id_result
                 pre_fetched_aliases = tmdb_aliases
                 all_results = search_result if isinstance(search_result, list) else []
+
+                if episodic_intent:
+                    # 在映射前排除电影；季度可能被映射纠正，此时不能过早剔除。
+                    all_results = filter_online_series_candidates(
+                        all_results, season=season, episode=episode_number, before_mapping=True,
+                    )
 
                 # 剧集组处理（需要 TMDB ID）
                 if _prefetch_tmdb_id:
@@ -596,13 +573,8 @@ async def get_match_for_item(
                 if match_fallback_tmdb_enabled.lower() == "true" and await ai_service.is_available():
                     try:
                         match_timer.step_start("AI映射修正")
-                        # 【性能优化】使用预热的AI匹配器
-                        ai_matcher = None
-                        if ai_matcher_warmup_task:
-                            ai_matcher = await ai_matcher_warmup_task
-                            ai_matcher_warmup_task = None  # 清空task，避免重复await
-                        else:
-                            ai_matcher = await ai_service.get_matcher()
+                        # 仅在候选实际进入映射时初始化，空结果不遗留预热任务。
+                        ai_matcher = await ai_service.get_matcher()
                         if ai_matcher:
                             logger.info(f"○ 匹配后备 开始统一AI映射修正: '{base_title}' ({len(all_results)} 个结果)")
 
@@ -638,6 +610,29 @@ async def get_match_for_item(
                 else:
                     logger.info("○ 匹配后备 统一AI映射: 功能未启用")
 
+                # 映射依据先于排序、收藏和顺延获取，不能仅在 AI 选择提示词中生效。
+                episode_group_context = None
+                if episodic_intent and ai_episode_group_enabled:
+                    for pa in potential_animes:
+                        pa_group_id = pa.get("tmdbEpisodeGroupId")
+                        if pa.get("tmdbId") and pa_group_id:
+                            try:
+                                async with db.transaction():
+                                    episode_group_context = await db.tmdb.get_episode_equivalence(
+                                        pa_group_id, season, episode_number
+                                    )
+                                if episode_group_context:
+                                    break
+                            except Exception as eq_err:
+                                logger.debug(f"等价上下文(库内)查询失败: {eq_err}")
+                episode_group_context = episode_group_context or pre_fetched_equiv
+                if episodic_intent:
+                    all_results = filter_online_series_candidates(
+                        all_results, season=season, episode=episode_number, equivalence=episode_group_context,
+                    )
+                    if not all_results:
+                        raise TaskFailed("映射后无符合季集条件的剧集候选")
+
                 # 步骤2：智能排序 (类型匹配优先)
                 match_timer.step_start("智能排序与匹配")
                 _match_sub_steps = []
@@ -656,7 +651,7 @@ async def get_match_for_item(
                     score = 0
 
                     # 1. 类型匹配 (最高优先级，+1000分)
-                    if result.type == target_type:
+                    if online_type_matches(result.type, is_movie):
                         score += 1000
                         logger.debug(f"  - {result.provider} - {result.title}: 类型匹配 +1000")
 
@@ -703,7 +698,7 @@ async def get_match_for_item(
                 lines = [f"步骤2：智能排序 - 排序后的搜索结果列表 (共 {len(sorted_results)} 条, 按匹配分数):"]
                 for idx, result in enumerate(sorted_results, 1):
                     score = score_cache[id(result)]  # 直接从缓存获取
-                    type_match = "✓" if result.type == target_type else "✗"
+                    type_match = "✓" if online_type_matches(result.type, is_movie) else "✗"
                     lines.append(f"  {idx}. [{type_match}] {result.provider} - {result.title} (ID: {result.mediaId}, 类型: {result.type}, 年份: {result.year or 'N/A'}, 分数: {score:.0f})")
                 logger.info("\n".join(lines))
 
@@ -750,35 +745,13 @@ async def get_match_for_item(
                             "title": base_title,
                             "season": season,
                             "episode": episode_number,
-                            "year": None,  # 匹配后备场景通常没有年份信息
+                            "year": parsed_info.get("year"),
+                            # 显式传递输入意图，避免 AI 将后备流程的默认 S1/E1 当作文件名证据。
+                            "episodic_intent": episodic_intent,
                             "type": "movie" if is_movie else "tv_series"
                         }
 
-                        # 等价上下文注入：利用剧集组映射帮助AI更准确地选择弹幕源
-                        episode_group_context = None
-
-                        if not is_movie and ai_episode_group_enabled and await ai_service.is_available():
-                            # 方式1: 从库内已有作品获取等价信息
-                            for pa in potential_animes:
-                                pa_group_id = pa.get("tmdbEpisodeGroupId")
-                                if pa.get("tmdbId") and pa_group_id:
-                                    try:
-                                        async with db.transaction():
-                                            equiv = await db.tmdb.get_episode_equivalence(
-                                                pa_group_id, season, episode_number
-                                            )
-                                        if equiv:
-                                            episode_group_context = equiv
-                                            logger.info(f"等价上下文(库内): 从作品ID {pa['animeId']} 获取映射")
-                                            break
-                                    except Exception as eq_err:
-                                        logger.debug(f"等价上下文(库内)查询失败: {eq_err}")
-
-                            # 方式2: 使用预获取的等价映射（已在弹幕源搜索前完成，无需重复搜索TMDB）
-                            if not episode_group_context and pre_fetched_equiv:
-                                episode_group_context = pre_fetched_equiv
-                                logger.info(f"等价上下文(预获取): 使用预获取的TMDB等价映射")
-
+                        # 同一映射同时用于候选验证与 AI 提示。
                         if episode_group_context:
                             query_info["episode_group_context"] = episode_group_context
                             logger.info(
@@ -797,6 +770,9 @@ async def get_match_for_item(
                             query_info, sorted_results, favorited_info, None, recognition_info
                         )
 
+                        if type(ai_selected_index) is not int or not 0 <= ai_selected_index < len(sorted_results):
+                            # 负索引在 Python 中合法，但不是有效的 AI 候选编号。
+                            ai_selected_index = None
                         if ai_selected_index is None:
                             # 使用预获取的配置值
                             if ai_fallback_enabled:
@@ -838,7 +814,7 @@ async def get_match_for_item(
                         key = f"{result.provider}:{result.mediaId}"
                         if favorited_info.get(key):
                             # 验证类型匹配和标题相似度
-                            type_matched = result.type == target_type
+                            type_matched = online_type_matches(result.type, is_movie)
                             similarity = fuzz.token_set_ratio(base_title, result.title)
                             logger.info(f"  - 找到精确标记源: {result.provider} - {result.title} "
                                        f"(类型: {result.type}, 类型匹配: {'✓' if type_matched else '✗'}, 相似度: {similarity}%)")
@@ -859,7 +835,7 @@ async def get_match_for_item(
                         # 顺延机制关闭，验证第一个结果是否满足条件
                         if sorted_results:
                             first_result = sorted_results[0]
-                            type_matched = first_result.type == target_type
+                            type_matched = online_type_matches(first_result.type, is_movie)
                             similarity = fuzz.token_set_ratio(base_title, first_result.title)
                             score = score_cache.get(id(first_result), calculate_match_score(first_result))
 
@@ -883,7 +859,7 @@ async def get_match_for_item(
                         key = f"{result.provider}:{result.mediaId}"
                         if favorited_info.get(key):
                             # 验证类型匹配和标题相似度
-                            type_matched = result.type == target_type
+                            type_matched = online_type_matches(result.type, is_movie)
                             similarity = fuzz.token_set_ratio(base_title, result.title)
                             logger.info(f"  - 找到精确标记源: {result.provider} - {result.title} "
                                        f"(类型: {result.type}, 类型匹配: {'✓' if type_matched else '✗'}, 相似度: {similarity}%)")
@@ -904,7 +880,7 @@ async def get_match_for_item(
                         # 顺延机制关闭，验证第一个结果是否满足条件
                         if sorted_results:
                             first_result = sorted_results[0]
-                            type_matched = first_result.type == target_type
+                            type_matched = online_type_matches(first_result.type, is_movie)
                             similarity = fuzz.token_set_ratio(base_title, first_result.title)
                             score = score_cache.get(id(first_result), calculate_match_score(first_result))
 
@@ -941,11 +917,16 @@ async def get_match_for_item(
                     except Exception as e:
                         logger.warning(f"  - 反向偏移失败，使用原始集号: {e}")
 
-                if best_match is None and fallback_enabled:
-                    # 顺延机制启用：并行预取前N个高分候选源的分集列表，然后内存验证
-                    logger.info(f"  - 顺延机制启用，并行预取分集列表")
+                if (best_match is None and fallback_enabled) or (episodic_intent and best_match is not None):
+                    # AI/收藏也必须验证目标集；顺延关闭时只验证已选项，不能悄悄换源。
+                    candidates = sorted_results if fallback_enabled else []
+                    if best_match is not None:
+                        candidates = [best_match, *(r for r in candidates if r is not best_match)]
+                    best_match = None
+                    # 不在显式季集之外改变原有 AI/收藏首选的电影匹配语义。
+                    logger.info("  - 验证候选分集，共 %d 个可用候选", len(candidates))
                     MAX_PREFETCH = 5  # 并行预取前5个候选源
-                    prefetch_candidates = sorted_results[:MAX_PREFETCH]
+                    prefetch_candidates = candidates[:MAX_PREFETCH]
 
                     # 并行获取分集列表
                     async def _fetch_episodes(candidate):
@@ -968,7 +949,7 @@ async def get_match_for_item(
                         episodes_cache[f"{candidate.provider}:{candidate.mediaId}"] = eps
 
                     # 在内存中验证（包括预取的和剩余的）
-                    for attempt, candidate in enumerate(sorted_results, 1):
+                    for attempt, candidate in enumerate(candidates, 1):
                         cache_key = f"{candidate.provider}:{candidate.mediaId}"
                         logger.info(f"    {attempt}. 正在验证: {candidate.provider} - {candidate.title} (ID: {candidate.mediaId}, 类型: {candidate.type})")
 
@@ -996,23 +977,29 @@ async def get_match_for_item(
                                 continue
                             logger.info(f"    {attempt}. {candidate.provider} - 验证通过 (电影)")
                         else:
-                            if candidate.type != target_type:
+                            if not online_type_matches(candidate.type, is_movie):
                                 logger.warning(f"    {attempt}. {candidate.provider} - 类型不匹配({candidate.type}≠{target_type})，跳过")
                                 continue
 
                         # 集数验证
                         if not is_movie and source_episode_number is not None:
+                            candidate_episode = source_episode_number
+                            if episodic_intent and candidate.season not in (None, season):
+                                candidate_episode = mapped_source_episode(
+                                    candidate.season, season, episode_number, episode_group_context,
+                                )
                             target_episode = None
                             for ep in episodes:
-                                if ep.episodeIndex == source_episode_number:
+                                if ep.episodeIndex == candidate_episode:
                                     target_episode = ep
                                     break
 
                             if not target_episode:
-                                logger.warning(f"    {attempt}. {candidate.provider} - 没有第 {source_episode_number} 集"
-                                               f"{f' (原始集号: {episode_number})' if source_episode_number != episode_number else ''}，跳过")
+                                logger.warning(f"    {attempt}. {candidate.provider} - 没有第 {candidate_episode} 集"
+                                               f"{f' (原始集号: {episode_number})' if candidate_episode != episode_number else ''}，跳过")
                                 continue
 
+                            source_episode_number = candidate_episode
                             matched_episode_title = target_episode.title
                             logger.info(f"    {attempt}. {candidate.provider} - 验证通过，剧集标题: '{matched_episode_title}'")
                         else:
@@ -1082,7 +1069,7 @@ async def get_match_for_item(
                 virtual_anime_id = await get_next_virtual_anime_id(session_inner)
                 async with db.transaction():
                     real_anime_id = await db.fallback.find_anime_by_title_season(
-                        best_match.title, final_title, final_season
+                        best_match.title, final_title, final_season, media_type=best_match.type
                     )
                     if real_anime_id is None:
                         real_anime_id = await db.fallback.get_next_real_anime_id()
@@ -1097,8 +1084,15 @@ async def get_match_for_item(
                 logger.info(f"  - 生成真实episodeId: {real_episode_id}")
 
                 # 步骤6：存储映射关系到数据库缓存
+                # 跨季、偏移和识别规则只证明本集对应关系；不可据此推断整季。
+                allow_season_cache = (
+                    not is_movie and best_match.season == season == final_season
+                    and episode_number == source_episode_number and not episode_group_context
+                    and not (title_recognition_manager and was_converted)
+                )
                 mapping_key = f"fallback_anime_{virtual_anime_id}"
                 mapping_data = {
+                    "allow_season_cache": allow_season_cache,
                     "real_anime_id": real_anime_id,
                     "provider": best_match.provider,
                     "mediaId": best_match.mediaId,
@@ -1119,7 +1113,9 @@ async def get_match_for_item(
                     "real_anime_id": real_anime_id,
                     "provider": best_match.provider,
                     "mediaId": best_match.mediaId,
-                    "episode_number": final_episode_number,  # 使用final_episode_number (电影为1)
+                    "episode_number": final_episode_number,
+                    "source_episode_number": 1 if is_movie else source_episode_number,
+                    "allow_season_cache": allow_season_cache,
                     "final_title": final_title,
                     "original_title": best_match.title,
                     "final_season": final_season,
@@ -1140,8 +1136,8 @@ async def get_match_for_item(
                     episodeId=real_episode_id,
                     animeId=virtual_anime_id,  # 返回虚拟animeId
                     animeTitle=final_title,
-                    episodeTitle=f"第{episode_number}集" if not parsed_info.get("is_movie") else final_title,
-                    type="tvseries" if not parsed_info.get("is_movie") else "movie",
+                    episodeTitle=f"第{episode_number}集" if not is_movie else final_title,
+                    type="tvseries" if not is_movie else "movie",
                     typeDescription="匹配成功",
                     imageUrl=best_match.imageUrl
                 )
@@ -1149,18 +1145,19 @@ async def get_match_for_item(
                 logger.info(f"发送匹配响应 (匹配后备): episodeId={real_episode_id}, animeId={virtual_anime_id}")
 
                 # 存储到防重复缓存（按集）
-                recent_fallback_key = f"recent_fallback_{parsed_info['title']}_{parsed_info.get('season')}_{parsed_info.get('episode')}"
                 recent_fallback_data = {
                     # 提前序列化为基础类型，保证所有缓存后端均可读取。
                     "response": response.model_dump(mode="json"),
+                    "media_type": best_match.type,
                     "timestamp": time.time()
                 }
                 await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, recent_fallback_key, recent_fallback_data, 300)  # 5分钟TTL
 
                 # 存储整季缓存（TV系列专用，1小时TTL）
-                if not is_movie:
-                    season_cache_key = f"match_season_{parsed_info['title']}_{parsed_info.get('season', 1)}"
+                validated_episodes = episodes_cache.get(f"{best_match.provider}:{best_match.mediaId}")
+                if allow_season_cache and validated_episodes:
                     season_cache_data = {
+                        "available_episode_numbers": [ep.episodeIndex for ep in validated_episodes],
                         "provider": best_match.provider,
                         "mediaId": best_match.mediaId,
                         "real_anime_id": real_anime_id,

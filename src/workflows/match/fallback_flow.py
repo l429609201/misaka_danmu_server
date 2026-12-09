@@ -14,7 +14,6 @@
 
 import logging
 import asyncio
-import time
 from typing import Optional, Dict, Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -41,7 +40,6 @@ from src.services.performance_service import TaskProfiler
 from src.schemas.performance import FLOW_FALLBACK_MATCH
 # 从零依赖异常模块导入，避免旧任务管理器路径及额外依赖链。
 from src.utils.diagnostics.task_exceptions import TaskSuccess
-from src.utils.parsing.filename_parser import parse_search_keyword
 from src.services.danmaku_service import DanmakuService
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.comments.output_flow import apply_output_config
@@ -139,15 +137,16 @@ async def handle_match_fallback_comments(
             logger.error(f"无法获取分集列表")
             return None
 
-        # 按 episodeIndex 精确查找目标分集
+        # 播放器集号用于入库，下载则使用匹配时实际验证过的源站集号。
+        source_episode_number = fallback_info.get("source_episode_number", episode_number)
         target_episode = None
         for ep in episodes_list:
-            if ep.episodeIndex == episode_number:
+            if ep.episodeIndex == source_episode_number:
                 target_episode = ep
                 break
 
         if not target_episode:
-            logger.error(f"分集列表中未找到第{episode_number}集（共{len(episodes_list)}条记录）")
+            logger.error(f"分集列表中未找到源站第{source_episode_number}集（共{len(episodes_list)}条记录）")
             return None
 
         provider_episode_id = target_episode.episodeId
@@ -209,6 +208,7 @@ async def handle_match_fallback_comments(
         imageUrl=imageUrl,
         year=year,
         episodes_list=episodes_list,
+        allow_season_cache=fallback_info.get("allow_season_cache", True) and source_episode_number == episode_number,
         scraper=scraper,
         rate_limiter=rate_limiter,
         config_service=config_service,
@@ -250,28 +250,12 @@ async def _get_fallback_info(
     """
     获取 fallback_info 缓存
 
-    优先级：
-    1. 整部剧缓存（fallback_episode_{virtual_anime_base}）
-    2. 单集缓存（fallback_episode_{episodeId}）
-    3. DB 兜底（从 Anime + AnimeSource 重建）
+    按整部剧缓存、单集缓存、数据库的顺序查找，先命中即采用。
     """
-    fallback_info = None
-
-    # 1. 尝试从整部剧缓存获取
     virtual_anime_base = 25000000000000 + anime_id_part * 1000000 + source_order_part * 10000
-    fallback_series_key = f"fallback_episode_{virtual_anime_base}"
-    fallback_info = await get_db_cache(session, "", fallback_series_key)
-    logger.debug(f"查找整部剧缓存: {fallback_series_key}, 找到: {fallback_info is not None}")
-
-    # 2. 尝试从单集缓存获取
+    fallback_info = await get_db_cache(session, "", f"fallback_episode_{virtual_anime_base}")
     if not fallback_info:
-        fallback_episode_cache_key = f"fallback_episode_{episodeId}"
-        fallback_info = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, fallback_episode_cache_key)
-        if fallback_info:
-            logger.debug(f"查找单集缓存: {fallback_episode_cache_key}, 找到")
-            # 更新 episode_number（单集缓存中可能有）
-            if "episode_number" in fallback_info:
-                episode_number = fallback_info["episode_number"]
+        fallback_info = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, f"fallback_episode_{episodeId}")
 
     # 3. DB 兜底：从数据库重建
     if not fallback_info:
@@ -333,6 +317,7 @@ async def _submit_download_task(
     session: AsyncSession,
     request: Request,
     async_mode: bool,
+    allow_season_cache: bool = True,
 ) -> Optional[list]:
     """
     提交弹幕下载任务
@@ -422,29 +407,30 @@ async def _submit_download_task(
                 )
             logger.info(f"分集已创建或已存在: id={episode_db_id}")
 
-            # 为整部剧创建缓存记录
-            try:
-                virtual_anime_base = 25000000000000 + current_real_anime_id * 1000000 + source_order * 10000
-                fallback_series_key = f"fallback_episode_{virtual_anime_base}"
+            if allow_season_cache:
+                # 为整部剧创建缓存记录
+                try:
+                    virtual_anime_base = 25000000000000 + current_real_anime_id * 1000000 + source_order * 10000
+                    fallback_series_key = f"fallback_episode_{virtual_anime_base}"
 
-                cache_value = {
-                    "real_anime_id": current_real_anime_id,
-                    "provider": current_provider,
-                    "mediaId": current_mediaId,
-                    "final_title": current_final_title,
-                    "original_title": current_display_title,
-                    "final_season": current_final_season,
-                    "media_type": current_media_type,
-                    "imageUrl": current_imageUrl,
-                    "year": current_year,
-                    "total_episodes": len(current_episodes_list)
-                }
+                    cache_value = {
+                        "real_anime_id": current_real_anime_id,
+                        "provider": current_provider,
+                        "mediaId": current_mediaId,
+                        "final_title": current_final_title,
+                        "original_title": current_display_title,
+                        "final_season": current_final_season,
+                        "media_type": current_media_type,
+                        "imageUrl": current_imageUrl,
+                        "year": current_year,
+                        "total_episodes": len(current_episodes_list)
+                    }
 
-                # 存储到缓存，3小时过期
-                await set_db_cache(task_session, "", fallback_series_key, cache_value, 10800)
-                logger.info(f"为整部剧创建了缓存记录: {fallback_series_key} (共{len(current_episodes_list)}集)")
-            except Exception as e:
-                logger.warning(f"创建缓存记录失败: {e}")
+                    # 存储到缓存，3小时过期
+                    await set_db_cache(task_session, "", fallback_series_key, cache_value, 10800)
+                    logger.info(f"为整部剧创建了缓存记录: {fallback_series_key} (共{len(current_episodes_list)}集)")
+                except Exception as e:
+                    logger.warning(f"创建缓存记录失败: {e}")
 
             await progress_callback(80, "保存弹幕...")
 
@@ -464,30 +450,7 @@ async def _submit_download_task(
             await delete_db_cache(task_session, FALLBACK_SEARCH_CACHE_PREFIX, current_fallback_episode_cache_key)
             logger.debug(f"清理数据库缓存: {current_fallback_episode_cache_key}")
 
-            # 写入 match_season 整季缓存
-            if not is_movie_type(current_media_type):
-                try:
-                    _parsed_for_cache = parse_search_keyword(current_final_title)
-                    season_cache_key = f"match_season_{_parsed_for_cache['title']}_{current_final_season}"
-                    season_cache_data = {
-                        "provider": current_provider,
-                        "mediaId": current_mediaId,
-                        "real_anime_id": current_real_anime_id,
-                        "virtual_anime_id": 900000,
-                        "final_title": current_final_title,
-                        "original_title": current_display_title,
-                        "final_season": current_final_season,
-                        "source_order": source_order,
-                        "media_type": current_media_type,
-                        "imageUrl": current_imageUrl,
-                        "year": current_year,
-                        "timestamp": time.time()
-                    }
-                    await set_db_cache(task_session, FALLBACK_SEARCH_CACHE_PREFIX, season_cache_key, season_cache_data, 3600)
-                    logger.info(f"整季缓存已存储（匹配后备路径）: {season_cache_key}")
-                except Exception as e:
-                    logger.warning(f"写入整季缓存失败: {e}")
-
+            # 整季匹配缓存只由验证过完整分集清单的匹配流程写入。
             await progress_callback(100, "完成")
             return f"后备下载完成，共获取 {len(comments)} 条弹幕"
 

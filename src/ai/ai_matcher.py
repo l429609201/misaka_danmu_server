@@ -23,6 +23,7 @@ from .ai_prompts import (
     DEFAULT_AI_ALIAS_VALIDATION_PROMPT,
     DEFAULT_AI_EPISODE_GROUP_SELECT_PROMPT,
     DEFAULT_AI_MATCH_PROMPT,
+    EPISODIC_MATCH_CONSTRAINT,
     DEFAULT_AI_RECOGNITION_PROMPT,
     DEFAULT_AI_SEASON_MAPPING_PROMPT,
     DEFAULT_AI_SEASON_MATCH_PROMPT,
@@ -668,11 +669,15 @@ class AIMatcher:
         parsed_data = None
         try:
             user_prompt = json.dumps(input_data, ensure_ascii=False, indent=2)
+            # 排序提示可自定义，但不能覆盖识别核心给出的剧集约束。
+            match_prompt = self.match_prompt
+            if input_data.get("query", {}).get("episodic_intent") is True:
+                match_prompt = f"{match_prompt}\n\n{EPISODIC_MATCH_CONSTRAINT}"
             if use_gemini:
                 response = await asyncio.to_thread(
                     self.client.models.generate_content,
                     model=self.model,
-                    contents=f"{self.match_prompt}\n\n{user_prompt}",
+                    contents=f"{match_prompt}\n\n{user_prompt}",
                     config={"temperature": 0.0, "response_mime_type": "application/json"},
                 )
                 usage = getattr(response, "usage_metadata", None)
@@ -680,7 +685,7 @@ class AIMatcher:
                 content = response.text
             else:
                 content, tokens = await self._call_openai_json(
-                    system_prompt=self.match_prompt,
+                    system_prompt=match_prompt,
                     user_prompt=user_prompt,
                     method_name="select_best_match",
                 )

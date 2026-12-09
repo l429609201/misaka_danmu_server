@@ -11,6 +11,7 @@ from sqlalchemy import select, func, and_, or_, distinct, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload, joinedload, aliased
 
+from src.schemas.media_types import MEDIA_TYPE_MOVIE
 from ..orm_models import (
     Episode, AnimeSource, Anime, AnimeMetadata, AnimeAlias,
     TmdbEpisodeMapping, Scraper
@@ -543,6 +544,9 @@ class EpisodeQueryRepository:
                 AnimeAlias.aliasCn3.ilike(f"%{keyword}%"),
             )
             stmt = stmt.where(title_match)
+        # 在 LIMIT 前排除电影，防止电影的默认 S1/E1 或大量来源挤掉剧集。
+        if season is not None or episode is not None:
+            stmt = stmt.where(Anime.type != MEDIA_TYPE_MOVIE)
         if season is not None:
             stmt = stmt.where(Anime.season == season)
         if episode is not None:
@@ -641,6 +645,7 @@ class EpisodeQueryRepository:
             ))
             .join(Scraper, AnimeSource.providerName == Scraper.providerName)
             .where(
+                Anime.type != MEDIA_TYPE_MOVIE,
                 MappingFromFile.tmdbTvId == tmdb_id,
                 MappingFromFile.tmdbEpisodeGroupId == group_id
             )
