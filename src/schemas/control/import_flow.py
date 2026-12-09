@@ -1,7 +1,7 @@
 """
 Control API - 导入和其他相关模型
 """
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 from ..ui.search import ProviderEpisodeInfo
@@ -97,25 +97,36 @@ class ControlRateLimitStatusResponse(BaseModel):
 
 class SplitSourceNewMediaInfo(BaseModel):
     """拆分数据源的新媒体信息"""
-    title: str
-    type: str
+    title: str = Field(min_length=1)
     season: int
     year: Optional[int] = None
-    tmdbId: Optional[str] = None
-    imdbId: Optional[str] = None
+    imageUrl: Optional[str] = None
 
 
 class SplitSourceRequest(BaseModel):
-    """拆分数据源请求"""
+    """按显式选中的分集拆分，可新建或选择已有作品。"""
     sourceId: int
-    splitPoint: int
-    newMediaInfo: SplitSourceNewMediaInfo
+    episodeIds: List[int] = Field(min_length=1)
+    targetType: Literal["new", "existing"]
+    reindexEpisodes: bool = True
+    newMediaInfo: Optional[SplitSourceNewMediaInfo] = None
+    existingMediaId: Optional[int] = None
+
+    @model_validator(mode="after")
+    def validate_target(self) -> "SplitSourceRequest":
+        """按目标类型校验拆分所需参数。"""
+        if self.targetType == "new" and self.newMediaInfo is None:
+            raise ValueError("新建条目时必须提供新媒体信息")
+        if self.targetType == "existing" and not self.existingMediaId:
+            raise ValueError("已有条目必须提供目标媒体 ID")
+        return self
 
 
 class SplitSourceResponse(BaseModel):
-    """拆分数据源响应"""
-    originalAnimeId: int
-    newAnimeId: int
+    """拆分结果包含实际移动数量及目标作品 ID。"""
+    success: bool
+    targetMediaId: int
+    movedEpisodeCount: int
     message: str
 
 

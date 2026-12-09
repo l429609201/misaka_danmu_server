@@ -709,73 +709,35 @@ async def split_source(
     - targetType='existing': 将选中的分集移动到已有的媒体条目
     """
     db = get_database_service()
-    # 验证源数据源属于当前媒体
-    async with db.transaction():
-        source_info = await db.source.get_anime_source_info(payload.sourceId)
-    if not source_info:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="数据源未找到")
-    if source_info['animeId'] != animeId:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="数据源不属于当前媒体")
-
-    # 验证分集ID列表不为空
-    if not payload.episodeIds:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请选择要拆分的分集")
-
-    target_anime_id: int
-
-    if payload.targetType == "new":
-        # 创建新的媒体条目
-        if not payload.newMediaInfo:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="创建新条目时必须提供媒体信息")
-
-        # 检查是否已存在同名同季度的作品
-        async with db.transaction():
-            existing = await db.anime.find_by_title_season_year(
-                payload.newMediaInfo.title,
-                payload.newMediaInfo.season,
-                payload.newMediaInfo.year
-            )
-        if existing:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"已存在同名同季度的作品: {payload.newMediaInfo.title} (第 {payload.newMediaInfo.season} 季)"
-            )
-
-        async with db.transaction():
-            new_anime = await db.anime.create_with_metadata(
-                title=payload.newMediaInfo.title,
-                media_type="tv_series",
-                season=payload.newMediaInfo.season,
-                year=payload.newMediaInfo.year,
-                image_url=payload.newMediaInfo.imageUrl,
-            )
-            target_anime_id = new_anime.id
-        logger.info(f"用户 '{current_user.username}' 创建了新媒体条目: {payload.newMediaInfo.title} (ID: {target_anime_id})")
-
-    elif payload.targetType == "existing":
-        # 使用已有的媒体条目
-        if not payload.existingMediaId:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="合并到已有条目时必须提供目标媒体ID")
-
-        # 验证目标媒体存在
-        async with db.transaction():
-            target_anime = await db.anime.get_full_details(payload.existingMediaId)
-        if not target_anime:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="目标媒体条目未找到")
-
-        target_anime_id = payload.existingMediaId
-    else:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="无效的目标类型，必须是 'new' 或 'existing'")
-
-    # 执行分集移动
     try:
+        # 建目标和搬分集必须一起提交，否则搬移失败会留下空作品。
         async with db.transaction():
-            moved_count = await db.episode.split_source_episodes(
-                source_id=payload.sourceId,
-                episode_ids=payload.episodeIds,
-                target_anime_id=target_anime_id,
-                reindex_episodes=payload.reindexEpisodes
+            source_info = await db.source.get_anime_source_info(payload.sourceId)
+            if not source_info:
+                raise HTTPException(404, "数据源未找到")
+            if source_info["animeId"] != animeId:
+                raise HTTPException(400, "数据源不属于当前媒体")
+            if payload.targetType == "new":
+                info = payload.newMediaInfo
+                if await db.anime.find_by_title_season_year(info.title, info.season, info.year):
+                    raise HTTPException(409, f"已存在同名同季度的作品: {info.title}")
+                new_anime = await db.anime.create_with_metadata(
+                    title=info.title, media_type="tv_series", season=info.season,
+                    year=info.year, image_url=info.imageUrl,
+                )
+                target_anime_id = new_anime.id
+            else:
+                target_anime_id = payload.existingMediaId
+                if target_anime_id == animeId:
+                    raise HTTPException(400, "目标不能是当前作品")
+                if not await db.anime.get_full_details(target_anime_id):
+                    raise HTTPException(404, "目标媒体条目未找到")
+            moved_count = await db.source.split_source_episodes(
+                source_id=payload.sourceId, episode_ids=payload.episodeIds,
+                target_anime_id=target_anime_id, reindex_episodes=payload.reindexEpisodes,
             )
+            if moved_count != len(set(payload.episodeIds)):
+                raise ValueError("部分所选分集已不存在或不属于当前源，请刷新列表后重试")
 
         logger.info(f"用户 '{current_user.username}' 将 {moved_count} 个分集从媒体 {animeId} 拆分到媒体 {target_anime_id}")
 
@@ -785,6 +747,8 @@ async def split_source(
             movedEpisodeCount=moved_count,
             message=f"成功拆分 {moved_count} 个分集到{'新' if payload.targetType == 'new' else '已有'}条目"
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
     except Exception as e:
