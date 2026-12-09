@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from src.rate_limiter import RateLimiter, RateLimitExceededError
 from src.schemas.import_schemas import DanmakuEpisodeCreate, ImportCounts
 from src.utils.diagnostics.error_message import extract_short_error_message
+from src.utils.parsing.filename_parser import format_episode_ranges
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import download_episode_comments_concurrent
 
@@ -131,4 +132,6 @@ async def import_episodes_iteratively(
                 else:
                     failures[episode.episodeIndex] = extract_short_error_message(exc)
                 logger.error(f"处理分集 '{episode.title}' 时发生错误: {exc}", exc_info=True)
+    if counts is not None:
+        counts.episode_range = format_episode_ranges(successful, separator=",")
     return total_added, successful, skipped, failed_count, failures

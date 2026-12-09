@@ -692,7 +692,7 @@ async def get_source_episodes_for_split(
         source_info = await db.source.get_anime_source_info(sourceId)
         if not source_info:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
-        episodes = await db.episode.get_source_episode_list(sourceId)
+        episodes = await db.source.get_source_episode_list(sourceId)
     return {"episodes": episodes, "sourceInfo": source_info}
 
 

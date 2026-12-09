@@ -68,6 +68,8 @@ async def import_failover_episode(
             media_server_episode_id=parameters.get("mediaServerEpisodeId"),
         ),
     )
+    if counts is not None and added > 0:
+        counts.episode_range = str(index)
     await fetch_and_save_aliases(
         anime_id, parameters["animeTitle"], parameters["mediaType"], metadata_manager,
         tmdb_id=parameters.get("tmdbId"), year=parameters.get("year"),
