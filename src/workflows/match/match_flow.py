@@ -564,7 +564,7 @@ async def get_match_for_item(
                     match_timer.finish()  # 打印计时报告
                     response = DandanMatchResponse(isMatched=False, matches=[])
                     match_fallback_result["response"] = response
-                    return
+                    raise TaskFailed("没有找到任何搜索结果")
 
                 match_timer.step_end(details=f"{len(all_results)}个结果", sub_steps=source_timing_sub_steps)
                 logger.info(f"搜索完成，共 {len(all_results)} 个结果")
@@ -1014,7 +1014,7 @@ async def get_match_for_item(
                     match_timer.finish()
                     response = DandanMatchResponse(isMatched=False, matches=[])
                     match_fallback_result["response"] = response
-                    return
+                    raise TaskFailed("所有候选源都无法提供有效分集")
 
                 # 如果还没有获取剧集标题（非顺延机制匹配成功的情况），主动获取
                 # 复用预取缓存，避免重复HTTP请求
@@ -1220,7 +1220,7 @@ async def get_match_for_item(
                 task_title,
                 run_immediately=True,
                 queue_type="search",  # 搜索匹配任务入search队列
-                task_parameters={"file_name": item.fileName}
+                task_parameters={"file_name": item.fileName, "notification_event": "match_fallback", "animeTitle": parsed_info['title'], "season": parsed_info.get('season'), "episode": parsed_info.get('episode')}
             )
             task_id_ref["id"] = task_id  # 赋值后 coro_factory 内部才能用来更新标题
             logger.info(f"匹配后备任务已提交: {task_id}")

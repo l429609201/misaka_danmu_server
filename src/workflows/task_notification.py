@@ -146,6 +146,12 @@ class TaskNotificationWorkflow:
         if (task.task_parameters or {}).get("webhookSource"):
             return f"webhook_import{suffix}"
 
+        # 匹配后备实际在搜索队列运行；队列决定调度，不决定通知归属。
+        if (task.task_parameters or {}).get("notification_event") == "match_fallback":
+            return f"match_fallback{suffix}"
+        if getattr(task, "queue_type", "") == "search" and title.startswith(("匹配后备:", "后备匹配:")):
+            return f"match_fallback{suffix}"
+
         # 数据源刷新（含定时"刷新最新集" refresh-latest- 前缀；补全缺集 fill-missing- 同属刷新已有源）
         if (key.startswith("refresh-episode-") or key.startswith("full-refresh-")
                 or key.startswith("bulk-refresh-") or key.startswith("refresh-latest-")

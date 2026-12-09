@@ -121,7 +121,11 @@ class ImportBaseMixin:
             unique_key = f"import-{provider}-{media_id}-{episodes_hash}"
 
             task_id, _ = await self.task_manager.submit_task(
-                task_coro, task_title, unique_key=unique_key
+                task_coro, task_title, unique_key=unique_key, task_type="edited_import",
+                # 重启后必须复用这次编辑后的分集，不能按源站的当前列表重新猜测。
+                task_parameters={"request_data": request_data.model_dump(mode="json"),
+                                 "animeTitle": title, "provider": provider, "mediaId": media_id,
+                                 "season": season, "imageUrl": image_url},
             )
             return CommandResult(
                 text=f"✅ 编辑导入任务已提交\n标题: {title}\n源: {provider}\n"

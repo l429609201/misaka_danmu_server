@@ -441,7 +441,6 @@ async def edited_import(
     manager: ScraperManager = Depends(get_scraper_manager),
     rate_limiter: RateLimiter = Depends(get_rate_limiter),
     config_service: ConfigService = Depends(get_config_service),
-    metadata_manager: MetadataService = Depends(get_metadata_service),
     title_recognition_manager = Depends(get_title_recognition_manager)
 ):
     """
@@ -507,7 +506,8 @@ async def edited_import(
         provider=item_to_import.provider,
         mediaId=item_to_import.mediaId,
         animeTitle=payload.title or item_to_import.title,
-        mediaType=item_to_import.type,
+        # 与 UI 导入一致，未识别类型的候选使用剧集默认值。
+        mediaType=item_to_import.type or "tv_series",
         season=item_to_import.season,
         year=item_to_import.year,
         # 控制层与任务层使用不同分集 DTO，经过字典转换保持字段契约。
@@ -541,6 +541,8 @@ async def edited_import(
     # 构造 task_parameters，供完成通知格式化使用（否则媒体信息段为空）
     first_episode = payload.episodes[0].episodeIndex if payload.episodes else None
     edited_task_parameters = {
+        # 恢复不能依赖已过期的搜索缓存，直接保存筛选、改名后的分集。
+        "request_data": edited_request.model_dump(mode="json"),
         "animeTitle": edited_request.animeTitle,
         "season": edited_request.season,
         "episode": first_episode,
@@ -559,11 +561,11 @@ async def edited_import(
             "edited_import",
             request_data=edited_request,
             config_service=config_service, manager=manager, rate_limiter=rate_limiter,
-            metadata_manager=metadata_manager, title_recognition_manager=title_recognition_manager
+            title_recognition_manager=title_recognition_manager
         )
         task_id, _ = await task_manager.submit_task(
             task_coro, task_title, unique_key=unique_key,
-            task_parameters=edited_task_parameters,
+            task_type="edited_import", task_parameters=edited_task_parameters,
         )
         return {"message": "编辑后导入任务已提交", "taskId": task_id}
     except HTTPException as e:
