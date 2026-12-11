@@ -9,7 +9,13 @@ import asyncio
 import base64
 import json
 import logging
+import re
 from collections import OrderedDict
+from dataclasses import replace
+from io import BytesIO
+from urllib.parse import quote, urlsplit
+
+from PIL import Image
 from typing import Any, Dict, List, Optional
 
 import aiohttp
@@ -26,8 +32,9 @@ except ImportError:
 from src.notification.base import (
     BaseNotificationChannel, CommandResult,
     ChannelCapability, ChannelCapabilities, IMAGE_MODE_FIELD,
-    IMAGE_MODE_TEXT, IMAGE_MODE_PUBLIC_URL,
+    IMAGE_MODE_TEXT, IMAGE_MODE_PUBLIC_URL, IMAGE_MODE_SEPARATE,
 )
+from src.notification.messages.base import NotificationMessage, RenderedMessage
 
 logger = logging.getLogger(__name__)
 bot_raw_logger = logging.getLogger("bot_raw")
@@ -233,7 +240,7 @@ class QQBotChannel(BaseNotificationChannel):
                     await self._send_c2c_message(
                         user_openid=user_openid,
                         content=result.text,
-                        keyboard=result.reply_markup if hasattr(result, 'reply_markup') else None,
+                        keyboard=self._build_keyboard_from_markup(result.reply_markup),
                         msg_id=msg_id,
                     )
             else:
@@ -258,7 +265,7 @@ class QQBotChannel(BaseNotificationChannel):
                     await self._send_c2c_message(
                         user_openid=user_openid,
                         content=result.text,
-                        keyboard=result.reply_markup if hasattr(result, 'reply_markup') else None,
+                        keyboard=self._build_keyboard_from_markup(result.reply_markup),
                         msg_id=msg_id,
                     )
 
@@ -311,7 +318,7 @@ class QQBotChannel(BaseNotificationChannel):
                     await self._send_group_message(
                         group_openid=group_openid,
                         content=result.text,
-                        keyboard=result.reply_markup if hasattr(result, 'reply_markup') else None,
+                        keyboard=self._build_keyboard_from_markup(result.reply_markup),
                         msg_id=msg_id,
                     )
             else:
@@ -336,7 +343,7 @@ class QQBotChannel(BaseNotificationChannel):
                     await self._send_group_message(
                         group_openid=group_openid,
                         content=result.text,
-                        keyboard=result.reply_markup if hasattr(result, 'reply_markup') else None,
+                        keyboard=self._build_keyboard_from_markup(result.reply_markup),
                         msg_id=msg_id,
                     )
 
@@ -400,9 +407,11 @@ class QQBotChannel(BaseNotificationChannel):
 
     @staticmethod
     def _is_markdown_denied(err: Exception) -> bool:
-        """判断错误是否为“未开通 Markdown 权限 / 不支持 Markdown”（参考 MP：11244、markdown、权限）"""
-        msg = str(err)
-        return "11244" in msg or "markdown" in msg.lower() or "权限" in msg
+        """仅明确拒绝 Markdown 权限时重发，超时或回执未知不重试。"""
+        msg = str(err).lower()
+        return bool(re.search(r"\b11244\b", msg) or ("markdown" in msg and any(
+            reason in msg for reason in ("permission denied", "no permission", "not permitted", "not allowed", "未开通", "无权限", "没有权限", "权限不足")
+        )))
 
     async def _send_to_target(
         self,
@@ -414,6 +423,7 @@ class QQBotChannel(BaseNotificationChannel):
         msg_id: Optional[str] = None,
         markdown: bool = True,
         event_id: Optional[str] = None,
+        plain_content: Optional[str] = None,
     ) -> bool:
         """单聊/群聊共用的发送实现，返回是否全部发送成功
 
@@ -423,6 +433,9 @@ class QQBotChannel(BaseNotificationChannel):
         - botpy 超时会返回 None，视为失败
         """
         kind = "群聊" if is_group else "单聊"
+        if not content and not image_url:
+            logger.error("QQ Bot 无可发送的消息内容")
+            return False
         if not self._bot_client:
             logger.error("Bot 客户端未初始化")
             return False
@@ -456,7 +469,7 @@ class QQBotChannel(BaseNotificationChannel):
                 # botpy 返回的是 dict，原先用 hasattr 判断恒为 False，图片一直被跳过
                 if isinstance(media, dict) and media.get("file_info"):
                     resp = await post(**with_reply({"msg_type": 7, "media": media}))
-                    if resp is None:
+                    if not resp:
                         ok = False
                         logger.warning(f"QQ Bot {kind}图片发送无响应（可能超时）: {target}")
                     else:
@@ -471,7 +484,8 @@ class QQBotChannel(BaseNotificationChannel):
         # 第二步：如果有文本内容，发送文本/Markdown 消息
         if content:
             MarkdownPayload = _get_markdown_payload()
-            data: Dict[str, Any] = {"content": content, "msg_type": 0}
+            plain_payload = {"content": plain_content if plain_content is not None else content, "msg_type": 0}
+            data: Dict[str, Any] = dict(plain_payload)
             use_md = False
             if markdown and MarkdownPayload:
                 try:
@@ -480,7 +494,7 @@ class QQBotChannel(BaseNotificationChannel):
                     use_md = True
                 except Exception as md_err:
                     logger.warning(f"Markdown 创建失败，降级为纯文本: {md_err}")
-            if keyboard:
+            if keyboard and use_md:
                 data["keyboard"] = keyboard
 
             try:
@@ -491,8 +505,8 @@ class QQBotChannel(BaseNotificationChannel):
                     if not (use_md and self._is_markdown_denied(send_err)):
                         raise
                     logger.warning(f"QQ Bot Markdown 发送被拒（{send_err}），回退纯文本")
-                    resp = await post(**with_reply({"content": content, "msg_type": 0}))
-                if resp is None:
+                    resp = await post(**with_reply(dict(plain_payload)))
+                if not resp:
                     ok = False
                     logger.warning(f"QQ Bot {kind}文本发送无响应（可能超时）: {target}")
                 else:
@@ -535,7 +549,36 @@ class QQBotChannel(BaseNotificationChannel):
 
     # ========== BaseNotificationChannel 实现 ==========
 
-    async def send_message(self, title: str, text: str, **kwargs):
+    async def send_rendered(self, rendered: RenderedMessage) -> None:
+        """保留模板正文的格式信息，并沿用公共图片外链处理。"""
+        await super().send_rendered(replace(rendered, metadata={**rendered.metadata, "formatted_body": rendered.format == "markdown"}))
+
+    @staticmethod
+    def _qq_url(value: Optional[str]) -> str:
+        """仅将完整 HTTP(S) 地址放入 Markdown，防止路径或括号破坏消息。"""
+        value = (value or "").strip()
+        try:
+            parts = urlsplit(value)
+            if parts.scheme not in ("http", "https") or not parts.hostname:
+                return ""
+        except ValueError:
+            return ""
+        return quote(value, safe=":/?#=&%+@!$*,;~_-")
+
+    @staticmethod
+    def _poster_dimensions(raw: Optional[bytes]) -> tuple[int, int]:
+        """使用已有图片头计算展示比例；不为排版另发网络请求。"""
+        if raw:
+            try:
+                with Image.open(BytesIO(raw)) as image:
+                    width, height = image.size
+                scale = min(1, 512 / max(width, height))
+                return max(1, round(width * scale)), max(1, round(height * scale))
+            except (OSError, ValueError, Image.DecompressionBombError):
+                pass
+        return 208, 320
+
+    async def send_message(self, title: str, text: str, **kwargs: Any) -> bool:
         """发送消息（BaseNotificationChannel 要求实现）"""
         # 提取参数
         image = kwargs.get("image")
@@ -554,12 +597,36 @@ class QQBotChannel(BaseNotificationChannel):
                     image_url = await self.build_public_image_url(image, image_bytes)
                 elif image_bytes or (image and (image.startswith("/data/images/") or image.split("?", 1)[0].lower().endswith(".webp"))):
                     # QQ API 仅接收公网图片 URL，复用兼容 JPEG 缩略图，不把本地路径当外链。
-                    image_url = await self.build_public_image_url(image or "", image_bytes)
+                    image_url = await self.build_public_image_url(image or "", image_bytes) or self._qq_url(image)
                 elif image:
                     image_url = image
 
-        # 构建完整消息文本
-        full_text = f"{title}\n\n{text}" if title else text
+        # 模板正文已渲染，普通正文才转义；分别构造 Markdown 和无标记退路。
+        def escape(value: str) -> str:
+            return re.sub(r"([\\*_\[\]`])", r"\\\1", value)
+
+        heading = " ".join((title or kwargs.get("article_title") or "").splitlines()).strip()
+        body = (text or "").strip()
+        if body == heading:
+            body = ""
+        formatted = kwargs.get("formatted_body", False)
+        plain_body = NotificationMessage._strip_markdown(body) if formatted else body
+        if formatted:
+            plain_body = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1：\2", plain_body)
+        rich_parts = [f"**{escape(heading)}**" if heading else "", body if formatted else escape(body)]
+        plain_parts = [f"【{heading}】" if heading else "", plain_body]
+        image_url = self._qq_url(image_url)
+        separate = kwargs.get("image_separate") or self.image_mode == IMAGE_MODE_SEPARATE
+        if image_url and not separate:
+            width, height = self._poster_dimensions(image_bytes)
+            rich_parts.append(f"![海报 #{width}px #{height}px]({image_url})")
+            plain_parts.append(image_url)
+        link = self._qq_url(kwargs.get("link"))
+        if link:
+            rich_parts.append(f"[查看详情]({link})")
+            plain_parts.append(link)
+        full_text = "\n\n".join(filter(None, rich_parts))
+        plain_content = "\n".join(filter(None, plain_parts))
 
         # 构建按钮
         keyboard = None
@@ -569,40 +636,36 @@ class QQBotChannel(BaseNotificationChannel):
         # 确定发送目标（优先使用参数指定的 openid）
         target_openid = openid or self.user_openid or self.group_openid
         if not target_openid:
-            logger.error("QQ Bot 发送失败：未配置用户 OpenID 或群组 OpenID")
-            return False
+            raise ValueError("QQ Bot 未配置用户 OpenID 或群组 OpenID")
 
         # 判断是单聊还是群聊
         is_group = (openid == self.group_openid) if openid else (self.group_openid and not self.user_openid)
 
         # 发送消息
-        if is_group:
-            return await self._send_group_message(
-                group_openid=target_openid,
-                content=full_text,
-                keyboard=keyboard,
-                image_url=image_url,
-                msg_id=msg_id,
-            )
-        else:
-            return await self._send_c2c_message(
-                user_openid=target_openid,
-                content=full_text,
-                keyboard=keyboard,
-                image_url=image_url,
-                msg_id=msg_id,
-            )
+        sent = await self._send_to_target(
+            bool(is_group), target_openid, content=full_text, keyboard=keyboard,
+            image_url=image_url if separate else None, msg_id=msg_id, plain_content=plain_content,
+        )
+        # 编排层以异常记录失败；不能丢弃 SDK 返回的失败状态。
+        if not sent:
+            raise RuntimeError("QQ Bot 消息未成功送达")
+        return True
 
-    def _build_keyboard_from_markup(self, reply_markup: List[List[Dict]]) -> Dict:
+    def _build_keyboard_from_markup(self, reply_markup: Optional[List[List[Dict]]]) -> Optional[Dict]:
         """从通用按钮格式转换为 QQ Bot 按钮格式"""
         # reply_markup 格式: [[{"text": "按钮1", "callback_data": "action:param"}]]
         rows = []
         # 按钮 id 使用自增序号：原先截取 callback_data 前 20 字符，前缀相同的按钮会撞 id
         btn_seq = 0
 
-        for row_buttons in reply_markup:
+        for row_buttons in reply_markup or []:
             button_row = []
             for btn in row_buttons:
+                # URL 按钮在客户端打开；业务按钮使用回调，不把内部动作当聊天指令。
+                url = self._qq_url(btn.get("url")) if btn.get("url") else None
+                data = url if btn.get("url") else btn.get("callback_data")
+                if not data:
+                    continue
                 btn_seq += 1
                 button_obj = {
                     "id": str(btn_seq),
@@ -611,9 +674,9 @@ class QQBotChannel(BaseNotificationChannel):
                         "visited_label": btn.get("text", btn["text"]),
                     },
                     "action": {
-                        "type": 2,  # 回调按钮
-                        "permission": {"type": 2},  # 所有人可点击
-                        "data": btn.get("callback_data", btn["text"]),
+                        "type": 0 if url else 1,
+                        "permission": {"type": 2},  # 点击者权限另由回调白名单校验
+                        "data": data,
                     }
                 }
                 button_row.append(button_obj)
@@ -629,13 +692,13 @@ class QQBotChannel(BaseNotificationChannel):
             if len(rows) >= 10:
                 break
 
-        return {"content": {"rows": rows}}
+        return {"content": {"rows": rows}} if rows else None
 
     async def test_connection(self) -> Dict[str, Any]:
         """测试连接"""
         try:
             # 测试 botpy 是否可用
-            _get_botpy()
+            sdk = _get_botpy()
 
             # 验证配置完整性
             if not self.app_id or not self.app_secret:
@@ -644,10 +707,25 @@ class QQBotChannel(BaseNotificationChannel):
             if not self.user_openid and not self.group_openid:
                 return {"success": False, "message": "请至少配置一个用户 OpenID 或群组 OpenID"}
 
-            return {
-                "success": True,
-                "message": f"配置验证成功！Bot 将在启动时连接 WebSocket"
-            }
+            # 未启动的临时渠道只需要 HTTP 客户端，不建立 WebSocket 或修改运行实例。
+            if self._bot_client:
+                await self.send_message("测试连接", "Misaka 弹幕服务器 - QQ 渠道连接测试")
+            else:
+                http = sdk.BotHttp(timeout=10, is_sandbox=False)
+                try:
+                    if not await http.login(sdk.Token(self.app_id, self.app_secret)):
+                        return {"success": False, "message": "QQ Bot 登录失败"}
+                    api = sdk.BotAPI(http=http)
+                    data = {"content": "Misaka 弹幕服务器 - QQ 渠道连接测试", "msg_type": 0}
+                    if self.user_openid:
+                        sent = await api.post_c2c_message(openid=self.user_openid, **data)
+                    else:
+                        sent = await api.post_group_message(group_openid=self.group_openid, **data)
+                    if not sent:
+                        return {"success": False, "message": "QQ 测试消息未获得回执"}
+                finally:
+                    await http.close()
+            return {"success": True, "message": "连接成功！测试消息已发送"}
         except ImportError as e:
             return {"success": False, "message": f"请安装 qq-botpy: pip install qq-botpy"}
         except Exception as e:
@@ -659,25 +737,8 @@ class QQBotChannel(BaseNotificationChannel):
         # 启动 Bot WebSocket 客户端（主循环中的后台任务）
         await self._start_bot_client()
 
-        # 注册菜单命令
-        menu_commands = self.service.get_menu_commands()
-        if menu_commands:
-            self.register_commands(menu_commands)
-
+        # QQ 不发布客户端命令清单；聊天内的 /help 仍由命令处理器响应。
         logger.info(f"QQ Bot 渠道已启动: {self.name}")
-
-    def register_commands(self, commands: Dict[str, str]) -> None:
-        """注册 QQ Bot 菜单命令
-
-        注意：QQ Bot API 目前不支持通过 API 设置菜单命令，
-        需要在 QQ 开放平台后台手动配置。
-        这里只是记录日志，便于开发者了解需要配置哪些命令。
-
-        :param commands: {"/command": "描述"} 格式的命令字典
-        """
-        logger.info(f"QQ Bot 需要配置以下菜单命令（请在 QQ 开放平台后台手动配置）:")
-        for cmd, desc in commands.items():
-            logger.info(f"  {cmd} - {desc}")
 
     async def stop(self):
         """停止渠道"""
@@ -948,7 +1009,7 @@ class QQBotChannel(BaseNotificationChannel):
             await self._send_c2c_message(
                 user_openid=user_openid,
                 content=response,
-                keyboard=result.reply_markup if hasattr(result, "reply_markup") else None,
+                keyboard=self._build_keyboard_from_markup(result.reply_markup),
                 msg_id=reply_msg_id,
             )
 
@@ -1017,7 +1078,7 @@ class QQBotChannel(BaseNotificationChannel):
             await self._send_group_message(
                 group_openid=group_openid,
                 content=response,
-                keyboard=result.reply_markup if hasattr(result, "reply_markup") else None,
+                keyboard=self._build_keyboard_from_markup(result.reply_markup),
                 msg_id=reply_msg_id,
             )
 

@@ -14,12 +14,11 @@ from .helpers import (
     process_comments_for_dandanplay,
 )
 from .external_flow import get_external_comments_from_url
-from .danmaku_flow import get_comments_for_dandan
+# 主流程反向调用匹配后备；仅在调用处直接导入，避免加载输出工具时循环初始化。
 
 __all__ = [
     'coalesce_or_own',
     'release_coalesce',
     'process_comments_for_dandanplay',
     'get_external_comments_from_url',
-    'get_comments_for_dandan',
 ]

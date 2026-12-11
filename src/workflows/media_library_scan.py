@@ -3,13 +3,14 @@ import logging
 from typing import Callable, List, Optional
 
 from src.services.service_container import get_database_service, get_media_server_service
+from src.utils.diagnostics.task_exceptions import TaskFailed
 
 logger = logging.getLogger(__name__)
 
 
 async def scan_media_library(
     server_id: int, library_ids: Optional[List[str]], progress_callback: Callable,
-) -> str:
+) -> tuple[str, dict[str, int]]:
     """扫描选定媒体库，只有成功提交的媒体项计入完成数量。"""
     await progress_callback(0, "开始扫描媒体库...")
     server = get_media_server_service().get_server(server_id)
@@ -24,6 +25,7 @@ async def scan_media_library(
     if not libraries:
         libraries = [library.id for library in await server.get_libraries()]
     total = 0
+    failed = 0
     for index, library_id in enumerate(libraries):
         base = int(index * 100 / len(libraries))
         await progress_callback(base, f"正在扫描媒体库 {index + 1}/{len(libraries)}...")
@@ -45,6 +47,12 @@ async def scan_media_library(
                         await progress_callback(base, f"正在保存媒体库项目 {item_index + 1}/{len(items)}...")
             total += len(items)
         except Exception:
+            failed += 1
             logger.exception("扫描媒体库 %s 失败", library_id)
-    await progress_callback(100, f"扫描完成，共 {total} 个媒体项")
-    return f"媒体库扫描完成，共扫描到 {total} 个媒体项"
+    # 空库也能扫描成功；按库的事务结果判断，不能用媒体项数判断失败。
+    succeeded = len(libraries) - failed
+    message = f"媒体库扫描结束：成功 {succeeded} 个库，失败 {failed} 个库，共保存 {total} 个媒体项"
+    await progress_callback(100, message)
+    if failed and not succeeded:
+        raise TaskFailed(message)
+    return message, {"success_count": succeeded, "failed_count": failed, "saved_items": total}

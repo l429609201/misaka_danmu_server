@@ -24,7 +24,16 @@ src/scrapers/*
 !src/scrapers/base.py
 .augment/rules/rule-name.md
 tests/*
-tests/*
+# 通知投递与业务结果回归使用隔离替身，可随源码保留。
+!tests/test_notification_channel_snapshot.py
+!tests/test_notification_delivery_receipts.py
+!tests/test_task_notification_routing.py
+!tests/test_notification_surge.py
+!tests/test_task_manager_failure_notifications.py
+!tests/test_batch_refresh_import_outcomes.py
+!tests/test_media_task_outcomes.py
+!tests/test_fallback_outcomes.py
+!tests/test_resumed_match_outcomes.py
 venv/*
 .pids/
 docs/*

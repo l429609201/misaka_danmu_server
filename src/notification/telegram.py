@@ -1290,13 +1290,13 @@ class TelegramChannel(BaseNotificationChannel):
         photo.name = f"poster{suffix}"
         return photo
 
-    async def send_message(self, title: str, text: str, **kwargs):
+    async def send_message(self, title: str, text: str, **kwargs: Any) -> None:
+        """发送或编辑通知，无法投递时向调用方报告错误。"""
         if not self._bot:
-            return
+            raise RuntimeError("Telegram Bot 未初始化")
         chat_id = kwargs.get("chat_id") or self.config.get("chat_id", "")
-        if not chat_id:
-            self.logger.warning("未配置 Chat ID，无法发送消息")
-            return
+        if not chat_id or not str(chat_id).strip():
+            raise ValueError("Telegram 未配置 Chat ID，无法发送消息")
         image: str = kwargs.get("image", "") or ""
         # image_bytes：聚合海报 PNG 字节（如后备搜索九宫格），优先级高于单图 URL
         image_bytes: Optional[bytes] = kwargs.get("image_bytes")
@@ -1564,6 +1564,9 @@ class TelegramChannel(BaseNotificationChannel):
         bot_token = self.config.get("bot_token", "")
         if not bot_token:
             return {"success": False, "message": "Bot Token 未配置"}
+        chat_id = self.config.get("chat_id")
+        if not chat_id or not str(chat_id).strip():
+            return {"success": False, "message": "Chat ID 未配置"}
         try:
             telebot = _get_telebot()
             # 测试时同样应用代理/出网代理配置
@@ -1581,20 +1584,16 @@ class TelegramChannel(BaseNotificationChannel):
             telebot.apihelper.READ_TIMEOUT = 15
             bot = telebot.TeleBot(bot_token, threaded=False)
             info = await asyncio.to_thread(bot.get_me)
-            # 发送测试消息到配置的 chat_id
-            chat_id = self.config.get("chat_id", "")
-            if chat_id:
-                try:
-                    await asyncio.to_thread(
-                        bot.send_message,
-                        chat_id,
-                        f"🔔 测试连接成功！\nBot: @{info.username} ({info.first_name})\n来自 Misaka 弹幕服务器的测试消息。\n版本：v{APP_VERSION}",
-                    )
-                except Exception as e:
-                    self.logger.warning(f"测试消息发送失败: {e}")
+            # get_me 只验证身份；只有目标会话返回消息 ID 才表示投递成功。
+            sent = await asyncio.to_thread(
+                bot.send_message, chat_id,
+                f"🔔 测试连接成功！\nBot: @{info.username} ({info.first_name})\n来自 Misaka 弹幕服务器的测试消息。\n版本：v{APP_VERSION}",
+            )
+            if not getattr(sent, "message_id", None):
+                return {"success": False, "message": "测试消息未获得 Telegram 回执"}
             return {
                 "success": True,
-                "message": f"连接成功！Bot: @{info.username} ({info.first_name})" + (f"，测试消息已发送到 {chat_id}" if chat_id else ""),
+                "message": f"连接成功！Bot: @{info.username} ({info.first_name})，测试消息已发送到 {chat_id}",
                 "botInfo": {"username": info.username, "firstName": info.first_name, "id": info.id},
             }
         except Exception as e:

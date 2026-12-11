@@ -7,6 +7,7 @@ from src.core import get_now
 from src.schemas.import_schemas import DanmakuEpisodeCreate
 from src.services.service_container import get_database_service
 from src.utils import parse_search_keyword
+from src.utils.diagnostics.task_exceptions import TaskFailed
 from src.utils.fallback.cache import (
     write_episode_comment_cache, write_series_fallback_cache, write_match_season_cache,
 )
@@ -39,7 +40,8 @@ async def execute_match_fallback_download(
             logger.warning("URL 解析失败，尝试直接使用: %s", exc)
     comments = await scraper.get_comments(actual_id, progress_callback=progress_callback, pool="match")
     if not comments:
-        return "未获取到弹幕，源站可能暂时不可用"
+        # 恢复任务与实时任务一致；空响应未发生下载或入库，不能发成功通知。
+        raise TaskFailed("未获取到弹幕，源站可能暂时不可用")
     await write_episode_comment_cache(parameters["episodeId"], comments)
     await progress_callback(60, "创建数据库条目...")
     anime_id = parameters["real_anime_id"]

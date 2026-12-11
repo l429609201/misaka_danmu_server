@@ -223,9 +223,9 @@ class ProgressTracker:
             # 进度刷新失败不应中断主流程（搜索/导入本身仍要继续）
             self._channel.logger.debug("进度消息刷新失败，已忽略", exc_info=True)
             return
-        # 首次发送时记录 message_id，后续复用以编辑同一条消息
-        if msg_id_out and not self._message_id:
-            self._message_id = msg_id_out[0]
+        # 编辑失败后渠道可能改发新消息，后续更新必须跟随替代消息。
+        if msg_id_out:
+            self._message_id = msg_id_out[-1]
 
 
 

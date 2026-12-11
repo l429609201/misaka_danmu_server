@@ -95,7 +95,9 @@ class TaskRecoveryResolver:
                     imdbId=task_parameters.get("imdbId"),
                     tvdbId=task_parameters.get("tvdbId"),
                     bangumiId=task_parameters.get("bangumiId"),
-                    webhookSource=task_parameters.get("webhookSource"),
+                    # 手动媒体导入只复用 Webhook 处理器，不能把其来源写为 Webhook 通知。
+                    webhookSource=("media_server" if task_parameters.get("notification_event") == "import_dispatch"
+                                   else task_parameters.get("webhookSource")),
                     imageUrl=task_parameters.get("imageUrl"),
                     year=task_parameters.get("year"),
                     manager=scraper_manager,

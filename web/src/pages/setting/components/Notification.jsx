@@ -177,12 +177,11 @@ export const Notification = () => {
     // 解析 V2 格式的 eventsConfig
     let selectedScopes = []
     if (record.eventsConfig && typeof record.eventsConfig === 'object') {
-      if (record.eventsConfig.version === 2 && record.eventsConfig.scopes) {
-        // V2 格式：{"version": 2, "scopes": {"scope_key": true/false}}
-        selectedScopes = Object.entries(record.eventsConfig.scopes)
-          .filter(([, enabled]) => enabled === true)
-          .map(([key]) => key)
-      }
+      // 兼容旧扁平订阅；与后端一致，仅显式 true 才视为开启。
+      const scopes = record.eventsConfig.version === 2 ? record.eventsConfig.scopes : record.eventsConfig
+      selectedScopes = Object.entries(scopes || {})
+        .filter(([, enabled]) => enabled === true)
+        .map(([key]) => key)
     }
 
     form.setFieldsValue({
@@ -251,7 +250,7 @@ export const Notification = () => {
           scopes: scopesObj,
         },
       }
-      if (isPushOnly(editingChannel?.channelType) && !eventsEdited) {
+      if (editingChannel && !eventsEdited) {
         // 仅更新推送配置时不重写订阅，包括未加载或历史范围。
         delete payload.eventsConfig
       }

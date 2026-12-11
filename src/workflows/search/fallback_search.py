@@ -228,12 +228,12 @@ async def handle_fallback_search(
             # 供完成通知（FallbackSearchMessage）聚合九宫格海报。
             # why：海报聚合放在通知链路异步执行，不阻塞搜索返回；此处仅做轻量URL提取。
             await _attach_poster_urls_to_task(session_inner, search_key, task_id_ref.get("id"))
-        except Exception as e:
-            logger.error(f"后备搜索任务执行失败: {e}", exc_info=True)
-            search_info_failed = await get_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
-            if search_info_failed:
-                search_info_failed["status"] = "failed"
-                await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info_failed, FALLBACK_SEARCH_CACHE_TTL)
+        except Exception:
+            # 播放器从缓存读取空结果，调度器从原异常记录失败，两种契约互不替代。
+            search_info_failed = await get_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key) or search_info
+            await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key,
+                               {**search_info_failed, "status": "failed"}, FALLBACK_SEARCH_CACHE_TTL)
+            raise
         finally:
             existing_token_key = await get_db_cache(session_inner, TOKEN_SEARCH_TASKS_PREFIX, token)
             if existing_token_key == search_key:
@@ -272,7 +272,7 @@ async def handle_fallback_search(
             token_name = token[:8]
         task_id, done_event = await task_manager.submit_task(
             fallback_search_coro_factory, task_title, run_immediately=True, queue_type="fallback",
-            task_parameters={"token_name": token_name, "search_term": search_term}
+            task_parameters={"notification_event": "fallback_search", "token_name": token_name, "search_term": search_term}
         )
         task_id_ref["id"] = task_id  # 回填，供 coro_factory 完成后写海报URL
         logger.info(f"后备搜索任务已提交: {task_id}")
@@ -431,17 +431,9 @@ async def execute_fallback_search_task(
             timer, shared_cache_key_out
         )
 
-    except Exception as e:
-        logger.error(f"后备搜索任务执行失败: {e}", exc_info=True)
+    except Exception:
         timer.finish()
-        search_info_failed = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
-        if search_info_failed:
-            search_info_failed["status"] = "failed"
-            await set_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info_failed, FALLBACK_SEARCH_CACHE_TTL)
-    finally:
-        existing_token_key = await get_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token)
-        if existing_token_key == search_key:
-            await delete_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token)
+        raise
 
 
 async def _execute_fallback_search_core(

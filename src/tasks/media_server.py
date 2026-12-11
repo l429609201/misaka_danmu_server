@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.workflows.media_import_preparation import (
     prepare_media_import, mark_media_submitted, collect_unimported_media_items,
 )
-from src.services.task_manager import TaskSuccess, TaskManager
+from src.services.task_manager import TaskFailed, TaskSuccess, TaskManager
 from src.services.service_container import get_scraper_manager, get_metadata_service
 from src.tasks.webhook import webhook_search_and_dispatch_task
 from src.workflows.media_library_scan import scan_media_library
@@ -24,8 +24,8 @@ async def scan_media_server_library(
     """扫描媒体服务器的媒体库"""
 
     # 扫描及保存由 Workflow 管理，任务只转换完成状态。
-    message = await scan_media_library(server_id, library_ids, progress_callback)
-    raise TaskSuccess(message)
+    message, result = await scan_media_library(server_id, library_ids, progress_callback)
+    raise TaskSuccess(message, result=result)
 
 
 async def import_all_unimported_media_items(
@@ -121,6 +121,8 @@ async def import_media_items(
     tv_season_count = len(tv_shows)
     total_tasks = len(movies) + tv_season_count
     completed = 0
+    submitted = 0
+    unmarked_items = 0
 
     logger.info(f"准备导入: {len(movies)} 部电影, {tv_season_count} 个电视季度")
 
@@ -182,7 +184,8 @@ async def import_media_items(
                     "imdbId": movie['imdbId'],
                     "doubanId": None,
                     "bangumiId": None,
-                    "webhookSource": "media_server",
+                    # 手动导入复用搜索处理器，但不携带真正 Webhook 的来源字段。
+                    "notification_event": "import_dispatch",
                     "imageUrl": movie['posterUrl'],
                     # 恢复时保留首次提交的媒体库关联信息。
                     "mediaServerType": media_server_type,
@@ -194,7 +197,8 @@ async def import_media_items(
             movie_tasks.append((task_coro, movie))
 
         except Exception as e:
-            logger.error(f"准备电影 {movie['title']} 导入任务失败: {e}", exc_info=True)
+            completed += 1
+            logger.error(f"准备电影 {movie.get('title')} 导入任务失败: {e}", exc_info=True)
 
     # 分批提交，只有排队成功后才记录待标记的电影。
     if movie_tasks:
@@ -209,10 +213,13 @@ async def import_media_items(
             results = await asyncio.gather(*[task for task, _ in batch], return_exceptions=True)
 
             for result, (_, movie) in zip(results, batch):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
                 if isinstance(result, Exception):
                     logger.error(f"电影 {movie['title']} 导入任务提交失败: {result}")
                 else:
                     task_id, _ = result
+                    submitted += 1
                     movie_ids_to_mark.append(movie['id'])
                     logger.info(f"电影 {movie['title']} 导入任务已提交: {task_id}")
 
@@ -220,14 +227,16 @@ async def import_media_items(
                 completed += 1
                 await progress_callback(
                     int((completed / total_tasks) * 100),
-                    f"已提交 {completed}/{total_tasks} 个导入任务..."
+                    f"已处理 {completed}/{total_tasks} 个导入任务..."
                 )
 
         # 排队标记由 Workflow 独立提交，失败时由事务上下文回滚。
         try:
-            await mark_media_submitted(movie_ids_to_mark)
+            if movie_ids_to_mark:
+                await mark_media_submitted(movie_ids_to_mark)
             logger.info(f"已批量标记 {len(movie_ids_to_mark)} 部电影为已导入")
         except Exception as e:
+            unmarked_items += len(movie_ids_to_mark)
             logger.error(f"批量标记电影导入状态失败: {e}", exc_info=True)
 
     # 优化：批量提交电视剧导入任务
@@ -293,7 +302,8 @@ async def import_media_items(
                     "imdbId": representative_item['imdbId'],
                     "doubanId": None,
                     "bangumiId": None,
-                    "webhookSource": "media_server",
+                    # 手动导入复用搜索处理器，但不携带真正 Webhook 的来源字段。
+                    "notification_event": "import_dispatch",
                     "selectedEpisodes": selected_episodes,
                     "imageUrl": representative_item['posterUrl'],
                     "mediaServerType": media_server_type,
@@ -305,6 +315,7 @@ async def import_media_items(
             tv_tasks.append((task_coro, title, season, season_items))
 
         except Exception as e:
+            completed += 1
             logger.error(f"准备电视节目 {title} {season_str} 导入任务失败: {e}", exc_info=True)
 
     # 分批提交避免瞬时负载激增，仅标记实际提交成功的媒体项。
@@ -320,10 +331,13 @@ async def import_media_items(
 
             for result, (_, title, season, season_items) in zip(results, batch):
                 season_str = f"S{season:02d}" if season is not None else "S??"
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
                 if isinstance(result, Exception):
                     logger.error(f"电视节目 {title} {season_str} 导入任务提交失败: {result}")
                 else:
                     task_id, _ = result
+                    submitted += 1
                     tv_ids_to_mark.extend(item['id'] for item in season_items)
                     logger.info(f"电视节目 {title} {season_str} (共 {len(season_items)} 集) 导入任务已提交: {task_id}")
 
@@ -335,11 +349,20 @@ async def import_media_items(
 
         # Workflow 负责提交与失败回滚，不再操作任务注入会话。
         try:
-            await mark_media_submitted(tv_ids_to_mark)
+            if tv_ids_to_mark:
+                await mark_media_submitted(tv_ids_to_mark)
             logger.info(f"已批量标记 {len(tv_ids_to_mark)} 个电视剧集为已导入")
         except Exception as e:
+            unmarked_items += len(tv_ids_to_mark)
             logger.error(f"批量标记电视剧导入状态失败: {e}", exc_info=True)
 
-    await progress_callback(100, f"导入完成,共提交 {total_tasks} 个任务")
-    raise TaskSuccess(f"媒体项导入完成,共提交 {total_tasks} 个任务")
+    # 按实际入队计数，不将准备失败、提交失败或尚未执行的子任务算作导入成功。
+    failed = total_tasks - submitted
+    message = f"媒体项派发结束：提交成功 {submitted} 个任务，失败 {failed} 个任务"
+    if unmarked_items:
+        message += f"；已提交但状态标记失败 {unmarked_items} 个媒体项"
+    await progress_callback(100, message)
+    if failed and not submitted:
+        raise TaskFailed(message)
+    raise TaskSuccess(message, result={"success_count": submitted, "failed_count": failed, "unmarked_items": unmarked_items})
 

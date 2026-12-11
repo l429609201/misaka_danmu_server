@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 
 # why：高频后台小任务（每次搜索都会触发）的生命周期日志降为 DEBUG，避免刷屏。
+_IMMEDIATE_TIMEOUT_SECONDS = 1800
 _QUIET_TASK_TYPES = frozenset({"search_health_update"})
 
 class TaskStatus(str, Enum):
@@ -56,6 +57,8 @@ class Task:
         self.done_event = asyncio.Event()
         self.pause_event = asyncio.Event()
         self.running_coro_task: Optional[asyncio.Task] = None
+        self.execution_deadline: Optional[asyncio.Timeout] = None
+        self.remaining_timeout: Optional[float] = None
         self.scheduled_task_id = scheduled_task_id
         self.last_update_time: float = 0.0
         self.update_lock = asyncio.Lock()
@@ -114,6 +117,7 @@ class TaskManager:
         # 生命周期事件订阅由组合根注入，通知业务由上层处理。
         self._task_event_callback: Optional[Callable] = None
         self._task_progress_callback: Optional[Callable] = None
+        self._system_error_callback: Optional[Callable] = None
         # 关闭标志位：优雅关闭时设为 True，区分「程序关闭」和「用户主动取消」
         self._is_shutting_down: bool = False
 
@@ -155,10 +159,19 @@ class TaskManager:
             **handler_kwargs,
         )
 
-    def set_task_event_callbacks(self, completed: Callable, progress: Callable) -> None:
+    def set_task_event_callbacks(self, completed: Callable, progress: Callable, system_error: Optional[Callable] = None) -> None:
         """订阅通用完成和进度生命周期，不让队列识别作品业务。"""
         self._task_event_callback = completed
         self._task_progress_callback = progress
+        self._system_error_callback = system_error
+
+    async def _emit_system_error(self, message: str) -> None:
+        """没有可归属的任务对象时，使用系统异常订阅。"""
+        if self._system_error_callback is not None:
+            try:
+                await self._system_error_callback(message)
+            except Exception:
+                self.logger.exception("系统异常通知失败")
 
     def _lifecycle_logger(self, task: "Task") -> Callable[..., None]:
         """返回任务生命周期日志使用的日志方法，静默类任务降为 DEBUG。"""
@@ -293,7 +306,39 @@ class TaskManager:
         parts.append(f"{seconds} 秒")
         return f"（ 执行时间 {' '.join(parts)} ）"
 
-    async def _run_task_wrapper(self, task: Task, queue_type: str = "download"):
+    async def _execute_task(self, task: Task) -> Any:
+        """执行任务主体，总时限不应中断终态写入及其通知。"""
+        # 立即任务可能在获得事件循环执行机会前就已被暂停。
+        await task.pause_event.wait()
+        async with self._lock:
+            self._pending_titles.discard(task.title)
+
+        async with self._session_factory() as session:
+            # ? 改用 DatabaseService（任务历史记录部分）
+            async with self._db.transaction():
+                await self._db.task.update_task_progress_in_history(
+                    task.task_id, TaskStatus.RUNNING, 0, "正在初始化..."
+                )
+
+                # 保存任务状态到缓存表（如果有任务类型和参数）
+                if task.task_type and task.task_parameters:
+                    await self._db.task.save_task_state_cache(
+                        task.task_id, json.dumps(task.task_parameters)
+                    )
+
+            progress_callback = self._get_progress_callback(task)
+            # why：在协程启动前注入 session_factory 到 ContextVar，让任务内所有
+            # TaskProfiler.flush 调用自动使用独立 session 写入 task_perf_events，
+            # 避免外层 async with session 遇异常（TaskSuccess 等）退出时的 rollback
+            # 把已 commit 的 perf 数据一并清掉。
+            set_task_session_factory(self._session_factory)
+            actual_coroutine = task.coro_factory(session, progress_callback)
+
+            running_task = asyncio.create_task(actual_coroutine)
+            task.running_coro_task = running_task
+            return await running_task
+
+    async def _run_task_wrapper(self, task: Task, queue_type: str = "download", timeout: Optional[float] = None):
         """
         一个独立的包装器，用于在后台安全地执行单个任务。
         这可以防止单个任务的失败或阻塞影响到整个任务管理器。
@@ -305,53 +350,36 @@ class TaskManager:
         self._lifecycle_logger(task)(f"开始执行任务 '{task.title}' (ID: {task.task_id}) [队列: {queue_type}]")
         paused_for_rate_limit = False
         execution_started_at = time.monotonic()
+        deadline = asyncio.timeout(timeout if task.pause_event.is_set() else None)
         try:
-            # This task is now running, remove it from pending titles
-            # This is now the single point of responsibility for this cleanup.
-            async with self._lock:
-                self._pending_titles.discard(task.title)
+            async with deadline:
+                if timeout is not None:
+                    task.execution_deadline = deadline
+                    task.remaining_timeout = timeout
+                try:
+                    task_result = await self._execute_task(task)
+                finally:
+                    task.execution_deadline = None
+                    # 业务协程可能吞下取消或改抛 TaskSuccess，总时限仍由队列裁定。
+                    if deadline.expired():
+                        raise TimeoutError("任务总时限已到")
 
-            async with self._session_factory() as session:
-                # ? 改用 DatabaseService（任务历史记录部分）
-                async with self._db.transaction():
-                    await self._db.task.update_task_progress_in_history(
-                        task.task_id, TaskStatus.RUNNING, 0, "正在初始化..."
-                    )
+            # why：允许任务以非空字符串返回业务完成消息，避免正常返回路径把
+            # “新增 N 条弹幕”等结果覆盖成笼统的“任务成功完成”。
+            final_message = task_result if isinstance(task_result, str) and task_result.strip() else "任务成功完成"
+            # 所有队列统一追加执行耗时，保留原有业务完成说明。
+            final_message = f"{final_message}{self._format_execution_time(execution_started_at)}"
 
-                    # 保存任务状态到缓存表（如果有任务类型和参数）
-                    if task.task_type and task.task_parameters:
-                        await self._db.task.save_task_state_cache(
-                            task.task_id, json.dumps(task.task_parameters)
-                        )
-
-                progress_callback = self._get_progress_callback(task)
-                # why：在协程启动前注入 session_factory 到 ContextVar，让任务内所有
-                # TaskProfiler.flush 调用自动使用独立 session 写入 task_perf_events，
-                # 避免外层 async with session 遇异常（TaskSuccess 等）退出时的 rollback
-                # 把已 commit 的 perf 数据一并清掉。
-                set_task_session_factory(self._session_factory)
-                actual_coroutine = task.coro_factory(session, progress_callback)
-
-                running_task = asyncio.create_task(actual_coroutine)
-                task.running_coro_task = running_task
-                task_result = await running_task
-
-                # why：允许任务以非空字符串返回业务完成消息，避免正常返回路径把
-                # “新增 N 条弹幕”等结果覆盖成笼统的“任务成功完成”。
-                final_message = task_result if isinstance(task_result, str) and task_result.strip() else "任务成功完成"
-                # 所有队列统一追加执行耗时，保留原有业务完成说明。
-                final_message = f"{final_message}{self._format_execution_time(execution_started_at)}"
-
-                # ? 改用 DatabaseService
-                async with self._db.transaction():
-                    await self._db.task.finalize_task_in_history(
-                        task.task_id, TaskStatus.COMPLETED, final_message
-                    )
-                self._lifecycle_logger(task)(
-                    f"任务 '{task.title}' (ID: {task.task_id}) 已成功完成，消息: {final_message} "
-                    f"[队列: {queue_type}]。"
+            # ? 改用 DatabaseService
+            async with self._db.transaction():
+                await self._db.task.finalize_task_in_history(
+                    task.task_id, TaskStatus.COMPLETED, final_message
                 )
-                await self._emit_task_event(task, True, final_message)
+            self._lifecycle_logger(task)(
+                f"任务 '{task.title}' (ID: {task.task_id}) 已成功完成，消息: {final_message} "
+                f"[队列: {queue_type}]。"
+            )
+            await self._emit_task_event(task, True, final_message)
         except TaskPauseForRateLimit as e:
             # 任务因速率限制需要暂停
             self.logger.info(f"任务 '{task.title}' (ID: {task.task_id}) 因速率限制暂停 {e.retry_after_seconds:.0f} 秒")
@@ -416,7 +444,12 @@ class TaskManager:
             paused_for_rate_limit = True
             return
         except Exception:
-            error_message = f"任务执行失败 - {traceback.format_exc()}"
+            if deadline.expired():
+                if self._is_shutting_down:
+                    return  # 保留历史状态，重启后继续恢复。
+                error_message = f"任务执行超时（{timeout // 60:g}分钟），已强制终止"
+            else:
+                error_message = f"任务执行失败 - {traceback.format_exc()}"
             await self._safe_finalize_task(
                 task.task_id, TaskStatus.FAILED, error_message.splitlines()[-1]
             )
@@ -811,6 +844,7 @@ class TaskManager:
 
         task_id = str(uuid4())
         task = Task(task_id, title, coro_factory, scheduled_task_id=scheduled_task_id, unique_key=unique_key, task_type=task_type, task_parameters=task_parameters, queue_type=queue_type)
+        history_committed = False
         history_created = False
         accepted = False
 
@@ -826,6 +860,7 @@ class TaskManager:
                     parent_task_id=parent_task_id
                 )
 
+            history_committed = True
             if run_immediately:
                 self.logger.info(f"立即执行任务 '{title}' (ID: {task_id})，绕过队列 [{queue_type}]。")
                 # 注册到 _immediate_tasks，使 pause/abort/resume 能找到该任务
@@ -833,29 +868,11 @@ class TaskManager:
                     self._immediate_tasks[task_id] = task
 
                 # 管理任务可能逐项刮削整个媒体库，不设置总时限；其他队列保留超时保护。
-                immediate_timeout = None if queue_type == "management" else 1800
+                immediate_timeout = None if queue_type == "management" else _IMMEDIATE_TIMEOUT_SECONDS
 
-                async def _run_and_cleanup():
+                async def _run_and_cleanup() -> None:
                     try:
-                        if immediate_timeout is None:
-                            await self._run_task_wrapper(task, queue_type=queue_type)
-                        else:
-                            await asyncio.wait_for(
-                                self._run_task_wrapper(task, queue_type=queue_type),
-                                timeout=immediate_timeout
-                            )
-                    except asyncio.TimeoutError:
-                        # 未设置总时限时，内部超时不能被误报为任务总时限到期。
-                        if immediate_timeout is None:
-                            raise
-                        self.logger.error(f"立即执行任务 '{title}' (ID: {task_id}) 超时（{immediate_timeout}秒），强制终止")
-                        # 确保内部 running_coro_task 被取消
-                        if task.running_coro_task and not task.running_coro_task.done():
-                            task.running_coro_task.cancel()
-                        await self._safe_finalize_task(
-                            task_id, TaskStatus.FAILED, f"任务执行超时（{immediate_timeout // 60}分钟），已强制终止"
-                        )
-                        task.done_event.set()
+                        await self._run_task_wrapper(task, queue_type=queue_type, timeout=immediate_timeout)
                     finally:
                         async with self._lock:
                             self._immediate_tasks.pop(task_id, None)
@@ -881,12 +898,15 @@ class TaskManager:
                 task.done_event.set()
 
                 if history_created:
+                    message = f"任务提交失败: {type(exc).__name__}"
                     try:
                         await self._safe_finalize_task(
-                            task_id, TaskStatus.FAILED, f"任务提交失败: {type(exc).__name__}"
+                            task_id, TaskStatus.FAILED, message
                         )
                     except Exception as finalize_error:
                         self.logger.warning(f"标记提交失败任务 '{task_id}' 失败: {finalize_error}")
+                    if history_committed:
+                        await self._emit_task_event(task, False, message)
             raise
 
     def _get_progress_callback(self, task: Task) -> Callable:
@@ -1136,6 +1156,11 @@ class TaskManager:
         imm_task = self._immediate_tasks.get(task_id)
         if imm_task:
             async with self._db.transaction():
+                # 暂停不消耗执行预算，恢复时继续原协程而非从头重跑。
+                deadline = imm_task.execution_deadline
+                if deadline is not None and not deadline.expired() and deadline.when() is not None:
+                    imm_task.remaining_timeout = max(0, deadline.when() - asyncio.get_running_loop().time())
+                    deadline.reschedule(None)
                 imm_task.pause_event.clear()
                 await self._db.task.update_task_progress_in_history(task_id, TaskStatus.PAUSED, None, "用户手动暂停，等待手动恢复")
                 self.logger.info(f"已暂停立即执行任务 '{imm_task.title}' (ID: {task_id})。")
@@ -1216,6 +1241,9 @@ class TaskManager:
         imm_task = self._immediate_tasks.get(task_id)
         if imm_task:
             async with self._db.transaction():
+                deadline = imm_task.execution_deadline
+                if deadline is not None and not deadline.expired() and deadline.when() is None:
+                    deadline.reschedule(asyncio.get_running_loop().time() + imm_task.remaining_timeout)
                 imm_task.pause_event.set()
                 await self._db.task.update_task_status(task_id, TaskStatus.RUNNING)
                 self.logger.info(f"已恢复立即执行任务 '{imm_task.title}' (ID: {task_id})。")
@@ -1291,6 +1319,9 @@ class TaskManager:
                 # 仅清理恢复前就缺少参数的排队记录，不能误伤依靠缓存恢复的任务。
                 unrecoverable_count = await self._db.task.mark_unrecoverable_pending_tasks_as_failed()
 
+            if unrecoverable_count:
+                await self._emit_system_error(f"服务重启，{unrecoverable_count} 个排队任务参数不完整，无法恢复")
+
             # 恢复期间 worker 可能已开始执行，不能再全局清理运行中的记录。
             recovered_count = 0
             seen_task_ids = set()
@@ -1308,6 +1339,7 @@ class TaskManager:
             )
         except Exception as e:
             self.logger.error(f"处理中断任务时发生错误: {e}", exc_info=True)
+            await self._emit_system_error(f"服务重启，读取或恢复中断任务失败: {type(e).__name__}")
 
     async def _try_recover_task(self, task_info: Dict) -> bool:
         """重建同一任务的执行逻辑，恢复队列或暂停状态，失败则明确写入终态。"""
@@ -1425,6 +1457,12 @@ class TaskManager:
                     )
             except Exception as finalize_error:
                 self.logger.error(f"记录任务 {task_id} 恢复失败终态时出错: {finalize_error}", exc_info=True)
+            # 错误可能包含业务参数；通知只带异常类别，不转发原始异常。
+            message = f"服务重启，任务恢复失败: {type(e).__name__}"
+            if task is not None:
+                await self._emit_task_event(task, False, message)
+            else:
+                await self._emit_system_error(f"{message}（任务 ID: {task_id}）")
             return False
 
     async def _rebuild_coro_factory(self, task_type: str, task_parameters: Dict) -> Optional[Callable]:

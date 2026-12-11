@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.schemas import BatchManualImportItem
 from src.rate_limiter import RateLimiter, RateLimitExceededError
 from src.services.scraper_manager import ScraperManager
-from src.utils.diagnostics.task_exceptions import TaskSuccess, TaskPauseForRateLimit
+from src.utils.diagnostics.task_exceptions import TaskFailed, TaskPauseForRateLimit, TaskSuccess
 from src.services.task_manager import TaskStatus
 # 单集及批量条目的业务直接交给 Workflow，任务只管理执行状态。
 from src.workflows.manual_import import execute_manual_import
@@ -100,10 +100,17 @@ async def batch_manual_import_task(
             i += 1 # 处理失败，移动到下一个
 
     comment_part = f"共获取 {total_added_comments} 条弹幕" if total_added_comments > 0 else "暂无弹幕数据"
-    final_message = f"批量导入完成。共处理 {total_items} 个条目，{comment_part}。"
-    if skipped_items > 0:
-        final_message += f" {skipped_items} 个因已存在而被跳过。"
-    if failed_items > 0:
-        final_message += f" {failed_items} 个条目处理失败。"
-    raise TaskSuccess(final_message)
+    # 已存在是有效的幂等结果，不计为新增成功，也不算失败。
+    success_count = total_items - failed_items - skipped_items
+    all_failed = failed_items > 0 and failed_items == total_items
+    outcome = "失败" if all_failed else "完成"
+    final_message = (
+        f"批量导入{outcome}。共处理 {total_items} 个条目，成功 {success_count} 个，"
+        f"跳过 {skipped_items} 个，失败 {failed_items} 个，{comment_part}。"
+    )
+    if all_failed:
+        raise TaskFailed(final_message)
+    raise TaskSuccess(final_message, result={
+        "success_count": success_count, "skipped_count": skipped_items, "failed_count": failed_items,
+    })
 

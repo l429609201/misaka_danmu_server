@@ -3,14 +3,13 @@
 import asyncio
 import json
 import logging
+from importlib import import_module
+from inspect import isabstract, isclass
+from pkgutil import iter_modules
 from typing import Callable, Dict, List, Optional, Any
 
 from src.notification.base import BaseNotificationChannel, ChannelCapability, RenderedMessage
-from src.notification.bark import BarkChannel
-from src.notification.qqbot import QQBotChannel
-from src.notification.serverchan import ServerChanChannel
-from src.notification.telegram import TelegramChannel
-from src.notification.wechat import WeChatChannel
+from src import notification as notification_package
 from src.notification.messages.base import NotificationMessage
 from src.schemas.notification import canonical_channel_type, channel_config_for_type, is_push_only_channel
 from src.services.service_container import get_database_service
@@ -26,10 +25,30 @@ class NotificationManager:
         self._db = get_database_service()
         self.notification_service = notification_service
         self.channels: Dict[int, BaseNotificationChannel] = {}  # channel_id -> instance
-        self._channel_classes: Dict[str, type] = {
-            cls.channel_type: cls
-            for cls in (TelegramChannel, QQBotChannel, WeChatChannel, ServerChanChannel, BarkChannel)
-        }
+        self._channel_classes = self._discover_channel_classes()
+
+    @staticmethod
+    def _discover_channel_classes() -> Dict[str, type]:
+        """仅发现内置通知包中的具体渠道，不从配置或外部路径导入代码。"""
+        classes: Dict[str, type] = {}
+        for module_info in iter_modules(notification_package.__path__):
+            if module_info.ispkg or module_info.name.startswith("_"):
+                continue
+            name = f"{notification_package.__name__}.{module_info.name}"
+            try:
+                module = import_module(name)
+            except ImportError:
+                logger.exception("通知模块 %s 无法加载，其余渠道继续可用", name)
+                continue
+            for cls in vars(module).values():
+                if not isclass(cls) or cls.__module__ != name or not issubclass(cls, BaseNotificationChannel) or isabstract(cls):
+                    continue
+                if not isinstance(cls.channel_type, str) or not cls.channel_type:
+                    continue
+                if cls.channel_type in classes and classes[cls.channel_type] is not cls:
+                    raise ValueError(f"通知渠道类型重复注册: {cls.channel_type}")
+                classes[cls.channel_type] = cls
+        return classes
 
     async def _get_proxy_url(self) -> str:
         """从数据库读取全局代理 URL（仅 http_socks 模式下有效）"""

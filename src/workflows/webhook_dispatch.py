@@ -33,7 +33,19 @@ class WebhookDispatchContext:
     ai_service: AIService
     rate_limiter: RateLimiter
     title_recognition_manager: TitleRecognitionWorkflow
-    notification_service: Any = None
+
+
+@dataclass
+class WebhookDispatchResult:
+    """分别记录真实入队、重复请求和处理失败，不把去重算作新任务。"""
+
+    submitted: int = 0
+    duplicate: int = 0
+    failed: int = 0
+
+    def summary(self) -> str:
+        """返回派发统计，不把入队描述为导入完成。"""
+        return f"新提交 {self.submitted} 个，已在队列 {self.duplicate} 个，处理失败 {self.failed} 个。"
 
 
 async def submit_webhook_search(event: WebhookImportEvent, context: WebhookDispatchContext) -> None:
@@ -53,12 +65,13 @@ async def submit_webhook_search(event: WebhookImportEvent, context: WebhookDispa
     await context.task_manager.submit_task(
         task_coro, event.task_title, unique_key=event.unique_key,
         task_type="webhook_search",
-        task_parameters={"webhookSource": event.webhook_source, **event.payload},
+        task_parameters={**event.payload, "webhookSource": event.webhook_source,
+                         "notification_event": "webhook_import_dispatch"},
     )
 
 
 async def dispatch_webhook_import(event: WebhookImportEvent, context: WebhookDispatchContext) -> None:
-    """应用开关和过滤规则，发送通知，再持久化延迟或立即提交。"""
+    """应用开关和过滤规则，再持久化延迟或立即提交。"""
     config = context.config_service
     if (await config.get("webhookEnabled", "true")).lower() != "true":
         logger.info("Webhook 功能已全局禁用，忽略请求。")
@@ -82,21 +95,7 @@ async def dispatch_webhook_import(event: WebhookImportEvent, context: WebhookDis
     delay_text = await config.get("webhookDelayedImportHours", "24")
     delay_hours = int(delay_text) if delay_text.isdigit() else 24
 
-    if context.notification_service is not None:
-        try:
-            await context.notification_service.emit_event("webhook_triggered", {
-                "anime_title": event.payload.get("animeTitle", "未知"),
-                "webhook_source": event.webhook_source,
-                "task_title": event.task_title,
-                "delayed": delayed,
-                "delay_hours": delay_hours if delayed else 0,
-                "season": event.payload.get("season"),
-                "episode": event.payload.get("currentEpisodeIndex"),
-                "media_type": event.payload.get("mediaType", ""),
-                "year": event.payload.get("year"),
-            })
-        except Exception as exc:
-            logger.error("发射 webhook_triggered 事件失败: %s", exc)
+    # 延迟写入与即时入队都不代表导入成功；结果通知由执行任务负责。
 
     if delayed:
         db = get_database_service()
@@ -121,27 +120,12 @@ async def dispatch_webhook_import(event: WebhookImportEvent, context: WebhookDis
         logger.info("Webhook 任务 %s 已在队列中，忽略重复提交。", event.unique_key)
 
 
-async def dispatch_pending_webhooks(task_ids: list[int], context: WebhookDispatchContext) -> int:
+async def dispatch_pending_webhooks(task_ids: list[int], context: WebhookDispatchContext) -> WebhookDispatchResult:
     """手动提交选中的延迟记录，失败时保留以便重试。"""
     db = get_database_service()
     async with db.transaction():
         pending = await db.webhook_task.get_pending_by_ids(task_ids)
-    submitted = 0
-    for task in pending:
-        try:
-            event = _event_from_task(task)
-            try:
-                await submit_webhook_search(event, context)
-            except HTTPException as exc:
-                if exc.status_code != status.HTTP_409_CONFLICT:
-                    raise
-                logger.info("Webhook 任务 %s 已在队列中，清理延迟记录", task["id"])
-            async with db.transaction():
-                await db.webhook_task.delete(task["id"])
-            submitted += 1
-        except Exception:
-            logger.exception("手动派发 Webhook 任务 %s 失败，保留记录", task["id"])
-    return submitted
+    return await _dispatch_records(pending, context, mark_failed=False)
 
 
 async def dispatch_due_webhooks(
@@ -149,7 +133,7 @@ async def dispatch_due_webhooks(
     progress_callback: Callable[[int, str], Any],
     *,
     include_future: bool = False,
-) -> None:
+) -> WebhookDispatchResult:
     """逐条提交待处理任务；手动运行时可跳过计划时间限制。"""
     db = get_database_service()
     async with db.transaction():
@@ -158,25 +142,37 @@ async def dispatch_due_webhooks(
             if include_future
             else await db.webhook_task.get_due_snapshots()
         )
-    if not due_tasks:
-        await progress_callback(100, "没有需要处理的 Webhook 任务。")
-        return
+    return await _dispatch_records(due_tasks, context, mark_failed=True, progress_callback=progress_callback)
 
-    for index, task in enumerate(due_tasks, start=1):
-        await progress_callback(int(index / len(due_tasks) * 100), f"正在处理任务 {index}/{len(due_tasks)}: {task['title']}")
+
+async def _dispatch_records(
+    records: list[dict[str, Any]], context: WebhookDispatchContext, *, mark_failed: bool,
+    progress_callback: Callable[[int, str], Any] | None = None,
+) -> WebhookDispatchResult:
+    db = get_database_service()
+    result = WebhookDispatchResult()
+    for index, task in enumerate(records, start=1):
+        if progress_callback:
+            await progress_callback(int((index - 1) / len(records) * 100), f"正在处理任务 {index}/{len(records)}: {task['title']}")
         try:
             try:
                 await submit_webhook_search(_event_from_task(task), context)
             except HTTPException as exc:
                 if exc.status_code != status.HTTP_409_CONFLICT:
                     raise
-                logger.info("Webhook 任务 %s 已在队列中，移除重复延迟请求", task["id"])
+                result.duplicate += 1
+            else:
+                result.submitted += 1
+            # 入队和清理是两个操作；清理失败不能抹掉已入队的事实。
             async with db.transaction():
                 await db.webhook_task.delete(task["id"])
         except Exception:
-            logger.exception("处理 Webhook 任务 %s 失败，保留失败记录", task["id"])
-            async with db.transaction():
-                await db.webhook_task.update_status(task["id"], "failed")
+            result.failed += 1
+            logger.exception("处理 Webhook 任务 %s 失败，保留记录", task["id"])
+            if mark_failed:
+                async with db.transaction():
+                    await db.webhook_task.update_status(task["id"], "failed")
+    return result
 
 
 def _event_from_task(task: dict[str, Any]) -> WebhookImportEvent:

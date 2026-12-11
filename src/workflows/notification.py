@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 from src.notification.base import BaseNotificationChannel, ChannelCapability, RenderedMessage
@@ -58,11 +59,12 @@ class NotificationWorkflow:
             window = await config.get("notificationSurgeWindowSeconds", "30")
             threshold = await config.get("notificationSurgeThreshold", "5")
             try:
-                window_value = float(window)
+                parsed_window = float(window)
+                window_value = parsed_window if math.isfinite(parsed_window) and parsed_window > 0 else 30.0
             except (ValueError, TypeError):
                 window_value = 30.0
             try:
-                threshold_value = int(threshold)
+                threshold_value = max(1, int(threshold))
             except (ValueError, TypeError):
                 threshold_value = 5
             self._aggregator.configure_surge(str(enabled).lower() == "true", window_value, threshold_value)
@@ -73,7 +75,8 @@ class NotificationWorkflow:
     @property
     def channels(self) -> Dict[int, BaseNotificationChannel]:
         """获取当前渠道快照，重载渠道后无需重建流程。"""
-        return self.manager.get_all_channels()
+        # 投递跨越 await；固定本轮收件人，避免渠道热重载中断其他收件人的发送。
+        return dict(self.manager.get_all_channels())
 
     # 旧事件名 → (操作类型, 触发来源) 的映射。
     # why：messages/registry.py 已随通用事件系统移除，旧的 self._registry 调用会抛
@@ -190,19 +193,8 @@ class NotificationWorkflow:
 
         await self.notify_event_v2(event_ctx)
 
-    async def notify_event_v2(self, event_ctx: EventContext):
-        """通用事件入口 V2 — 使用 EventContext 处理通用事件
-
-        流程：
-        1. 解析事件到模板 ID（TemplateResolver）
-        2. 遍历所有已启用渠道
-        3. 判断每个渠道的发送范围（SubscriptionMatcher）
-        4. 创建统一消息对象（UnifiedTaskMessage/UnifiedSystemMessage）
-        5. 发送到匹配的渠道
-
-        Args:
-            event_ctx: 事件上下文对象
-        """
+    async def notify_event_v2(self, event_ctx: EventContext) -> None:
+        """解析事件到消息后统一收集；立即发送和延迟摘要都在投递时检查订阅。"""
         # 第一步：解析模板 ID
         template_id = TemplateResolver.resolve(event_ctx)
         if not template_id:
@@ -227,26 +219,7 @@ class NotificationWorkflow:
         # 设置消息类型为模板 ID
         message.message_type = template_id
 
-        # 第三步：遍历渠道并判断发送范围
-        for ch_id, channel in self.channels.items():
-            try:
-                scopes = SubscriptionMatcher.channel_scopes(channel.config)
-
-                # 判断是否应该发送
-                should_send = SubscriptionMatcher.should_send(event_ctx, scopes)
-
-                if not should_send:
-                    logger.debug(f"渠道 {ch_id} 不订阅此事件: {event_ctx.to_dict()}")
-                    continue
-
-                # 模板读取与渲染在编排层短事务完成，渠道层只负责发送。
-                rendered = await self.prepare_rendered(message, channel)
-                await channel.send_rendered(rendered)
-
-                logger.info(f"渠道 {ch_id} 发送通用事件成功: template={template_id}")
-
-            except Exception as e:
-                logger.error(f"渠道 {ch_id} 发送通用事件失败: {e}", exc_info=True)
+        await self.notify_message(message)
 
     async def prepare_rendered(self, message: NotificationMessage, channel: BaseNotificationChannel) -> RenderedMessage:
         """读取模板后按渠道能力加载原图，图片失败保留文本和现有渠道降级。"""
@@ -294,8 +267,8 @@ class NotificationWorkflow:
                 rendered = await self.prepare_rendered(message, channel)
                 # 仅对支持图片的渠道尝试附加聚合海报（异步，不阻塞业务主流程——
                 # 通知本身已在任务完成后异步发出）。失败静默降级为纯文字。
-                caps = channel.get_capabilities()
-                if message.image_enabled and caps.supports(ChannelCapability.IMAGES):
+                if (message.image_enabled and type(message).build_image_bytes is not NotificationMessage.build_image_bytes
+                        and channel.get_capabilities().supports(ChannelCapability.IMAGES)):
                     if not _collage_tried:
                         _collage_tried = True
                         _collage_cache = await self._build_collage_for(message)

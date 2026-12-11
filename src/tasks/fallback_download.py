@@ -45,10 +45,10 @@ async def match_fallback_download_task(
     依赖 scraper_manager/rate_limiter/config_service 由提交入口通过 coro_factory 注入；
     恢复场景由上层 TaskRecoveryResolver 重建 coro_factory 并注入执行依赖。
 
-    Returns:
-        str: 任务完成消息
     Raises:
-        TaskSuccess: 未获取到弹幕（正常结束，非失败）
+        TaskSuccess: 下载并保存完成。
+        TaskFailed: 源站未返回弹幕，不建库。
+        TaskPauseForRateLimit: 达到速率上限，稍后重试。
     """
     # 任务会话仅作为调度契约保留，业务流程自持短事务。
     try:

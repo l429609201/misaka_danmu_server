@@ -579,7 +579,7 @@ async def import_media_items(
         queue_type="download",
         unique_key=unique_key,
         task_type="import_media_items",
-        task_parameters={"itemIds": item_ids_list}
+        task_parameters={"itemIds": item_ids_list, "notification_event": "import_dispatch"}
     )
 
     return {"message": "媒体项导入任务已提交", "taskId": task_id}
@@ -643,7 +643,7 @@ async def import_all_unimported_media_items(
         queue_type="download",
         unique_key=unique_key,
         task_type="import_all_unimported",
-        task_parameters={"serverId": server_id, "mediaType": media_type}
+        task_parameters={"serverId": server_id, "mediaType": media_type, "notification_event": "import_dispatch"}
     )
 
     return {

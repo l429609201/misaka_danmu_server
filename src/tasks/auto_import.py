@@ -119,7 +119,9 @@ async def auto_search_and_import_task(
                 execution_task_id, _ = await task_manager.submit_task(
                     task_coro, library_import["title"],
                     unique_key=library_import["unique_key"],
-                    task_type="generic_import", task_parameters=parameters,
+                    task_type="generic_import",
+                    # 通知来源只写入快照，不传给通用下载处理器。
+                    task_parameters={**parameters, "notification_event": "auto_import"},
                     queue_type="download",
                 )
                 profiler.record_step("触发导入任务（库内源）", profiler.total_duration_ms)
@@ -154,7 +156,7 @@ async def auto_search_and_import_task(
 
         execution_task_id = await submit_import_task(
             task_manager=task_manager,
-            task_parameters=task_parameters,
+            task_parameters={**task_parameters, "notification_event": "auto_import"},
             task_title=task_title,
             queue_type="download",
         )

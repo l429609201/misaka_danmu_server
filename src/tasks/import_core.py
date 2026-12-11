@@ -223,7 +223,8 @@ async def generic_import_task(
         )
     finally:
         await profiler.flush()
-    raise TaskSuccess(final_message, result=counts.model_dump())
+    # 部分分集失败时不能把零净增通知成追更无变化。
+    raise TaskSuccess(final_message, result={**counts.model_dump(), "failed_count": failed_episodes_count})
 
 
 async def edited_import_task(

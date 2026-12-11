@@ -48,7 +48,7 @@ class ImportBaseMixin:
             task_id, _ = await self.task_manager.submit_task(
                 coro_factory=task_coro, title=task_title,
                 task_type="auto_import",
-                task_parameters=payload.model_dump()
+                task_parameters={**payload.model_dump(), "notification_event": "auto_import_dispatch"}
             )
             type_label = {"keyword": "关键词", "tmdb": "TMDB", "tvdb": "TVDB",
                           "douban": "豆瓣", "imdb": "IMDB", "bangumi": "Bangumi"}.get(search_type, search_type)

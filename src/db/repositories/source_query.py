@@ -300,6 +300,16 @@ class SourceQueryRepository:
 
         return dict(row._mapping)
 
+    async def get_auto_finish_candidates(self) -> List[Dict[str, Any]]:
+        """一次读取追更源的 TMDB 查询快照，避免网络请求占用事务。"""
+        stmt = (
+            select(AnimeSource.id.label("source_id"), Anime.title, AnimeMetadata.tmdbId)
+            .join(Anime, AnimeSource.animeId == Anime.id)
+            .outerjoin(AnimeMetadata, Anime.id == AnimeMetadata.animeId)
+            .where(AnimeSource.incrementalRefreshEnabled.is_(True))
+        )
+        return [dict(row) for row in (await self._session.execute(stmt)).mappings()]
+
     async def get_incremental_refresh_sources(self) -> List[Dict[str, Any]]:
         """
         获取所有启用增量刷新且未完结的数据源

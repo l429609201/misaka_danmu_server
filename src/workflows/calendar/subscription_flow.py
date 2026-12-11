@@ -139,7 +139,8 @@ async def _submit_auto_import(body: SubscribeRequest, user: User, context: Calen
     task_id, _ = await context.task_manager.submit_task(
         task_coro, task_title,
         unique_key=f"calendar-subscribe-{'-'.join(unique_key_parts)}",
-        task_type="auto_import", task_parameters=payload.model_dump(),
+        task_type="auto_import",
+        task_parameters={**payload.model_dump(), "notification_event": "auto_import_dispatch"},
     )
     return task_id
 
