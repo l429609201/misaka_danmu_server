@@ -22,35 +22,15 @@ MCP (Model Context Protocol) Server 模块
 
 import logging
 import secrets
-import ipaddress
 
 from fastapi import FastAPI, Depends, HTTPException, Request, status
 from src.services.database_service import DatabaseService
 from src.services.service_container import get_database_service
 from src.services.config_service import ConfigService
-from src.api.middleware import normalize_ip
+from src.utils.auth.ip import resolve_client_ip
 from src.utils.diagnostics.audit_logging import build_audit_request_headers, capture_audit_request_body
 
 logger = logging.getLogger(__name__)
-
-
-def _resolve_client_ip(request: Request, trusted_networks: list) -> str:
-    """解析真实客户端 IP（支持反向代理和 CIDR 白名单）"""
-    client_ip_str = normalize_ip(request.client.host if request.client else "127.0.0.1")
-    is_trusted = False
-    if trusted_networks:
-        try:
-            client_addr = ipaddress.ip_address(client_ip_str)
-            is_trusted = any(client_addr in network for network in trusted_networks)
-        except ValueError:
-            pass
-    if is_trusted:
-        x_forwarded_for = request.headers.get("x-forwarded-for")
-        if x_forwarded_for:
-            client_ip_str = normalize_ip(x_forwarded_for.split(',')[0].strip())
-        else:
-            client_ip_str = normalize_ip(request.headers.get("x-real-ip", client_ip_str))
-    return client_ip_str
 
 
 async def _verify_mcp_api_key(
@@ -70,14 +50,10 @@ async def _verify_mcp_api_key(
 
     # --- 解析真实客户端 IP ---
     trusted_proxies_str = await config_service.get("trustedProxies", "")
-    trusted_networks = []
-    if trusted_proxies_str:
-        for proxy_entry in trusted_proxies_str.split(','):
-            try:
-                trusted_networks.append(ipaddress.ip_network(proxy_entry.strip()))
-            except ValueError:
-                pass
-    client_ip_str = _resolve_client_ip(request, trusted_networks)
+    # 审计使用与登录一致的可信代理边界；无法确认来源时不冒记为本机。
+    client_ip_str = resolve_client_ip(
+        request.client.host if request.client else "", request.headers, trusted_proxies_str or "",
+    ) or "unknown"
     endpoint = request.url.path
 
     # 审计日志只读取小请求体，并按结构递归脱敏，避免泄密和内存放大。

@@ -24,9 +24,30 @@ instance.interceptors.request.use(
   error => Promise.reject(error)
 )
 
+let pendingRenewal
+
+export function renewWhitelistSession() {
+  // 白名单由服务端判定；多个请求同时过期时只申请一次新会话。
+  if (!pendingRenewal) {
+    pendingRenewal = axios.post('/api/ui/auth/auto-login', null, { timeout: 10000 }).then(({ data }) => {
+      if (!data?.accessToken || !(data.expiresIn > 0)) throw new Error('自动登录未返回有效会话')
+      Cookies.set('danmu_token', data.accessToken, {
+        expires: data.expiresIn / 1440, path: '/', secure: location.protocol === 'https:', sameSite: 'lax',
+      })
+      return data.accessToken
+    }).finally(() => { pendingRenewal = undefined })
+  }
+  return pendingRenewal
+}
+
+export function goToLogin() {
+  Cookies.remove('danmu_token', { path: '/' })
+  if (location.pathname !== '/login') location.replace('/login')
+}
+
 instance.interceptors.response.use(
   res => res,
-  error => {
+  async error => {
     const requestUrl = error.config?.url || ''
     const isAuthFlowRequest = [
       '/api/ui/auth/token',
@@ -38,11 +59,22 @@ instance.interceptors.response.use(
 
     // 401 未授权：自动清理 token 并跳转登录页
     // 登录流程接口交给登录页自己处理，避免旧 token/自动跳转干扰正常登录。
-    if (error.response?.status === 401 && !isAuthFlowRequest) {
-      Cookies.remove('danmu_token', { path: '/' })
-      // 避免在登录页重复跳转
-      if (!window.location.pathname.includes('/login')) {
-        window.location.href = '/login'
+    if (error.response?.status === 401 && !isAuthFlowRequest && location.pathname !== '/login' &&
+        requestUrl.startsWith('/api/ui/')) {
+      const config = error.config
+      if (config._renewed) {
+        goToLogin()
+      } else {
+        try {
+          const current = Cookies.get('danmu_token')
+          if (!current || config.headers?.Authorization === `Bearer ${current}`) {
+            await renewWhitelistSession()
+          }
+          // 只重放读取请求，写操作不得因续期而重复执行。
+          if (['get', 'head'].includes(config.method)) return instance({ ...config, _renewed: true })
+        } catch {
+          goToLogin()
+        }
       }
     }
 

@@ -566,7 +566,7 @@ def _rescue_title_from_brackets(raw: str) -> Optional[str]:
     return None
 
 
-def _post_correct(result: ParseResult, raw: str) -> ParseResult:
+def _post_correct(result: ParseResult, raw: str, *, explicit_coordinates: bool = False) -> ParseResult:
     """
     【阶段D】后处理纠偏：对解析结果做一遍"体检"，修正明显错误。
 
@@ -576,7 +576,7 @@ def _post_correct(result: ParseResult, raw: str) -> ParseResult:
     纠偏规则（按优先级）：
     1. 年份被误当作集数（episode>1900 且无季号）→ 清空集数并判为电影；
     2. 【硬规则】只要有 season 或 episode → 一律 TV，禁止 is_movie；有集无季补 season=1；
-    3. 剧场版特征词优先级最高 → 强制电影并清空季集；
+    3. 仅无明确季集标记时，剧场版特征词可覆盖裸数字集号；
     4. 标题为技术垃圾 → 从原始文件名括号块回捞标题。
 
     :param result: 待纠偏的解析结果
@@ -601,8 +601,8 @@ def _post_correct(result: ParseResult, raw: str) -> ParseResult:
             # 有集无季：默认第 1 季，避免下游季度过滤取不到值
             result.season = 1
 
-    # 规则3：剧场版/movie 特征词优先级最高（真电影不该有季集）
-    if is_movie_by_title(raw):
+    # “剧场版 2”可指电影续作；但片名里的“剧场版”不能抹掉明确的 S01E01。
+    if not explicit_coordinates and is_movie_by_title(raw):
         if not result.is_movie:
             logger.debug(f"[纠偏] 命中剧场版特征词，强制判为电影并清空季集")
         result.is_movie = True
@@ -925,7 +925,7 @@ def parse_filename(filename: str) -> Optional[ParseResult]:
                         episode=int(m.group('episode')),
                         original_title=full_title if en_name else None,
                         en_name=en_name, **meta),
-            name
+            name, explicit_coordinates=True
         )
     # ── 阶段C 梯队2: S 与集号被分隔符隔开（"标题 S01 - 03"、"标题.S1.03"）──
     m = re.search(
@@ -946,7 +946,7 @@ def parse_filename(filename: str) -> Optional[ParseResult]:
                         episode=int(m.group('episode')),
                         original_title=full_title if en_name else None,
                         en_name=en_name, **meta),
-            name
+            name, explicit_coordinates=True
         )
     # ── 阶段C 梯队3: 中文集数（第N集/话/話/期/回），国内最常见 ──
     # 季号可能出现在标题里（如"凡人修仙传 第二季 第3集"），交由 extract_season_from_title 提取
@@ -976,7 +976,7 @@ def parse_filename(filename: str) -> Optional[ParseResult]:
                         episode=int(m.group('episode')),
                         original_title=full_title if en_name else None,
                         en_name=en_name, **meta),
-            name
+            name, explicit_coordinates=True
         )
     # ── 阶段C 梯队5: 仅季号无集号（"标题 S2"、"标题 Season 2"）──
     for pattern in [
@@ -996,7 +996,7 @@ def parse_filename(filename: str) -> Optional[ParseResult]:
                 ParseResult(title=title, season=int(m.group('season')),
                             original_title=full_title if en_name else None,
                             en_name=en_name, **meta),
-                name
+                name, explicit_coordinates=True
             )
     cleaned = _strip_all_metadata(name)
     # 移除年份括号 (如 "(2024)")

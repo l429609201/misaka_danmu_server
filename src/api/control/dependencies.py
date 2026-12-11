@@ -5,7 +5,6 @@
 import re
 import logging
 import secrets
-import ipaddress
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyQuery
 from src.services.service_container import get_database_service
@@ -16,7 +15,7 @@ from src.services.metadata_service import MetadataService
 from src.services.config_service import ConfigService
 from src.rate_limiter import RateLimiter
 from src.services.ai_service import AIService
-from src.api.middleware import normalize_ip
+from src.utils.auth.ip import resolve_client_ip
 from src.utils.diagnostics.audit_logging import build_audit_request_headers, capture_audit_request_body
 
 logger = logging.getLogger(__name__)
@@ -92,30 +91,10 @@ async def verify_api_key(
     """验证 API 密钥，以短事务记录审计日志后再返回或拒绝请求。"""
     config_service: ConfigService = get_config_service(request)
     trusted_proxies_str = await config_service.get("trustedProxies", "")
-    trusted_networks = []
-    if trusted_proxies_str:
-        for proxy_entry in trusted_proxies_str.split(','):
-            try:
-                trusted_networks.append(ipaddress.ip_network(proxy_entry.strip()))
-            except ValueError:
-                logger.warning(f"无效的受信任代理IP或CIDR: '{proxy_entry.strip()}'，已忽略。")
-
-    client_ip_str = normalize_ip(request.client.host if request.client else "127.0.0.1")
-    is_trusted = False
-    if trusted_networks:
-        try:
-            client_addr = ipaddress.ip_address(client_ip_str)
-            is_trusted = any(client_addr in network for network in trusted_networks)
-        except ValueError:
-            logger.warning(f"无法将客户端IP '{client_ip_str}' 解析为有效的IP地址。")
-
-    if is_trusted:
-        x_forwarded_for = request.headers.get("x-forwarded-for")
-        if x_forwarded_for:
-            client_ip_str = normalize_ip(x_forwarded_for.split(',')[0].strip())
-        else:
-            client_ip_str = normalize_ip(request.headers.get("x-real-ip", client_ip_str))
-
+    # 审计使用与登录一致的可信代理边界；无法确认来源时不冒记为本机。
+    client_ip_str = resolve_client_ip(
+        request.client.host if request.client else "", request.headers, trusted_proxies_str or "",
+    ) or "unknown"
     # 保留请求大小限制和脱敏，审计日志不得直接保存原始凭据。
     try:
         request_headers_str = build_audit_request_headers(request)

@@ -15,10 +15,6 @@ import {
   getProviderConfig,
   setMetaData,
   setProviderConfig,
-  setBangumiConfig,
-  setTmdbConfig,
-  setTvdbConfig,
-  setDoubanConfig,
 } from '../../../apis'
 import { MyIcon } from '@/components/MyIcon'
 import {
@@ -302,44 +298,18 @@ export const Metadata = () => {
         }
       }
 
-      // 保存通用配置 + 动态字段（一次请求）
-      await setProviderConfig(selectedSource.providerName, {
-        useProxy: values.useProxy,
-        logRawResponses: values.logRawResponses,
-        ...dynamicPayload,
-      })
-
-      // 保存源特定配置
+      // 方案 B：统一一次请求保存全部表单字段；后端按源类 config_keys /
+      // configurableFields 自动过滤，无关字段会被忽略。
       const providerName = selectedSource.providerName
-      if (providerName === 'bangumi') {
-        await setBangumiConfig({
-          bangumiToken: values.bangumiToken,
-          bangumiClientId: values.bangumiClientId,
-          bangumiClientSecret: values.bangumiClientSecret,
-          authMode: values.authMode || 'token', // 保存认证模式
-        })
-      } else if (providerName === 'tmdb') {
-        await setTmdbConfig({
-          tmdbApiKey: values.tmdbApiKey,
-          tmdbApiBaseUrl: values.tmdbApiBaseUrl,
-          tmdbImageBaseUrl: values.tmdbImageBaseUrl,
-        })
-      } else if (providerName === 'tvdb') {
-        await setTvdbConfig({
-          tvdbApiKey: values.tvdbApiKey,
-        })
-      } else if (providerName === 'douban') {
-        await setDoubanConfig({
-          doubanCookie: values.doubanCookie,
-        })
-      } else if (providerName === 'imdb') {
-        await setProviderConfig(providerName, {
-          imdbUseApi: values.imdbUseApi ?? true,
-          imdbEnableFallback: values.imdbEnableFallback ?? true,
-        })
-      } else if (providerName === 'trakt') {
-        // Trakt OAuth 走内置 CF Worker，无需保存配置
+      const payload = { ...values, ...dynamicPayload }
+      if (providerName === 'bangumi') payload.authMode = values.authMode || 'token'
+      if (providerName === 'imdb') {
+        payload.imdbUseApi = values.imdbUseApi ?? true
+        payload.imdbEnableFallback = values.imdbEnableFallback ?? true
       }
+      // 去掉未填写的字段，避免把 undefined 写成空字符串覆盖已存值
+      Object.keys(payload).forEach(k => payload[k] === undefined && delete payload[k])
+      await setProviderConfig(providerName, payload)
 
       messageApi.success(t('metadata.saveSuccess'))
       setIsModalOpen(false)

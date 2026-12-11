@@ -25,8 +25,6 @@ from src.schemas.control.settings import ProxySettingsResponse, ProxySettingsUpd
 from src.core import get_config_schema
 from src.services.scraper_manager import ScraperManager
 from src.services.metadata_service import MetadataService
-from src.services.scheduler import SchedulerManager
-from src.workflows.scheduled_tasks import ScheduledTaskWorkflow
 from src.ai.ai_prompts import (
     DEFAULT_AI_MATCH_PROMPT,
     DEFAULT_AI_SEASON_MAPPING_PROMPT,
@@ -41,7 +39,7 @@ from src.utils import DanmakuPathTemplate
 
 from src.api.dependencies import (
     get_scraper_manager, get_metadata_service, get_config_service,
-    get_ai_service, get_scheduler_manager
+    get_ai_service,
 )
 from src.schemas.ui_models import (
     ProxyTestResult, ProxyTestRequest, FullProxyTestResponse,
@@ -673,10 +671,9 @@ async def update_config_item(
     config_key: str,
     payload: Dict[str, Any],  # 修正：允许任意类型的值,避免前端传递undefined时报错
     current_user: User = Depends(get_current_user),
-    db: DatabaseService = Depends(get_database_service),
     config_service: ConfigService = Depends(get_config_service)
 ):
-    """更新数据库中单个配置项的值。"""
+    """校验单项配置后，由配置服务统一写入并失效缓存。"""
     value = payload.get("value")
     if value is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Missing 'value' in request body")
@@ -690,12 +687,7 @@ async def update_config_item(
         if not 1 <= expire_minutes <= 30 * 24 * 60:
             raise HTTPException(status_code=400, detail="JWT 有效期必须在 1～43200 分钟之间")
 
-    # 确保value是字符串类型
-    value_str = str(value) if value is not None else ""
-
-    async with db.transaction():
-        await db.config.upsert(config_key, value_str)
-    config_service.invalidate(config_key)
+    await config_service.set(config_key, str(value))
 
     logger.info(f"用户 '{current_user.username}' 更新了配置项 '{config_key}'。")
 
@@ -746,40 +738,6 @@ async def get_provider_settings(
         return await metadata_manager.getProviderConfig(providerName)
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(e))
-
-
-
-@router.put("/config/provider/{providerName}", status_code=status.HTTP_204_NO_CONTENT, summary="更新指定元数据源的配置")
-async def set_provider_settings(
-    providerName: str,
-    settings: Dict[str, Any],
-    current_user: User = Depends(get_current_user),
-    config_service: ConfigService = Depends(get_config_service),
-    metadata_manager: MetadataService = Depends(get_metadata_service),
-    scheduler_manager: SchedulerManager = Depends(get_scheduler_manager)
-):
-    """批量更新指定元数据源的相关配置。config keys 从源类自动获取，无需硬编码。"""
-    keys_to_update = metadata_manager.get_config_keys(providerName)
-    # config_service.set 本身就是异步写入；此处直接逐项等待，避免把其返回的 None 误传给 gather。
-    for key in keys_to_update:
-        if key in settings:
-            await config_service.set(key, settings[key])
-    logger.info(f"用户 '{current_user.username}' 更新了元数据源 '{providerName}' 的配置。")
-
-    # 方案甲：保存 Bangumi 配置时，按「开关 + cron」自动维护 bangumi-data 同步调度任务
-    if providerName == "bangumi" and ("bangumiDataSyncEnabled" in settings or "bangumiDataSyncCron" in settings):
-        try:
-            enabled_raw = settings.get("bangumiDataSyncEnabled")
-            if isinstance(enabled_raw, bool):
-                enabled = enabled_raw
-            elif enabled_raw is not None:
-                enabled = str(enabled_raw).lower() == "true"
-            else:
-                enabled = (await config_service.get("bangumiDataSyncEnabled", "false")).lower() == "true"
-            cron = settings.get("bangumiDataSyncCron") or await config_service.get("bangumiDataSyncCron", "0 4 * * *")
-            await ScheduledTaskWorkflow(scheduler_manager, get_database_service()).sync_bangumi_data_schedule(enabled, cron)
-        except Exception as e:
-            logger.error(f"维护 bangumi-data 同步调度任务失败: {e}", exc_info=True)
 
 
 

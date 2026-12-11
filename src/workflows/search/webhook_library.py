@@ -32,4 +32,13 @@ async def find_webhook_favorite(
         logger.info(
             f"Webhook 任务: 数据库年份({effective_year}) 与 webhook 年份({year}) 不一致，使用数据库年份进行搜索"
         )
-    return source, effective_year
+    if source is None:
+        return None, effective_year
+    # 收藏记录只提供源标识；导入任务使用已命中作品的规范标题、类型和封面。
+    return {
+        **source,
+        "animeTitle": anime["title"],
+        "mediaType": anime["type"],
+        "localImagePath": anime.get("localImagePath"),
+        "imageUrl": anime.get("imageUrl"),
+    }, effective_year

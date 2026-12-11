@@ -5,6 +5,8 @@ from typing import Any, Callable
 
 from src.rate_limiter import RateLimitExceededError
 from src.schemas import ProviderEpisodeInfo
+from src.schemas.import_schemas import ImportCounts
+from src.utils.parsing.filename_parser import format_episode_ranges
 from src.services.service_container import get_database_service
 from src.utils.diagnostics.task_exceptions import TaskFailed
 from src.workflows.danmaku_import import save_danmaku_for_episode
@@ -16,7 +18,7 @@ logger = logging.getLogger(__name__)
 async def refresh_stored_source(
     source_id: int, manager: Any, rate_limiter: Any,
     progress_callback: Callable, config_service: Any,
-) -> str:
+) -> tuple[str, dict]:
     """刷新已有源的全部分集，保持空响应和弹幕未增加时的原有策略。"""
     db = get_database_service()
     async with db.transaction():
@@ -35,6 +37,7 @@ async def refresh_stored_source(
         ]
     if not episodes:
         raise TaskFailed("刷新失败：该源没有已存储的分集。请先导入分集。")
+    counts = ImportCounts()
     added_total = 0
     succeeded, skipped, failures = [], [], {}
     total = len(episodes)
@@ -62,8 +65,9 @@ async def refresh_stored_source(
                         await db.episode.update_fetch_time(episode_id)
                     skipped.append(index)
                     break
+                counts.comment_count += len(comments)
                 added = await save_danmaku_for_episode(
-                    episode_id, comments, config_service, update_fetch_time_on_skip=True,
+                    episode_id, comments, config_service, update_fetch_time_on_skip=True, counts=counts,
                 )
                 if added > 0:
                     added_total += added
@@ -94,4 +98,6 @@ async def refresh_stored_source(
         message += f"\n失败 {len(failures)} 集:\n" + "\n".join(details[:10])
         if len(details) > 10:
             message += f"\n... 还有 {len(details) - 10} 条失败记录"
-    return message
+    # 只发布成功刷新的集号，跳过与失败不能冒充成功。
+    counts.episode_range = format_episode_ranges(succeeded, separator=",")
+    return message, {**counts.model_dump(), "success_count": len(succeeded), "failed_count": len(failures)}

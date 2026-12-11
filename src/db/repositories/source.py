@@ -4,7 +4,7 @@ SourceRepository - 数据源数据访问层
 
 import logging
 from typing import Optional, List, Dict, Any
-from sqlalchemy import select, func, and_, or_, update, tuple_
+from sqlalchemy import delete, select, func, and_, or_, update, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -543,6 +543,14 @@ class SourceRepository(BaseRepository[AnimeSource]):
             moved_count += 1
 
         await self._session.flush()
+        # 只移除本次搬空的原源关联；同季度其他来源、目标源和弹幕文件均保留。
+        await self._session.execute(
+            delete(AnimeSource).where(
+                AnimeSource.id == source_id,
+                AnimeSource.id != target_source.id,
+                ~select(Episode.id).where(Episode.sourceId == AnimeSource.id).exists(),
+            ).execution_options(synchronize_session=False)
+        )
         logger.info(f"成功将 {moved_count} 个分集从源 {source_id} 移动到目标媒体 {target_anime_id}")
 
         return moved_count

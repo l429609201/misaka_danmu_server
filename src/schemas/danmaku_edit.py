@@ -1,14 +1,28 @@
 """弹幕编辑请求、响应及嵌套 DTO；集中定义以避免 API 层模型反向依赖。"""
 
-from typing import List, Optional
+from typing import List, Literal, Optional, Self
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class TimeOffsetRequest(BaseModel):
     """时间偏移请求"""
     episodeIds: List[int] = Field(..., description="要调整的分集ID列表")
-    offsetSeconds: float = Field(..., description="偏移秒数（正数延后，负数提前）")
+    mode: Literal['fixed', 'scale'] = 'fixed'
+    offsetSeconds: Optional[float] = Field(None, allow_inf_nan=False, description="偏移秒数（正数延后，负数提前）")
+    sourceDurationSeconds: Optional[float] = Field(None, gt=0, allow_inf_nan=False, strict=True)
+    targetDurationSeconds: Optional[float] = Field(None, gt=0, allow_inf_nan=False, strict=True)
+
+    @model_validator(mode='after')
+    def validate_timing(self) -> Self:
+        """旧请求默认固定偏移；比例时长只适用于一个分集。"""
+        if self.mode == 'fixed':
+            if self.offsetSeconds is None or self.sourceDurationSeconds is not None or self.targetDurationSeconds is not None:
+                raise ValueError('固定偏移需要 offsetSeconds，不能指定时长')
+        elif (len(self.episodeIds) != 1 or self.offsetSeconds is not None
+              or self.sourceDurationSeconds is None or self.targetDurationSeconds is None):
+            raise ValueError('比例校时需要一个分集、来源时长和目标时长，不能指定偏移量')
+        return self
 
 
 class TimeOffsetResponse(BaseModel):

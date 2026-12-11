@@ -165,7 +165,6 @@ async def import_edited_episodes(
     task_manager = get_task_manager()
     scraper_manager = get_scraper_manager()
     rate_limiter = get_rate_limiter()
-    metadata_manager = get_metadata_service()
     config_service = get_config_service()
     title_recognition_manager = get_title_recognition_manager()
     # 预先应用识别词转换来生成正确的任务标题
@@ -185,10 +184,8 @@ async def import_edited_episodes(
             logger.warning(f"编辑导入任务标题识别词转换失败: {e}")
 
     task_title = f"编辑后导入: {display_title} ({request_data.provider})"
-    task_coro = lambda session, callback: tasks.edited_import_task(
-        request_data=request_data,
-        progress_callback=callback,
-        session=session,
+    task_coro = task_manager.build_task_coro_factory(
+        "edited_import", request_data=request_data,
         manager=scraper_manager,
         config_service=config_service,
         rate_limiter=rate_limiter,
@@ -205,6 +202,8 @@ async def import_edited_episodes(
     # episode 取首集索引（编辑导入可能含多集，通知展示首集即可）
     first_episode = request_data.episodes[0].episodeIndex if request_data.episodes else None
     edited_task_parameters = {
+        # 恢复需要原始编辑请求，不能用识别词转换后的通知摘要重建分集。
+        "request_data": request_data.model_dump(mode="json"),
         "animeTitle": display_title,
         "season": display_season,
         "episode": first_episode,
@@ -221,7 +220,7 @@ async def import_edited_episodes(
     try:
         task_id, _ = await task_manager.submit_task(
             task_coro, task_title, unique_key=unique_key,
-            task_parameters=edited_task_parameters,
+            task_type="edited_import", task_parameters=edited_task_parameters,
         )
     except HTTPException as e:
         # 重新抛出由 task_manager 引发的冲突错误

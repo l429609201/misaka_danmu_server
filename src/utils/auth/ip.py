@@ -12,26 +12,36 @@ def resolve_client_ip(peer_ip: str, headers: Mapping[str, str], trusted_proxies:
     try:
         peer = ipaddress.ip_address(client_ip)
     except ValueError:
-        return client_ip
-    trusted = False
+        return ""
+    networks = []
     for entry in trusted_proxies.split(","):
-        if not entry.strip():
-            continue
         try:
-            if peer in ipaddress.ip_network(entry.strip(), strict=False):
-                trusted = True
-                break
+            networks.append(ipaddress.ip_network(entry.strip(), strict=True))
         except ValueError:
             continue
-    if trusted:
-        forwarded = headers.get("x-forwarded-for", "")
-        candidate = forwarded.split(",", 1)[0].strip() if forwarded else headers.get("x-real-ip", client_ip)
+    if not any(peer in network for network in networks):
+        return client_ip
+
+    # 从直连代理向外回溯，在第一个非可信节点停止；更远的地址不是它能证明的。
+    # items() 保留 ASGI 同名头；来源不唯一时不给免登录资格。
+    entries = [(name.lower(), value) for name, value in headers.items()]
+    values = [value for name, value in entries if name == 'x-forwarded-for']
+    if not values:
+        values = [value for name, value in entries if name == 'x-real-ip']
+        if any(',' in value for value in values):
+            return ""
+    if len(values) != 1:
+        return ""
+    forwarded = values[0]
+    for hop in reversed(forwarded.split(",")):
         try:
-            return str(ipaddress.ip_address(normalize_ip(candidate.strip())))
+            address = ipaddress.ip_address(normalize_ip(hop.strip()))
         except ValueError:
-            # 无效转发头不改变地址，不能借此绕过白名单。
-            return client_ip
-    return client_ip
+            break
+        if not any(address in network for network in networks):
+            return str(address)
+    # 缺少可确认的客户端时，不把代理自身当作白名单用户。
+    return ""
 
 
 def is_ip_whitelisted(client_ip: str, whitelist: str) -> bool:

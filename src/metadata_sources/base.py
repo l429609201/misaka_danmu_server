@@ -32,6 +32,10 @@ class BaseMetadataSource(ABC):
     # 例如: {"qq": "tencent", "bilibili1": "bilibili", "qiyi": "iqiyi"}
     PLATFORM_TO_PROVIDER: Dict[str, str] = {}
 
+    # 配置驱动的调度任务声明：保存源配置时由 workflow 按「开关 + cron」自动维护对应任务。
+    # 每项键：jobType、name、enabledKey、cronKey、defaultCron；未声明的源不受影响。
+    config_schedules: List[Dict[str, str]] = []
+
     # ============ 订阅助手能力（与 BaseScraper 同款契约） ============
     # 默认 supports_subscription=False，不影响现有元数据源；声明 True 的源（如 Trakt/Bangumi）
     # 在订阅页搜索栏可被搜到并创建订阅目标，由 IncrementalRefreshJob 走 auto_import 整体导入。

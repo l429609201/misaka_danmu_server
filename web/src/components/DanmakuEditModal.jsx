@@ -4,6 +4,7 @@ import {
   Modal,
   Tabs,
   Select,
+  Radio,
   InputNumber,
   Button,
   Table,
@@ -54,6 +55,17 @@ const formatTime = (seconds) => {
   const secs = Math.floor(seconds % 60)
   return `${mins}:${secs.toString().padStart(2, '0')}`
 }
+
+// 两段格式允许总分钟超过 59，三段格式的分钟则是小时内的分量。
+const parseDuration = (text) => {
+  const clock = text.trim()
+  if (!/^(?:\d+:[0-5]\d|\d+:[0-5]\d:[0-5]\d)$/.test(clock)) return null
+  const seconds = clock.split(':').reduce((total, part) => total * 60 + Number(part), 0)
+  return Number.isSafeInteger(seconds) && seconds > 0 ? seconds : null
+}
+
+// 奇数秒片长的中点保留半秒，避免预览向下取整。
+const formatMidpoint = (duration) => formatTime(duration / 2) + (duration % 2 ? '.5' : '')
 
 // 可拖拽的合并项组件
 const SortableMergeItem = ({ item, onOffsetChange, onRemove }) => {
@@ -120,6 +132,15 @@ export const DanmakuEditModal = ({ open, onCancel, onSuccess, episodes }) => {
   const [offsetEpisodes, setOffsetEpisodes] = useState([])
   const [offsetValue, setOffsetValue] = useState(0)
   const [offsetLoading, setOffsetLoading] = useState(false)
+  const [offsetMode, setOffsetMode] = useState('fixed')
+  const [sourceDuration, setSourceDuration] = useState('')
+  const [targetDuration, setTargetDuration] = useState('')
+  const isScale = offsetMode === 'scale'
+  const sourceDurationSeconds = parseDuration(sourceDuration)
+  const targetDurationSeconds = parseDuration(targetDuration)
+  const durationsValid = sourceDurationSeconds !== null && targetDurationSeconds !== null
+  const sameDuration = durationsValid && sourceDurationSeconds === targetDurationSeconds
+  const offsetInvalid = isScale ? !durationsValid || sameDuration : !Number.isFinite(offsetValue) || offsetValue === 0
   
   // 分集拆分状态
   const [splitSourceEpisode, setSplitSourceEpisode] = useState(null)
@@ -148,6 +169,9 @@ export const DanmakuEditModal = ({ open, onCancel, onSuccess, episodes }) => {
   useEffect(() => {
     if (open && episodes?.length > 0) {
       setSelectedDetailEpisode(episodes[0].episodeId)
+      setOffsetMode('fixed')
+      setSourceDuration('')
+      setTargetDuration('')
       setOffsetEpisodes([])
       setSplitSourceEpisode(null)
       setSplitConfigs([])
@@ -181,17 +205,15 @@ export const DanmakuEditModal = ({ open, onCancel, onSuccess, episodes }) => {
       messageApi.warning(t('danmakuEdit.selectEpisodes'))
       return
     }
-    if (offsetValue === 0) {
-      messageApi.warning(t('danmakuEdit.offsetNotZero'))
-      return
-    }
+    if (offsetLoading || offsetInvalid) return
     setOffsetLoading(true)
     try {
+      // 固定偏移保留旧请求格式，比例模式不混入固定秒数。
       await applyDanmakuOffset({
         episodeIds: offsetEpisodes,
-        offsetSeconds: offsetValue,
+        ...(isScale ? { mode: 'scale', sourceDurationSeconds, targetDurationSeconds } : { offsetSeconds: offsetValue }),
       })
-      messageApi.success(t('danmakuEdit.offsetApplied', { count: offsetEpisodes.length, offset: offsetValue }))
+      messageApi.success(t(isScale ? 'danmakuEdit.scaleApplied' : 'danmakuEdit.offsetApplied', { count: offsetEpisodes.length, offset: offsetValue }))
       onSuccess?.()
     } catch (error) {
       messageApi.error(t('danmakuEdit.applyOffsetFailed') + ': ' + error.message)
@@ -464,9 +486,13 @@ export const DanmakuEditModal = ({ open, onCancel, onSuccess, episodes }) => {
   // 渲染时间偏移标签页
   const renderOffsetTab = () => (
     <div className="space-y-4">
+      <Radio.Group value={offsetMode} onChange={(e) => setOffsetMode(e.target.value)}>
+        <Radio.Button value="fixed">{t('danmakuEdit.fixedMode')}</Radio.Button>
+        <Radio.Button value="scale">{t('danmakuEdit.scaleMode')}</Radio.Button>
+      </Radio.Group>
       <div className="p-3 bg-yellow-50 dark:bg-yellow-900/20 rounded text-sm text-yellow-800 dark:text-yellow-200">
         <InfoCircleOutlined className="mr-2" />
-        {t('danmakuEdit.offsetTip')}
+        {t(isScale ? 'danmakuEdit.scaleTip' : 'danmakuEdit.offsetTip')}
       </div>
 
       <div>
@@ -507,27 +533,48 @@ export const DanmakuEditModal = ({ open, onCancel, onSuccess, episodes }) => {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 sm:gap-4">
-        <span className="shrink-0">{t('danmakuEdit.offsetSeconds')}</span>
-        <InputNumber
-          value={offsetValue}
-          onChange={setOffsetValue}
-          addonAfter={t('danmakuEdit.second')}
-          style={{ width: 150 }}
-        />
-        <span className="text-gray-500 dark:text-gray-400 text-sm">
-          {offsetValue > 0 ? t('danmakuEdit.danmakuDelay') : offsetValue < 0 ? t('danmakuEdit.danmakuAdvance') : ''}
-        </span>
-      </div>
+      {isScale ? (
+        <div className="space-y-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label>{t('danmakuEdit.sourceDuration')}
+              <Input value={sourceDuration} status={sourceDuration && sourceDurationSeconds === null ? 'error' : undefined} placeholder="24:00" onChange={(e) => setSourceDuration(e.target.value)} />
+            </label>
+            <label>{t('danmakuEdit.targetDuration')}
+              <Input value={targetDuration} status={targetDuration && targetDurationSeconds === null ? 'error' : undefined} placeholder="1:30:00" onChange={(e) => setTargetDuration(e.target.value)} />
+            </label>
+          </div>
+          <div className="text-sm">{t('danmakuEdit.durationFormat')}</div>
+          <div aria-live="polite" className="text-sm">
+            {durationsValid && t('danmakuEdit.scalePreview', {
+              ratio: Number((targetDurationSeconds / sourceDurationSeconds).toPrecision(6)),
+              before: formatMidpoint(sourceDurationSeconds), after: formatMidpoint(targetDurationSeconds),
+            })}
+            {sameDuration && <div>{t('danmakuEdit.sameDuration')}</div>}
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2 sm:gap-4">
+          <span className="shrink-0">{t('danmakuEdit.offsetSeconds')}</span>
+          <InputNumber
+            value={offsetValue}
+            onChange={setOffsetValue}
+            addonAfter={t('danmakuEdit.second')}
+            style={{ width: 150 }}
+          />
+          <span className="text-gray-500 dark:text-gray-400 text-sm">
+            {offsetValue > 0 ? t('danmakuEdit.danmakuDelay') : offsetValue < 0 ? t('danmakuEdit.danmakuAdvance') : ''}
+          </span>
+        </div>
+      )}
 
       <div className="flex justify-end">
         <Button
           type="primary"
           onClick={handleApplyOffset}
           loading={offsetLoading}
-          disabled={offsetEpisodes.length === 0 || offsetValue === 0}
+          disabled={offsetEpisodes.length === 0 || offsetInvalid}
         >
-          {t('danmakuEdit.applyOffset', { count: offsetEpisodes.length })}
+          {t(isScale ? 'danmakuEdit.applyScale' : 'danmakuEdit.applyOffset', { count: offsetEpisodes.length })}
         </Button>
       </div>
     </div>

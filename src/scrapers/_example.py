@@ -21,7 +21,7 @@
 """
 
 # 版本号：scraper_manager 会读取此变量并存入数据库
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 
 # 公共库和工具函数统一由 .base 公开，来源仅按需导入。
 from .base import (
@@ -38,6 +38,7 @@ from .base import (
     get_season_from_title,
     track_performance,
     parse_search_keyword,
+    parse_scraper_xml,
     BaseScraper,
 )
 
@@ -280,19 +281,22 @@ class ExampleScraper(BaseScraper):
             async with self._create_client() as client:
                 resp = await client.get(f"https://api.example.com/comments/{episode_id}")
                 resp.raise_for_status()
-                data = resp.json()
+                # XML 源在解析失败时清理非法字符；JSON 源直接提交结构化内容。
+                media_type = resp.headers.get('content-type', '').partition(';')[0].strip().lower()
+                if media_type in ('application/xml', 'text/xml') or media_type.endswith('+xml'):
+                    root = parse_scraper_xml(resp.text, self.logger)
+                    comments = [{'p': d.attrib['p'], 'm': d.text or ''}
+                                for d in root.iter('d') if d.get('p')]
+                else:
+                    # 不预先转义文本，统一 XML 输出入口会处理。
+                    for c in resp.json().get('comments', []):
+                        comments.append({
+                            'p': f"{c['time']},{c.get('mode', 1)},25,{c.get('color', 16777215)},0,0,[{self.provider_name}],0,0",
+                            'm': c['text'],
+                        })
 
-            # ── 日志：记录原始 HTTP 响应 ──
             if await self._should_log_responses():
                 await self._log_raw_response(resp.text, "Comments Response", episode_id=episode_id)
-
-            for c in data.get("comments", []):
-                comments.append({
-                    "time": c["time"],
-                    "mode": c.get("mode", 1),
-                    "color": c.get("color", 16777215),  # 默认白色
-                    "content": c["text"],
-                })
 
             # ── 日志：弹幕结果汇总 ──
             if comments:

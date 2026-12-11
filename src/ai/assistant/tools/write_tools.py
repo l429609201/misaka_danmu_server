@@ -155,8 +155,9 @@ async def _import_edited(arguments: Dict[str, Any], context: Dict[str, Any]) -> 
 
     edited_request = EditedImportRequest(
         provider=item.provider, mediaId=item.mediaId, animeTitle=item.title,
-        mediaType=item.type, season=item.season, year=item.year,
-        imageUrl=item.imageUrl, episodes=selected,
+        mediaType=item.type or "tv_series", season=item.season, year=item.year,
+        # 搜索与编辑导入使用不同的分集模型，转换时保留用户选中的分集信息。
+        imageUrl=item.imageUrl, episodes=[ep.model_dump() for ep in selected],
     )
     return await _call_ui(context, "POST", "/ui/import/edited", body=edited_request.model_dump())
 

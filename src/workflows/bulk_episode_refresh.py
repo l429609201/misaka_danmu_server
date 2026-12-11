@@ -5,6 +5,7 @@ from typing import Any, Callable, Set, Tuple
 
 from src.rate_limiter import RateLimitExceededError
 from src.schemas import ProviderEpisodeInfo
+from src.schemas.import_schemas import ImportCounts
 from src.services.service_container import get_database_service
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import download_episode_comments_concurrent
@@ -15,7 +16,7 @@ logger = logging.getLogger(__name__)
 async def refresh_bulk_item(
     episode_id: int, manager: Any, rate_limiter: Any,
     progress_callback: Callable, config_service: Any,
-    limited_providers: Set[str], progress: int, position: int, total: int,
+    limited_providers: Set[str], progress: int, position: int, total: int, counts: ImportCounts | None = None,
 ) -> Tuple[int, int, bool]:
     """返回集号、写入数量及成功标记；单源限流跳过，全局限流原地等待。"""
     index = episode_id
@@ -56,8 +57,10 @@ async def refresh_bulk_item(
             async with db.transaction():
                 await db.episode.update_fetch_time(episode_id)
             return index, 0, False
+        if counts is not None:
+            counts.comment_count += len(comments)
         added = await save_danmaku_for_episode(
-            episode_id, comments, config_service, force=True, update_fetch_time_on_skip=True,
+            episode_id, comments, config_service, force=True, update_fetch_time_on_skip=True, counts=counts,
         )
         await asyncio.sleep(0.1)
         return index, added, True

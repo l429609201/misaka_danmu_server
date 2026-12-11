@@ -15,6 +15,8 @@ const BATCH_SIZE = 200
 // ─── 模块级工具函数 ─────────────────────────────────────────────────────────
 
 const LOG_HEADER_RE = /^\s*\[(\d{4}-\d\d-\d\d\s+\d\d:\d\d:\d\d)\]\s*(?:\[([^\]]+)\]\s*)?\[(DEBUG|INFO|WARN(?:ING)?|ERROR|CRITICAL)\]\s*/
+// 部分历史文件只有来源、没有级别；仅用于展示，不改变级别筛选语义。
+const SOURCE_ONLY_HEADER_RE = /^\s*\[(\d{4}-\d\d-\d\d\s+\d\d:\d\d:\d\d)\][ \t]*\[([^\]\r\n]+)\][ \t]*(?=-[ \t])/
 const LEVEL_INCLUDES = {
   INFO: new Set(['INFO', 'WARNING', 'ERROR', 'CRITICAL']),
   WARN: new Set(['WARNING', 'ERROR', 'CRITICAL']),
@@ -179,7 +181,7 @@ function LogList({ entries, hasMore, loadingMore, onLoadMore, isMobile, onCopyLi
       </div>}
       {entries.map((line, i) => {
         const colors = getLevelColors(line)
-        const match = line.match(LOG_HEADER_RE)
+        const match = line.match(LOG_HEADER_RE) || line.match(SOURCE_ONLY_HEADER_RE)
         const [datePart, clockPart] = match ? match[1].split(/\s+/) : ['—', '--:--:--']
         const source = match?.[2]
         const detectedLevel = getLineLevel(line)

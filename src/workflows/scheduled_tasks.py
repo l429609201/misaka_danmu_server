@@ -58,12 +58,12 @@ class ScheduledTaskWorkflow:
             self.validate_policy(task["jobType"], cron)
             return await self.scheduler.update_task(task_id, name, cron, is_enabled, task_config)
 
-    async def sync_bangumi_data_schedule(self, enabled: bool, cron: str) -> None:
-        """根据源配置维护离线索引同步任务，停用保留历史。"""
-        cron = (cron or "").strip() or "0 4 * * *"
+    async def sync_config_schedule(self, job_type: str, name: str, enabled: bool, cron: str, default_cron: str) -> None:
+        """根据源配置维护单例调度任务；停用时只禁用，保留历史。"""
+        cron = (cron or "").strip() or default_cron
         async with self.db.transaction():
-            task_id = await self.db.scheduled_task.get_scheduled_task_id_by_type("bangumiDataSync")
+            task_id = await self.db.scheduled_task.get_scheduled_task_id_by_type(job_type)
         if task_id:
-            await self.update_task(task_id, "bangumi-data 离线索引同步", cron, enabled)
+            await self.update_task(task_id, name, cron, enabled)
         elif enabled:
-            await self.add_task("bangumi-data 离线索引同步", "bangumiDataSync", cron, True)
+            await self.add_task(name, job_type, cron, True)

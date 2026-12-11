@@ -6,7 +6,8 @@ import { Header, getSidebarWidth } from './Header.jsx'
 import { AssistantWidget } from '../components/assistant/AssistantWidget.jsx'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { isMobileAtom, userinfoAtom, sidebarCollapsedAtom } from '../../store/index.js'
-import { getUserInfo, autoLogin } from '../apis/index.js'
+import { getUserInfo } from '../apis/index.js'
+import { renewWhitelistSession, goToLogin } from '../apis/fetch.js'
 import { useAnchorScroll } from '../hooks/useAnchorScroll.js'
 import classNames from 'classnames'
 import Cookies from 'js-cookie'
@@ -22,58 +23,46 @@ export const Layout = () => {
   useAnchorScroll()
 
   useEffect(() => {
-    const token = Cookies.get('danmu_token')
-
-    // 如果没有 token，尝试白名单自动登录
-    if (!token) {
-      autoLogin()
-        .then(res => {
-          // 自动登录成功，保存 token
-          const { accessToken, expiresIn } = res.data
-          const expiresInMinutes = (expiresIn > 0) ? expiresIn : (3 * 24 * 60)
-          const expiresInDays = expiresInMinutes / (60 * 24)
-          Cookies.set('danmu_token', accessToken, {
-            expires: expiresInDays,
-            path: '/',
-            secure: location.protocol === 'https:',
-            sameSite: 'lax'
-          })
-          // 获取用户信息
-          return getUserInfo()
-        })
-        .then(res => {
-          if (res && res.data && res.data.username) {
-            setUserinfo(res.data)
-            setIsAuthenticating(false)
-          } else {
-            window.location.href = '/login'
-          }
-        })
-        .catch(() => {
-          // 自动登录失败（不在白名单中），跳转登录页
-          Cookies.remove('danmu_token', { path: '/' })
+    let disposed = false
+    let timer
+    let checking = false
+    // Cookie 到期没有浏览器事件；按 JWT 到期时间唤醒，切回标签页时也重新检查。
+    const check = async (initial = false) => {
+      if (disposed || checking) return
+      checking = true
+      clearTimeout(timer)
+      try {
+        const expiry = token => {
+          try {
+            const payload = token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')
+            return Number(JSON.parse(atob(payload)).exp) * 1000 || 0
+          } catch { return 0 }
+        }
+        if (expiry(Cookies.get('danmu_token')) <= Date.now()) await renewWhitelistSession()
+        if (disposed) return
+        if (initial) {
+          const { data } = await getUserInfo()
+          if (disposed) return
+          if (!data?.username) throw new Error('未取得登录用户')
+          setUserinfo(data)
+          setIsAuthenticating(false)
+        }
+        const remaining = expiry(Cookies.get('danmu_token')) - Date.now()
+        timer = setTimeout(check, Math.max(1000, Math.min(remaining, 2147483647)))
+      } catch {
+        if (!disposed) {
           setUserinfo(undefined)
-          window.location.href = '/login'
-        })
-    } else {
-      // 已有 token，直接获取用户信息
-      getUserInfo()
-        .then(res => {
-          if (!res.data || !res.data.username) {
-            Cookies.remove('danmu_token', { path: '/' })
-            window.location.href = '/login'
-          } else {
-            setUserinfo(res.data)
-            setIsAuthenticating(false)
-          }
-        })
-        .catch(err => {
-          // API 返回 401 或其他错误，清理本地 token 并跳转登录页，避免卡在“正在加载...”
-          console.error('获取用户信息失败:', err)
-          Cookies.remove('danmu_token', { path: '/' })
-          setUserinfo(undefined)
-          window.location.href = '/login'
-        })
+          goToLogin()
+        }
+      } finally { checking = false }
+    }
+    const onFocus = () => check()
+    check(true)
+    window.addEventListener('focus', onFocus)
+    return () => {
+      disposed = true
+      clearTimeout(timer)
+      window.removeEventListener('focus', onFocus)
     }
   }, [])
 

@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 from typing import Any, Dict, Optional, Tuple
 
+from src.utils.parsing.filename_parser import format_episode_ranges
 from src.services.task_manager import Task
 from src.services.file_storage_service import CONFIG_DIR, get_file_storage_service
 
@@ -145,6 +146,12 @@ class TaskNotificationWorkflow:
         if (task.task_parameters or {}).get("webhookSource"):
             return f"webhook_import{suffix}"
 
+        # 匹配后备实际在搜索队列运行；队列决定调度，不决定通知归属。
+        if (task.task_parameters or {}).get("notification_event") == "match_fallback":
+            return f"match_fallback{suffix}"
+        if getattr(task, "queue_type", "") == "search" and title.startswith(("匹配后备:", "后备匹配:")):
+            return f"match_fallback{suffix}"
+
         # 数据源刷新（含定时"刷新最新集" refresh-latest- 前缀；补全缺集 fill-missing- 同属刷新已有源）
         if (key.startswith("refresh-episode-") or key.startswith("full-refresh-")
                 or key.startswith("bulk-refresh-") or key.startswith("refresh-latest-")
@@ -256,19 +263,6 @@ class TaskNotificationWorkflow:
                                 db_extra["image_url"] = _select_poster(info.get("localImagePath"), info.get("imageUrl"))
                                 if ep_index is not None:
                                     db_extra["episode"] = ep_index
-                    elif key.startswith("full-refresh-") or key.startswith("bulk-refresh-"):
-                        # full-refresh-{anime_id}-xxx：直接查 Anime
-                        try:
-                            anime_id = int(key.split("-")[2])
-                        except (ValueError, IndexError):
-                            anime_id = None
-                        if anime_id is not None:
-                            anime_row = await self._db.anime.get_by_id(anime_id)
-                            if anime_row:
-                                db_extra["anime_title"] = anime_row.title
-                                db_extra["season"] = anime_row.season
-                                db_extra["year"] = anime_row.year
-                                db_extra["image_url"] = _select_poster(anime_row.localImagePath, anime_row.imageUrl)
             except Exception:
                 pass  # 补查失败不影响通知发出
 
@@ -290,6 +284,9 @@ class TaskNotificationWorkflow:
         #    其 unique_key 无 refresh 前缀，上面补不到，这里按 sourceId 反查作品/源信息。
         if not db_extra.get("anime_title") or (not image_url and not db_extra.get("image_url")):
             source_id = (task.task_parameters or {}).get("sourceId")
+            # 全量刷新键包含源 ID，批量刷新键是哈希，不能当作作品 ID。
+            if source_id is None and (match := re.fullmatch(r"full-refresh-([0-9]+)", task.unique_key or "")):
+                source_id = int(match[1])
             if source_id is not None:
                 try:
                     async with self._db.transaction():
@@ -373,6 +370,17 @@ class TaskNotificationWorkflow:
                     continue
                 if extra.get(_k) in (None, "", 0):
                     extra[_k] = _v
+            result = getattr(task, "completion_result", {})
+            if is_success and "episode_range" in result:
+                # 已有模板通常读取 episode；两个变量都使用实际完成范围，而非请求首集。
+                extra["episode"] = extra["episode_range"] = result["episode_range"]
+            elif not is_success and event_type == "webhook_import_failed":
+                # 失败通知报告请求范围，不代表成功入库。
+                selected = params.get("selectedEpisodes") or []
+                requested = format_episode_ranges([i for i in selected if type(i) is int], separator=",") or extra.get("episode")
+                if requested:
+                    extra["episode"] = extra["episode_range"] = requested
+                    message = f"请求集数：{requested}。{message}"
             await self.notifications.emit_event(event_type, {
                 "task_title": task.title,
                 "message": message,
@@ -380,6 +388,7 @@ class TaskNotificationWorkflow:
                 "unique_key": task.unique_key or "",
                 "image_url": image_url,
                 "task_parameters": params,
+                "result": result,
                 **extra,
             })
         except Exception as e:

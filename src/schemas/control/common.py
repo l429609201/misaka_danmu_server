@@ -272,7 +272,7 @@ class ScraperConfigUpdate(BaseModel):
     useProxy: Optional[bool] = Field(None, description="是否启用代理")
     episodeBlacklistRegex: Optional[str] = Field(None, description="分集标题正则黑名单")
     logRawResponses: Optional[bool] = Field(None, description="是否记录原始响应")
-    searchTimeout: Optional[int] = Field(None, ge=1, le=120, description="搜索超时时间(秒), 1-120")
+    searchTimeout: Optional[int] = Field(None, ge=1, le=120, description="搜索超时时间(秒), 实际生效范围 5-100，超出会被截断")
     enrichEnabled: Optional[bool] = Field(None, description="搜索时是否拉取详情补全缺失字段")
     enrichFields: Optional[str] = Field(None, description="待补全字段列表（逗号分隔）")
 

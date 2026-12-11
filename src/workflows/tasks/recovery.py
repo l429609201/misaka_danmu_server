@@ -249,9 +249,11 @@ class TaskRecoveryResolver:
                 return None
 
             elif task_type == "edited_import":
-                # 使用任务实际接收的编辑导入模型，避免恢复时导入不存在的名称。
+                # 新任务把原始请求与展示摘要分开；兼容曾按扁平格式保存的完整请求。
                 try:
-                    request_data = EditedImportRequest(**task_parameters)
+                    request_data = EditedImportRequest.model_validate(
+                        task_parameters.get("request_data", task_parameters)
+                    )
                 except Exception as e:
                     self.logger.error(f"edited_import 恢复失败：无法解析 task_parameters: {e}")
                     return None

@@ -215,7 +215,7 @@ const SortableItem = ({
             </div>
             {item.useProxy && (
               <Tooltip title={t('scrapers.proxyEnabled')}>
-                <span className="text-blue-500"><MyIcon icon="wangluo" size={18} /></span>
+                <span className="text-blue-500"><MyIcon icon="wangluodaili" size={18} /></span>
               </Tooltip>
             )}
             {item.logRawResponses && (

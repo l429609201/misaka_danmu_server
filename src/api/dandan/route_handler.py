@@ -9,7 +9,6 @@ from src.api.dandan.route_handler import DandanApiRoute, get_token_from_path
 
 import re
 import logging
-import ipaddress
 from typing import Callable
 
 from fastapi import HTTPException, Path, Request, Response, status, Depends
@@ -17,7 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from src.core import get_now, get_app_timezone
-from src.api.middleware import normalize_ip
+from src.utils.auth.ip import resolve_client_ip
 # 审计工具已迁移至 diagnostics 子包。
 from src.utils.diagnostics.audit_logging import build_audit_request_headers, capture_audit_request_body
 from src.services.service_container import get_database_service
@@ -80,36 +79,12 @@ async def get_token_from_path(
     这是为 dandanplay 客户端设计的特殊鉴权方式。
     此函数现在还负责UA过滤和访问日志记录。
     """
-    # --- 新增：解析真实客户端IP ---
-    # --- 新增：解析真实客户端IP，支持CIDR ---
     config_service: ConfigService = request.app.state.config_service
     trusted_proxies_str = await config_service.get("trustedProxies", "")
-    trusted_networks = []
-    if trusted_proxies_str:
-        for proxy_entry in trusted_proxies_str.split(','):
-            try:
-                trusted_networks.append(ipaddress.ip_network(proxy_entry.strip()))
-            except ValueError:
-                logger.warning(f"无效的受信任代理IP或CIDR: '{proxy_entry.strip()}'，已忽略。")
-
-    client_ip_str = request.client.host if request.client else "127.0.0.1"
-    client_ip_str = normalize_ip(client_ip_str)  # ::ffff:x.x.x.x → x.x.x.x
-    is_trusted = False
-    if trusted_networks:
-        try:
-            client_addr = ipaddress.ip_address(client_ip_str)
-            is_trusted = any(client_addr in network for network in trusted_networks)
-        except ValueError:
-            logger.warning(f"无法将客户端IP '{client_ip_str}' 解析为有效的IP地址。")
-
-    if is_trusted:
-        x_forwarded_for = request.headers.get("x-forwarded-for")
-        if x_forwarded_for:
-            client_ip_str = normalize_ip(x_forwarded_for.split(',')[0].strip())
-        else:
-            client_ip_str = normalize_ip(request.headers.get("x-real-ip", client_ip_str))
-    # --- IP解析结束 ---
-
+    # 审计使用与登录一致的可信代理边界；无法确认来源时不冒记为本机。
+    client_ip_str = resolve_client_ip(
+        request.client.host if request.client else "", request.headers, trusted_proxies_str or "",
+    ) or "unknown"
     # 1. 验证 token 是否存在、启用且未过期
     request_path = request.url.path
     log_path = re.sub(r'^/api/v1/[^/]+', '', request_path)  # 从路径中移除 /api/v1/{token} 部分

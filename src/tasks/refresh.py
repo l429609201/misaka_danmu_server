@@ -12,6 +12,7 @@ from src.utils.diagnostics.task_exceptions import TaskSuccess
 from src.workflows.title_recognition import TitleRecognitionWorkflow
 from src.services.metadata_service import MetadataService
 from src.services.performance_service import TaskProfiler
+from src.schemas.import_schemas import ImportCounts
 from src.schemas.performance import FLOW_FULL_REFRESH, FLOW_SINGLE_REFRESH, FLOW_BULK_REFRESH
 from src.utils.parsing.filename_parser import format_episode_ranges
 from src.workflows.bulk_episode_refresh import refresh_bulk_item
@@ -32,10 +33,10 @@ async def full_refresh_task(sourceId: int, session: AsyncSession, scraper_manage
     logger.info(f"开始刷新源 ID: {sourceId}")
     try:
         # 全量刷新业务由 Workflow 自持短事务，任务仅负责生命周期。
-        message = await refresh_stored_source(
+        message, result = await refresh_stored_source(
             sourceId, scraper_manager, rate_limiter, progress_callback, config_service,
         )
-        raise TaskSuccess(message)
+        raise TaskSuccess(message, result=result)
 
     except TaskSuccess:
         await profiler.flush(session)
@@ -75,6 +76,7 @@ async def refresh_bulk_episodes_task(episodeIds: List[int], session: AsyncSessio
 
     success_episodes = []  # 存储 (episodeNumber, episodeId) 元组
     failed_episodes = []   # 存储 (episodeNumber, episodeId) 元组
+    counts = ImportCounts()
     total_added_comments = 0
 
     # 区间压缩复用纯工具层；任务报告仅保留展示格式。
@@ -91,7 +93,7 @@ async def refresh_bulk_episodes_task(episodeIds: List[int], session: AsyncSessio
             # 单条查询、流控和保存均由 Workflow 执行，任务只汇总进度。
             episode_index, added_count, succeeded = await refresh_bulk_item(
                 episode_id, manager, rate_limiter, progress_callback, config_service,
-                rate_limited_providers, progress, i + 1, total,
+                rate_limited_providers, progress, i + 1, total, counts=counts,
             )
             total_added_comments += added_count
             target = success_episodes if succeeded else failed_episodes
@@ -105,7 +107,8 @@ async def refresh_bulk_episodes_task(episodeIds: List[int], session: AsyncSessio
 
         comment_part = f"共获取 {total_added_comments} 条弹幕" if total_added_comments > 0 else "暂无新弹幕"
         message = f"批量刷新完成，共处理 {total} 个，成功 {success_count} 个 {success_ranges}，失败 {failed_count} 个 {failed_ranges}，{comment_part}。"
-        raise TaskSuccess(message)
+        counts.episode_range = format_episode_ranges([index for index, _ in success_episodes], separator=",")
+        raise TaskSuccess(message, result={**counts.model_dump(), "success_count": success_count, "failed_count": failed_count})
     except TaskSuccess:
         await profiler.flush(session)
         raise

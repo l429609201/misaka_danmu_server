@@ -4,7 +4,7 @@ import logging
 from contextlib import asynccontextmanager
 from math import isfinite
 from pathlib import Path
-from typing import Any, AsyncGenerator, Dict, List, Optional
+from typing import Any, AsyncGenerator, Callable, Dict, List, Optional
 from xml.etree import ElementTree
 
 from src.services.service_container import get_database_service
@@ -17,6 +17,12 @@ from src.utils.storage.path_template import generate_danmaku_path
 from src.workflows.danmaku_paths import cleanup_unreferenced_paths, select_write_path
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_edit_xml(content: str) -> ElementTree.Element:
+    """校时应保留根节点内的 XML 注释和处理指令。"""
+    parser = ElementTree.XMLParser(target=ElementTree.TreeBuilder(insert_comments=True, insert_pis=True))
+    return ElementTree.fromstring(content, parser=parser)
 
 
 class DanmakuEditWriteContext:
@@ -63,8 +69,8 @@ class DanmakuEditWriteContext:
             except Exception:
                 logger.exception("弹幕编辑已提交，缓存失效失败：%s", episode_id)
 
-    async def read(self, episode: Any) -> List[Dict[str, Any]]:
-        """严格读取源文件，避免解析失败被当成空弹幕后删除源数据。"""
+    async def read_xml(self, episode: Any) -> tuple[ElementTree.Element, str]:
+        """读取并校验原 XML，不归一化历史参数或丢弃扩展属性。"""
         self.affected_episodes.add(episode.id)
         path = self.fs.resolve_fs_path(episode.danmakuFilePath)
         if not path or not self.fs.exists(path):
@@ -74,7 +80,7 @@ class DanmakuEditWriteContext:
             raise ValueError(f"分集 {episode.id} 的弹幕文件读取失败或为空")
         # 先尝试直接解析；失败时用修复工具宽容处理，修复后写回 content
         try:
-            root = ElementTree.fromstring(content)
+            root = _parse_edit_xml(content)
         except ElementTree.ParseError as exc:
             repaired = repair_danmaku_xml(content, episode.id, file_path=str(path))
             if repaired is None:
@@ -82,7 +88,7 @@ class DanmakuEditWriteContext:
                     f"分集 {episode.id} 的弹幕文件格式损坏，无法修复（{exc}）"
                 ) from exc
             content = repaired
-            root = ElementTree.fromstring(content)
+            root = _parse_edit_xml(content)
         # 播放允许容错，编辑不能把跳过的坏节点静默覆盖丢失。
         nodes = list(root.iter('d'))
         if root.tag != 'i' or len(nodes) != len(root.findall('d')):
@@ -90,8 +96,13 @@ class DanmakuEditWriteContext:
         if any(not node.get('p') or len(node.get('p', '').split(',')) < 3
                or len(node) for node in nodes):
             raise ValueError("弹幕节点参数缺失或含有不支持的子节点")
+        return root, content
+
+    async def read(self, episode: Any) -> List[Dict[str, Any]]:
+        """拆分、合并需要标准化后的弹幕字典，同时拒绝不完整解析。"""
+        root, content = await self.read_xml(episode)
         comments = parse_dandan_xml_to_comments(content)
-        if len(comments) != len(nodes):
+        if len(comments) != len(root.findall('d')):
             raise ValueError("弹幕解析不完整，拒绝覆盖源文件")
         if any(not isfinite(c['t']) for c in comments):
             raise ValueError("弹幕时间必须为有限数值")
@@ -142,6 +153,24 @@ class DanmakuEditWriteContext:
             self.obsolete.add(path.absolute())
         if not await self.db.episode.delete(episode.id):
             raise ValueError("源分集已不存在")
+
+
+def retime_xml(root: ElementTree.Element, transform: Callable[[float], float]) -> tuple[str, int]:
+    """只改时间字段，保留原 XML 的头信息、节点顺序和任意长度的 p 后缀。"""
+    nodes = root.findall('d')
+    for node in nodes:
+        first, comma, rest = node.attrib['p'].partition(',')
+        seconds = float(first)
+        if not isfinite(seconds):
+            raise ValueError('弹幕时间必须为有限数值')
+        time = transform(seconds)
+        if not isfinite(time) or time < 0:
+            raise ValueError('校时后的弹幕时间必须为非负有限数值')
+        stamp = f'{time:.3f}'
+        node.set('p', stamp + comma + rest)
+        if 't' in node.attrib:
+            node.set('t', stamp)
+    return ElementTree.tostring(root, encoding='unicode', xml_declaration=True), len(nodes)
 
 
 def shift_comments(comments: List[Dict[str, Any]], seconds: float, clamp: bool = False) -> List[Dict[str, Any]]:

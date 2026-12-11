@@ -1,7 +1,7 @@
 """无分集列表时的单集故障转移导入编排。"""
 from typing import Any, Callable, Dict
 
-from src.schemas.import_schemas import DanmakuEpisodeCreate
+from src.schemas.import_schemas import DanmakuEpisodeCreate, ImportCounts
 from src.services.service_container import get_database_service
 from src.workflows.alias_workflow import fetch_and_save_aliases
 from src.workflows.anime_identity import get_or_create_anime_with_deduplication
@@ -13,7 +13,7 @@ from src.workflows.import_candidates import ImportCandidateRejected
 async def import_failover_episode(
     parameters: Dict[str, Any], scraper: Any, config_service: Any,
     metadata_manager: Any, title_recognition_manager: Any,
-    progress_callback: Callable,
+    progress_callback: Callable, counts: ImportCounts | None = None,
 ) -> str:
     """先验证弹幕再建库，保存成功后补充别名并返回完成文案。"""
     index = parameters["currentEpisodeIndex"]
@@ -57,8 +57,10 @@ async def import_failover_episode(
         if parameters.get("enable_incremental_refresh"):
             await db.source.update(source_id, incrementalRefreshEnabled=True)
     domains = getattr(scraper, "handled_domains", None) or []
+    if counts is not None:
+        counts.comment_count += len(comments)
     added = await save_danmaku_for_episode(
-        episode_id=None, comments=comments, config_service=config_service, force=True,
+        episode_id=None, comments=comments, config_service=config_service, force=True, counts=counts,
         chat_server=domains[0] if domains else None,
         create_episode=DanmakuEpisodeCreate(
             anime_id=anime_id, source_id=source_id, episode_index=index,
@@ -66,6 +68,8 @@ async def import_failover_episode(
             media_server_episode_id=parameters.get("mediaServerEpisodeId"),
         ),
     )
+    if counts is not None and added > 0:
+        counts.episode_range = str(index)
     await fetch_and_save_aliases(
         anime_id, parameters["animeTitle"], parameters["mediaType"], metadata_manager,
         tmdb_id=parameters.get("tmdbId"), year=parameters.get("year"),

@@ -66,6 +66,7 @@ from src.utils.parsing.filename_parser import (
 )
 from src.utils.parsing.protobuf import build_protobuf_message_classes
 from src.utils.parsing.regex_alternatives import find_matching_alternative, split_regex_alternatives
+from src.utils.parsing.scraper_xml import parse_scraper_xml
 from src.utils.runtime.server_instance_id import generate_server_instance_id
 from src.utils.runtime.transport_manager import TransportManager
 
@@ -77,7 +78,7 @@ __all__ = [
     "ConfigService", "TransportManager", "RateLimitExceededError",
     "require_download_permission", "get_season_from_title", "track_performance",
     "COMMON_EPISODE_BLACKLIST_REGEX", "parse_search_keyword", "normalize_title",
-    "is_movie_by_title", "normalize_p_attr", "parse_dandan_xml_to_comments",
+    "is_movie_by_title", "parse_scraper_xml", "normalize_p_attr", "parse_dandan_xml_to_comments",
     "build_protobuf_message_classes", "generate_server_instance_id",
     "asyncio", "base64", "hashlib", "hmac", "html", "ipaddress", "json",
     "logging", "math", "os", "random", "re", "secrets", "socket", "string",

@@ -16,6 +16,7 @@ from .base import BaseRepository
 from .config import ConfigRepository
 from .source_order import reserve_source_order
 from src.core.timezone import get_now
+from src.schemas.media_types import SERIES_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -93,31 +94,19 @@ class FallbackRepository(BaseRepository[Anime]):
         self,
         original_title: str,
         pure_title: str,
-        season: int
+        season: int,
+        *, media_type: Optional[str] = None,
     ) -> Optional[int]:
-        """按(标题,季度)查库内已存在作品（从 crud.fallback 迁移）
-
-        先用 original_title 查，找不到再用 pure_title 查（兼容旧数据）
-        返回 anime_id 或 None
-        """
-        # 先用 original_title 精确查
-        stmt = select(Anime.id).where(
-            Anime.title == original_title,
-            Anime.season == season,
-        )
-        result = await self._session.execute(stmt)
-        row = result.mappings().first()
-
-        # 兼容旧数据：原始标题找不到，再用纯标题查
-        if not row and original_title != pure_title:
-            stmt_fallback = select(Anime.id).where(
-                Anime.title == pure_title,
-                Anime.season == season,
-            )
-            result_fallback = await self._session.execute(stmt_fallback)
-            row = result_fallback.mappings().first()
-
-        return row["id"] if row else None
+        """按标题、季度与候选类型复用作品；不跨电影与剧集分配分集 ID。"""
+        base = select(Anime.id).where(Anime.season == season)
+        if media_type:
+            base = base.where(Anime.type.in_(SERIES_TYPES) if media_type in SERIES_TYPES else Anime.type == media_type)
+        for title in dict.fromkeys((original_title, pure_title)):
+            result = await self._session.execute(base.where(Anime.title == title).order_by(Anime.id).limit(1))
+            existing = result.scalar_one_or_none()
+            if existing is not None:
+                return existing
+        return None
 
     async def check_related_match_fallback_task(
         self,

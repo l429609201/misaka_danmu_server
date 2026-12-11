@@ -57,13 +57,15 @@ async def find_animes_for_matching(session: AsyncSession, title: str) -> List[Di
         .join(AnimeAlias, Anime.id == AnimeAlias.animeId, isouter=True)
     )
 
-    normalized_like_title = f"%{title.replace('：', ':').replace(' ', '')}%"
+    # 剧集组允许跨季映射，不能用“片名包含”把另一部作品的坐标套过来。
+    normalized_title = title.replace('：', ':').replace(' ', '').lower()
     like_conditions = [
-        func.replace(func.replace(col, '：', ':'), ' ', '').like(normalized_like_title)
+        func.lower(func.replace(func.replace(col, '：', ':'), ' ', '')) == normalized_title
         for col in [Anime.title, AnimeAlias.nameEn, AnimeAlias.nameJp, AnimeAlias.nameRomaji,
                     AnimeAlias.aliasCn1, AnimeAlias.aliasCn2, AnimeAlias.aliasCn3]
     ]
-    stmt = stmt.where(or_(*like_conditions)).distinct().order_by(title_len_expr).limit(5)
+    # 此入口只供 TV 剧集组映射使用；TMDB 的电影和 TV ID 各自编号。
+    stmt = stmt.where(Anime.type != MEDIA_TYPE_MOVIE, or_(*like_conditions)).distinct().order_by(title_len_expr).limit(5)
 
     result = await session.execute(stmt)
     return [dict(row) for row in result.mappings()]

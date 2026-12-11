@@ -19,15 +19,13 @@ from pydantic import BaseModel
 from src._version import APP_VERSION
 from src.core import get_now
 from src.api.auth import get_current_user
-from src.schemas.auth import User
-
-router = APIRouter(dependencies=[Depends(get_current_user)])
 from src.services.cache_service import get_cache_service
 from src.core.env import is_docker_environment
 from src.db.database import get_db_type
 
 logger = logging.getLogger(__name__)
-router = APIRouter()
+# 诊断数据只供已登录用户查看，所有处理函数共享同一个受保护的路由器。
+router = APIRouter(dependencies=[Depends(get_current_user)])
 
 
 # ==================== Models ====================

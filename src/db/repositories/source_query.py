@@ -139,7 +139,8 @@ class SourceQueryRepository:
         self,
         provider_name: str,
         media_id: str,
-        season: Optional[int] = None
+        season: Optional[int] = None,
+        *, media_type: Optional[str] = None,
     ) -> Optional[int]:
         """
         根据数据源信息反查作品ID
@@ -159,8 +160,12 @@ class SourceQueryRepository:
             AnimeSource.mediaId == media_id
         )
 
+        if season is not None or media_type:
+            stmt = stmt.join(Anime, AnimeSource.animeId == Anime.id)
         if season is not None:
-            stmt = stmt.join(Anime, AnimeSource.animeId == Anime.id).where(Anime.season == season)
+            stmt = stmt.where(Anime.season == season)
+        if media_type:
+            stmt = stmt.where(Anime.type.in_(SERIES_TYPES) if media_type in SERIES_TYPES else Anime.type == media_type)
 
         stmt = stmt.limit(1)
         result = await self._session.execute(stmt)

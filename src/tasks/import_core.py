@@ -7,6 +7,7 @@ from src.schemas.import_schemas import EditedImportRequest
 from src.rate_limiter import RateLimiter, RateLimitExceededError
 from src.services.scraper_manager import ScraperManager
 from src.services.task_manager import TaskManager
+from src.schemas.import_schemas import ImportCounts
 from src.utils.diagnostics.task_exceptions import TaskSuccess, TaskPauseForRateLimit, TaskFailed
 from src.workflows.title_recognition import TitleRecognitionWorkflow
 from src.services.config_service import ConfigService
@@ -85,6 +86,7 @@ async def generic_import_task(
         is_fallback: 是否为后备任务（默认False）
         fallback_type: 后备类型 ("match" 或 "search"，仅当is_fallback=True时需要）
     """
+    counts = ImportCounts()
     profiler = TaskProfiler(FLOW_GENERIC_IMPORT)
 
     scraper = manager.get_scraper(provider)
@@ -127,11 +129,11 @@ async def generic_import_task(
                     "enable_incremental_refresh": enable_incremental_refresh,
                 },
                 scraper, config_service, metadata_manager,
-                title_recognition_manager, progress_callback,
+                title_recognition_manager, progress_callback, counts=counts,
             )
         finally:
             await profiler.flush()
-        raise TaskSuccess(final_message)
+        raise TaskSuccess(final_message, result=counts.model_dump())
 
     # 集号映射及已有弹幕检查由 Workflow 负责，任务仅记录提前结束。
     if selectedEpisodes is not None:
@@ -201,7 +203,7 @@ async def generic_import_task(
                 fallback_type=fallback_type,  # 传递后备类型
                 title_recognition_manager=title_recognition_manager,  # 传递识别词管理器（用于 partial_offset）
                 anime_title=title_to_use,  # 传递番剧标题（用于 partial_offset 规则匹配）
-                only_missing=only_missing_source_id is not None,
+                only_missing=only_missing_source_id is not None, counts=counts,
             )
     except RateLimitExceededError as e:
         # 单源配额已满，转为任务暂停，释放 worker 给其他源
@@ -221,7 +223,7 @@ async def generic_import_task(
         )
     finally:
         await profiler.flush()
-    raise TaskSuccess(final_message)
+    raise TaskSuccess(final_message, result=counts.model_dump())
 
 
 async def edited_import_task(
@@ -234,11 +236,12 @@ async def edited_import_task(
     title_recognition_manager: TitleRecognitionWorkflow
 ) -> None:
     """后台任务：处理编辑后的导入请求，业务准备由 Workflow 承接。"""
+    counts = ImportCounts()
     profiler = TaskProfiler(FLOW_GENERIC_IMPORT)
     try:
         message = await execute_edited_import(
             request_data, progress_callback, config_service,
-            manager, rate_limiter, title_recognition_manager,
+            manager, rate_limiter, title_recognition_manager, counts=counts,
         )
     except RateLimitExceededError as exc:
         raise TaskPauseForRateLimit(
@@ -248,5 +251,5 @@ async def edited_import_task(
     finally:
         # 任务入口负责性能记录收尾，业务流程不持有任务会话。
         await profiler.flush()
-    raise TaskSuccess(message)
+    raise TaskSuccess(message, result=counts.model_dump())
 
