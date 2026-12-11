@@ -38,6 +38,7 @@ export const Notification = () => {
   const [modalVisible, setModalVisible] = useState(false)
   const [editingChannel, setEditingChannel] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [eventsEdited, setEventsEdited] = useState(false)
   const [testing, setTesting] = useState({})
   const [webhookApiKey, setWebhookApiKey] = useState('')
   const [form] = Form.useForm()
@@ -116,6 +117,8 @@ export const Notification = () => {
     return found?.configSchema || []
   }
 
+  const isPushOnly = type => channelTypes.some(ct => ct.channelType === type && ct.pushOnly)
+
   const getHideProxyForType = (type) => {
     const found = channelTypes.find(t => t.channelType === type)
     return found?.hideProxy || false
@@ -166,7 +169,10 @@ export const Notification = () => {
   }
 
   const handleEdit = async (record) => {
+    setEventsEdited(false)
     setEditingChannel(record)
+    // 防止上一个编辑对象的密钥残留在未填写 SendKey 的旧记录上。
+    form.resetFields()
 
     // 解析 V2 格式的 eventsConfig
     let selectedScopes = []
@@ -190,7 +196,7 @@ export const Notification = () => {
     setModalVisible(true)
     // why：已有渠道可能保存了外链模式，但全局域名已被修改或反代失效；
     // 打开编辑时立即复检并告警，避免用户误以为当前配置仍然可用。
-    if (record.config?.image_mode === 'public_url') {
+    if (!isPushOnly(record.channelType) && record.config?.image_mode === 'public_url') {
       await validatePublicDomain({ silent: true })
     }
   }
@@ -221,7 +227,7 @@ export const Notification = () => {
     try {
       const values = await form.validateFields()
       // 保存时再次校验，防止初始化值、脚本赋值或切换请求竞态绕过 onChange 校验。
-      if (values.config?.image_mode === 'public_url') {
+      if (!isPushOnly(values.channelType) && values.config?.image_mode === 'public_url') {
         const valid = await validatePublicDomain({ silent: true })
         if (!valid) return
       }
@@ -244,6 +250,10 @@ export const Notification = () => {
           version: 2,
           scopes: scopesObj,
         },
+      }
+      if (isPushOnly(editingChannel?.channelType) && !eventsEdited) {
+        // 仅更新推送配置时不重写订阅，包括未加载或历史范围。
+        delete payload.eventsConfig
       }
       if (editingChannel) {
         await updateNotificationChannel(editingChannel.id, payload)
@@ -354,6 +364,13 @@ export const Notification = () => {
   const currentSchema = getSchemaForType(selectedType)
   const currentHideProxy = getHideProxyForType(selectedType)
 
+  const renderMode = record => {
+    if (isPushOnly(record.channelType)) return <Tag>{t('notification.modePushOnly')}</Tag>
+    if (record.channelType === 'qq') return <Tag color="cyan">WebSocket</Tag>
+    const isWebhook = record.config?.mode === 'webhook' || record.channelType === 'wechat'
+    return isWebhook ? <Tag color="blue">{t('notification.modeWebhook')}</Tag> : <Tag>{t('notification.modePoll')}</Tag>
+  }
+
   const columns = [
     { title: t('notification.colName'), dataIndex: 'name', key: 'name' },
     {
@@ -369,16 +386,7 @@ export const Notification = () => {
     },
     {
       title: t('notification.colMode'), key: 'mode',
-      render: (_, r) => {
-        const mode = r.config?.mode
-        // QQ Bot 使用 WebSocket Gateway 模式
-        if (r.channelType === 'qq') {
-          return <Tag color="cyan">WebSocket</Tag>
-        }
-        // 企业微信使用 Webhook 模式
-        const isWebhook = mode === 'webhook' || r.channelType === 'wechat'
-        return isWebhook ? <Tag color="blue">{t('notification.modeWebhook')}</Tag> : <Tag>{t('notification.modePoll')}</Tag>
-      },
+      render: (_, record) => renderMode(record),
     },
     {
       title: t('notification.colActions'), key: 'actions', width: 260,
@@ -400,7 +408,6 @@ export const Notification = () => {
   // 移动端卡片渲染
   const renderChannelCard = (record) => {
     const typeInfo = channelTypes.find(ct => ct.channelType === record.channelType)
-    const mode = record.config?.mode
     return (
       <div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
@@ -409,12 +416,7 @@ export const Notification = () => {
         </div>
         <div style={{ display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' }}>
           <Tag>{getLocalizedField(typeInfo, 'displayName') || record.channelType}</Tag>
-          {/* QQ Bot 使用 WebSocket Gateway 模式 */}
-          {record.channelType === 'qq' ? (
-            <Tag color="cyan">WebSocket</Tag>
-          ) : (
-            (mode === 'webhook' || record.channelType === 'wechat') ? <Tag color="blue">{t('notification.modeWebhook')}</Tag> : <Tag>{t('notification.modePoll')}</Tag>
-          )}
+          {renderMode(record)}
           {record.useProxy && <Tag color="orange">{t('notification.modeProxy')}</Tag>}
         </div>
         <Space size="small" wrap>
@@ -525,7 +527,8 @@ export const Notification = () => {
               <Form.Item label={t('notification.fieldChannelType')} name="channelType" rules={[{ required: true }]}>
                 <Select disabled={!!editingChannel} onChange={(val) => {
                   if (!editingChannel) {
-                    form.setFieldsValue({ name: generateChannelName(val), config: {} })
+                    form.setFieldValue('config', {})
+                    form.setFieldValue('name', generateChannelName(val))
                   }
                 }}>
                   {channelTypes.map(ct => (
@@ -633,7 +636,7 @@ export const Notification = () => {
           })()}
 
           {/* 编辑已有渠道 + webhook 模式时，展示完整回调地址 */}
-          {editingChannel?.id && (configValues?.mode === 'webhook' || selectedType === 'wechat') && (() => {
+          {editingChannel?.id && !isPushOnly(editingChannel.channelType) && (configValues?.mode === 'webhook' || selectedType === 'wechat') && (() => {
             const webhookUrl = `${(configValues?.server_url || configValues?.webhook_base_url || window.location.origin).replace(/\/$/, '')}/api/notification/channels/${editingChannel.id}/webhook?api_key=${webhookApiKey}`
             return (
               <Form.Item label={t('notification.fieldWebhookUrl')}>
@@ -654,6 +657,7 @@ export const Notification = () => {
             normalize={orderSelectedScopes}>
             <Select
               mode="multiple"
+              onChange={() => setEventsEdited(true)}
               placeholder={t('notification.eventPlaceholder')}
               maxTagCount="responsive"
               optionFilterProp="label"

@@ -73,7 +73,9 @@ _SECRET_FIELD_NAMES = frozenset({
     "authorization", "client_secret", "cookie", "passkey", "passwd",
     "password", "private_key", "pwd", "refresh_token", "secret",
     "secret_access_key", "secret_key", "token", "jwt", "signature",
-    "session_token", "credential", "credentials",
+    "session_token", "credential", "credentials", "sendkey",
+    # 设备密钥已由 _key 后缀覆盖；自建推送服务地址也不应回传给 AI。
+    "server_url",
 })
 # 后缀匹配：xxx_token / xxx_secret / xxx_key / xxx_password 等
 # 覆盖元数据源与弹幕源的驼峰命名密钥（tmdbApiKey / tvdbApiKey / gamerCookie / bilibiliCookie …）

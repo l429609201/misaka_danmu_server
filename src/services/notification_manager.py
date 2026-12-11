@@ -6,11 +6,13 @@ import logging
 from typing import Callable, Dict, List, Optional, Any
 
 from src.notification.base import BaseNotificationChannel, ChannelCapability, RenderedMessage
+from src.notification.bark import BarkChannel
 from src.notification.qqbot import QQBotChannel
 from src.notification.serverchan import ServerChanChannel
 from src.notification.telegram import TelegramChannel
 from src.notification.wechat import WeChatChannel
 from src.notification.messages.base import NotificationMessage
+from src.schemas.notification import canonical_channel_type, channel_config_for_type, is_push_only_channel
 from src.services.service_container import get_database_service
 
 logger = logging.getLogger(__name__)
@@ -26,7 +28,7 @@ class NotificationManager:
         self.channels: Dict[int, BaseNotificationChannel] = {}  # channel_id -> instance
         self._channel_classes: Dict[str, type] = {
             cls.channel_type: cls
-            for cls in (TelegramChannel, QQBotChannel, WeChatChannel, ServerChanChannel)
+            for cls in (TelegramChannel, QQBotChannel, WeChatChannel, ServerChanChannel, BarkChannel)
         }
 
     async def _get_proxy_url(self) -> str:
@@ -117,14 +119,14 @@ class NotificationManager:
     async def _load_channel(self, ch_data: dict, proxy_url: str = "",
                             webhook_api_key: str = "", custom_api_domain: str = ""):
         """加载单个渠道实例"""
-        channel_type = ch_data["channelType"]
+        channel_type = canonical_channel_type(ch_data["channelType"])
         channel_id = ch_data["id"]
         cls = self._channel_classes.get(channel_type)
         if not cls:
             logger.warning(f"未知的渠道类型: {channel_type}，跳过渠道 {ch_data['name']}(id={channel_id})")
             return
 
-        config = ch_data.get("config", {})
+        config = channel_config_for_type(channel_type, ch_data.get("config", {}))
         # 将 eventsConfig 也放入 config 供渠道内部使用
         config["__events_config"] = ch_data.get("eventsConfig", {})
         # 注入代理配置：若渠道开启了 useProxy 开关且全局代理 URL 有值，则注入
@@ -134,7 +136,7 @@ class NotificationManager:
         else:
             config.pop("__proxy_url", None)
         # 注入 Webhook API Key（渠道注册回调时拼接到 URL）
-        if webhook_api_key:
+        if webhook_api_key and not is_push_only_channel(channel_type):
             config["__webhook_api_key"] = webhook_api_key
         else:
             config.pop("__webhook_api_key", None)
@@ -229,12 +231,30 @@ class NotificationManager:
                 "displayName_en": getattr(cls, "display_name_en", ""),
                 "displayName_tw": getattr(cls, "display_name_tw", ""),
                 "configSchema": cls.get_config_schema(),
+                "pushOnly": is_push_only_channel(ch_type),
                 "hideProxy": getattr(cls, "hide_proxy", False),
             })
         return result
 
-    def get_channel_schema(self, channel_type: str) -> Optional[list]:
+    async def test_unloaded_channel(self, ch_data: dict) -> Optional[dict]:
+        """未启用的渠道用临时实例检测，不注册到管理器或启动监听。"""
+        channel_type = canonical_channel_type(ch_data["channelType"])
         cls = self._channel_classes.get(channel_type)
+        if cls is None:
+            return None
+        config = channel_config_for_type(channel_type, ch_data["config"])
+        if is_push_only_channel(channel_type) and ch_data.get("useProxy"):
+            config["__proxy_url"] = await self._get_proxy_url()
+        temp = cls(ch_data["id"], ch_data["name"], config, self.notification_service)
+        try:
+            return await temp.test_connection()
+        finally:
+            # 推送渠道检测可能打开 HTTP 客户端；其他 Bot 的 stop 可能注销远端回调。
+            if is_push_only_channel(channel_type):
+                await temp.stop()
+
+    def get_channel_schema(self, channel_type: str) -> Optional[list]:
+        cls = self._channel_classes.get(canonical_channel_type(channel_type))
         if cls:
             return cls.get_config_schema()
         return None

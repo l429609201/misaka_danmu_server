@@ -5,14 +5,11 @@
 import json
 import logging
 import secrets
-from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
-
-import httpx
+from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel
+from src.schemas.notification import ChannelCreate, ChannelUpdate, canonical_channel_type, channel_config_for_type, is_push_only_channel
 
 from src.services.service_container import get_database_service
 from src.api.auth import get_current_user
@@ -29,26 +26,6 @@ router = APIRouter()
 webhook_router = APIRouter()
 
 
-# ==================== Pydantic Models ====================
-
-class ChannelCreate(BaseModel):
-    name: str
-    channelType: str
-    isEnabled: bool = True
-    useProxy: bool = False
-    config: Dict[str, Any] = {}
-    eventsConfig: Dict[str, Any] = {}
-
-
-class ChannelUpdate(BaseModel):
-    name: Optional[str] = None
-    channelType: Optional[str] = None
-    isEnabled: Optional[bool] = None
-    useProxy: Optional[bool] = None
-    config: Optional[Dict[str, Any]] = None
-    eventsConfig: Optional[Dict[str, Any]] = None
-
-
 # ==================== Helper ====================
 
 def _channel_to_response(channel: Any) -> Dict[str, Any]:
@@ -56,10 +33,10 @@ def _channel_to_response(channel: Any) -> Dict[str, Any]:
     return {
         "id": channel.id,
         "name": channel.name,
-        "channelType": channel.channelType,
+        "channelType": canonical_channel_type(channel.channelType),
         "isEnabled": channel.isEnabled,
         "useProxy": channel.useProxy,
-        "config": json.loads(channel.config) if channel.config else {},
+        "config": channel_config_for_type(channel.channelType, json.loads(channel.config or "{}")),
         "eventsConfig": json.loads(channel.eventsConfig) if channel.eventsConfig else {},
         "createdAt": channel.createdAt,
         "updatedAt": channel.updatedAt,
@@ -173,18 +150,20 @@ async def create_channel(
     request: Request,
     current_user=Depends(get_current_user),
 ):
+    channel_type = canonical_channel_type(payload.channelType)
+    config = channel_config_for_type(channel_type, payload.config)
     # why：外链模式依赖全局域名和真实图片静态路由，校验失败时禁止落库。
-    if payload.config.get("image_mode") == "public_url":
+    if config.get("image_mode") == "public_url":
         await _probe_public_domain()
 
     db = get_database_service()
     async with db.transaction():
         channel = await db.notification.create(
             name=payload.name,
-            channel_type=payload.channelType,
+            channel_type=channel_type,
             is_enabled=payload.isEnabled,
             use_proxy=payload.useProxy,
-            config=json.dumps(payload.config, ensure_ascii=False),
+            config=json.dumps(config, ensure_ascii=False),
             events_config=json.dumps(payload.eventsConfig, ensure_ascii=False),
         )
         channel_id = channel.id
@@ -207,19 +186,31 @@ async def update_channel(
     request: Request,
     current_user=Depends(get_current_user),
 ):
-    # config 未提交时保持原值；只有明确保存外链模式才触发验证。
-    if payload.config and payload.config.get("image_mode") == "public_url":
-        await _probe_public_domain()
-
     db = get_database_service()
+    channel_type = canonical_channel_type(payload.channelType) if payload.channelType is not None else None
+    config = payload.config
+    if config is not None:
+        # 部分更新也应按实际渠道过滤，不能将旧回调模式或凭据写回仅推送渠道。
+        if channel_type is None:
+            async with db.transaction():
+                current = await db.notification.get_by_id(channel_id)
+                if not current:
+                    raise HTTPException(status_code=404, detail="通知渠道不存在")
+                effective_type = canonical_channel_type(current.channelType)
+        else:
+            effective_type = channel_type
+        config = channel_config_for_type(effective_type, config)
+        if config.get("image_mode") == "public_url":
+            await _probe_public_domain()
+
     async with db.transaction():
         success = await db.notification.update(
             channel_id,
             name=payload.name,
-            channel_type=payload.channelType,
+            channel_type=channel_type,
             is_enabled=payload.isEnabled,
             use_proxy=payload.useProxy,
-            config=json.dumps(payload.config, ensure_ascii=False) if payload.config is not None else None,
+            config=json.dumps(config, ensure_ascii=False) if config is not None else None,
             events_config=json.dumps(payload.eventsConfig, ensure_ascii=False) if payload.eventsConfig is not None else None,
         )
     if not success:
@@ -276,17 +267,19 @@ async def test_channel(
         return result
 
     # 未加载时临时创建实例测试
-    channel_type = ch_data["channelType"]
-    cls_map = {ct["channelType"]: ct for ct in manager.get_available_channel_types()}
-    if channel_type not in manager._channel_classes:
-        raise HTTPException(status_code=400, detail=f"未知的渠道类型: {channel_type}")
-
-    cls = manager._channel_classes[channel_type]
-    config = ch_data.get("config", {})
-    temp = cls(channel_id=channel_id, name=ch_data["name"], config=config, notification_service=manager.notification_service)
-    result = await temp.test_connection()
+    result = await manager.test_unloaded_channel(ch_data)
+    if result is None:
+        raise HTTPException(status_code=400, detail=f"未知的渠道类型: {ch_data['channelType']}")
     return result
 
+
+
+def _get_webhook_channel(request: Request, channel_id: int) -> Any:
+    """在探测、读请求体或分发之前拒绝仅推送渠道。"""
+    channel = _get_notification_manager(request).get_channel(channel_id)
+    if not channel or is_push_only_channel(channel.channel_type):
+        raise HTTPException(status_code=404, detail="渠道不存在、未启用或不支持 Webhook")
+    return channel
 
 
 @webhook_router.get("/notification/channels/{channel_id}/webhook", summary="通知渠道 Webhook URL 验证", include_in_schema=False)
@@ -302,14 +295,9 @@ async def channel_webhook_verify(
     """
     await _verify_webhook_api_key(api_key)
 
-    # 无 echostr：连通性探测，直接告知路由可达
+    channel = _get_webhook_channel(request, channel_id)
     if not request.query_params.get("echostr"):
         return {"ok": True, "detail": "Webhook 路由可达，api_key 有效"}
-
-    manager = _get_notification_manager(request)
-    channel = manager.get_channel(channel_id)
-    if not channel:
-        raise HTTPException(status_code=404, detail="渠道不存在或未启用")
 
     params = dict(request.query_params)
     result = channel.process_webhook_update({"method": "GET", "params": params})
@@ -328,10 +316,7 @@ async def channel_webhook(
     """通用 Webhook 回调入口，按 channel_id 路由到对应渠道实例（需携带 ?api_key=）"""
     await _verify_webhook_api_key(api_key)
 
-    manager = _get_notification_manager(request)
-    channel = manager.get_channel(channel_id)
-    if not channel:
-        raise HTTPException(status_code=404, detail="渠道不存在或未启用")
+    channel = _get_webhook_channel(request, channel_id)
 
     params = dict(request.query_params)
     try:

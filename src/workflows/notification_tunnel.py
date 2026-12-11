@@ -22,7 +22,7 @@ async def apply_tunnel_from_notification_manager(
             continue
         if channel_type == "wechat":
             url = config.get("wecom_proxy", "").strip()
-        elif channel_type in ("telegram", "serverchan"):
+        elif channel_type == "telegram":
             if config.get("mode", "polling") != "webhook":
                 continue
             url = config.get("webhook_base_url", "").strip()

@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, List, Optional
 from src.notification.base import (
     CommandResult, ConversationState, ChannelCapabilities,
 )
+from src.schemas.notification import is_push_only_channel
 from src.services.notification_service import NotificationService
 from src.notification.menus import (
     ImportBaseMixin,
@@ -137,6 +138,8 @@ class NotificationInputAdapter(
     async def handle_command(self, command: str, user_id: str, args: str,
                              channel, **kwargs) -> CommandResult:
         """统一命令分发"""
+        if is_push_only_channel(getattr(channel, "channel_type", "")):
+            return CommandResult(success=False, text="此渠道仅支持推送")
         # 新命令进来时清除旧对话状态
         self.clear_conversation(user_id)
         handler_map = {
@@ -164,6 +167,8 @@ class NotificationInputAdapter(
     async def handle_callback(self, callback_data: str, user_id: str,
                                channel, **kwargs) -> CommandResult:
         """统一回调分发 — callback_data 格式: action:param1:param2:..."""
+        if is_push_only_channel(getattr(channel, "channel_type", "")):
+            return CommandResult(success=False, text="此渠道仅支持推送")
         parts = callback_data.split(":")
         action = parts[0] if parts else ""
         params = parts[1:] if len(parts) > 1 else []
@@ -269,6 +274,8 @@ class NotificationInputAdapter(
     async def handle_text_input(self, text: str, user_id: str,
                                  channel, **kwargs) -> Optional[CommandResult]:
         """处理对话状态机中的文本输入"""
+        if is_push_only_channel(getattr(channel, "channel_type", "")):
+            return None
         logger.info(f"[文本输入] user={user_id} text={text[:50]}")
         conv = self.get_conversation(user_id)
         if not conv:
