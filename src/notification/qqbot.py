@@ -12,14 +12,13 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from dataclasses import replace
+from enum import Enum
 from io import BytesIO
+from typing import Any, Dict, List, Optional
 from urllib.parse import quote, urlsplit
 
-from PIL import Image
-from typing import Any, Dict, List, Optional
-
 import aiohttp
+from PIL import Image
 
 try:
     import botpy
@@ -36,6 +35,8 @@ from src.notification.base import (
     IMAGE_MODE_TEXT, IMAGE_MODE_PUBLIC_URL, IMAGE_MODE_SEPARATE,
 )
 from src.notification.messages.base import NotificationMessage, RenderedMessage
+from src.notification.qq_images import prepare_image, test_image
+from src.notification.qq_media import QQMedia, QQMediaError
 
 logger = logging.getLogger(__name__)
 bot_raw_logger = logging.getLogger("bot_raw")
@@ -53,6 +54,15 @@ def _get_markdown_payload():
     if MarkdownPayload is None:
         logger.warning("无法导入 MarkdownPayload，将使用纯文本格式")
     return MarkdownPayload
+
+
+class _Delivery(Enum):
+    TEXT = "文字消息"
+    MATERIAL = "平台素材图文"
+    PUBLIC = "外链图文"
+    SEPARATE = "独立图片与正文"
+    IMAGE = "独立图片"
+    PARTIAL = "图片未确认，仅正文成功"
 
 
 class QQBotChannel(BaseNotificationChannel):
@@ -99,6 +109,7 @@ class QQBotChannel(BaseNotificationChannel):
         # Bot 客户端实例；WebSocket 在主事件循环中以任务形式运行
         # （原先在子线程调用 botpy.run() 会因复用已运行的主循环而抛 "This event loop is already running"，收消息从未生效）
         self._bot_client = None
+        self._media: Optional[QQMedia] = None
         self._bot_task: Optional[asyncio.Task] = None
         self._should_stop = False
 
@@ -528,8 +539,8 @@ class QQBotChannel(BaseNotificationChannel):
             use_md = False
             if markdown and MarkdownPayload:
                 try:
-                    data["markdown"] = MarkdownPayload(content=content)
-                    data["msg_type"] = 2
+                    # QQ 要求 Markdown 与顶层 content 互斥。
+                    data = {"markdown": MarkdownPayload(content=content), "msg_type": 2}
                     use_md = True
                 except Exception as md_err:
                     logger.warning(f"Markdown 创建失败，降级为纯文本: {md_err}")
@@ -589,8 +600,14 @@ class QQBotChannel(BaseNotificationChannel):
     # ========== BaseNotificationChannel 实现 ==========
 
     async def send_rendered(self, rendered: RenderedMessage) -> None:
-        """保留模板正文的格式信息，并沿用公共图片外链处理。"""
-        await super().send_rendered(replace(rendered, metadata={**rendered.metadata, "formatted_body": rendered.format == "markdown"}))
+        """保留原始图片字节，外链转存失败时可直接上传，不重复生成缩略图。"""
+        await self.send_message(
+            rendered.title, rendered.body, **{
+                **rendered.metadata, "formatted_body": rendered.format == "markdown",
+                "image": rendered.image, "image_bytes": rendered.image_bytes,
+                "reply_markup": rendered.buttons,
+            },
+        )
 
     @staticmethod
     def _qq_url(value: Optional[str]) -> str:
@@ -619,26 +636,50 @@ class QQBotChannel(BaseNotificationChannel):
 
     async def send_message(self, title: str, text: str, **kwargs: Any) -> bool:
         """发送消息（BaseNotificationChannel 要求实现）"""
-        # 提取参数
-        image = kwargs.get("image")
-        image_bytes = kwargs.get("image_bytes")
-        reply_markup = kwargs.get("reply_markup", [])
-        openid = kwargs.get("openid")  # 可选：指定目标 openid
-        msg_id = kwargs.get("msg_id")
+        if not self._bot_client:
+            raise RuntimeError("QQ Bot 尚未启动")
+        if self._media is None:
+            self._media = QQMedia(self._bot_client.api, self.app_id)
+        outcome = await self._deliver(self._media, title, text, **kwargs)
+        logger.info("QQ Bot 通知投递结果：%s", outcome.value)
+        return True
 
-        # 处理图片
-        image_url = None
-        if image or image_bytes:
-            image_mode = self.image_mode
-            if image_mode != IMAGE_MODE_TEXT:
-                if image_mode == IMAGE_MODE_PUBLIC_URL:
-                    # 外链模式：转换为公网URL
-                    image_url = await self.build_public_image_url(image, image_bytes)
-                elif image_bytes or (image and (image.startswith("/data/images/") or image.split("?", 1)[0].lower().endswith(".webp"))):
-                    # QQ API 仅接收公网图片 URL，复用兼容 JPEG 缩略图，不把本地路径当外链。
-                    image_url = await self.build_public_image_url(image or "", image_bytes) or self._qq_url(image)
-                elif image:
-                    image_url = image
+    async def _deliver(self, media: QQMedia, title: str, text: str, **kwargs: Any) -> _Delivery:
+        """按配置发送主动通知，返回本次真实投递方式；不重放结果未知的请求。"""
+        openid = kwargs.get("openid")
+        target = openid or self.user_openid or self.group_openid
+        if not target:
+            raise ValueError("QQ Bot 未配置用户 OpenID 或群组 OpenID")
+        group = bool(openid == self.group_openid if openid else not self.user_openid)
+        reply_id = kwargs.get("msg_id") or kwargs.get("event_id")
+
+        async def post(payload: dict) -> None:
+            if reply_id:
+                payload["msg_id" if kwargs.get("msg_id") else "event_id"] = reply_id
+                payload["msg_seq"] = self._next_reply_seq(reply_id)
+            result = await media.post(target, group, payload)
+            if not result or not result.get("id"):
+                raise QQMediaError("QQ 消息未获得有效回执，不自动重发")
+
+        image = kwargs.get("image") or ""
+        raw = kwargs.get("image_bytes")
+        mode = self.image_mode
+        wants_image = bool(image or raw) and mode != IMAGE_MODE_TEXT
+        separate = mode == IMAGE_MODE_SEPARATE or kwargs.get("image_separate")
+        uri = ""
+        if wants_image and not separate:
+            if mode == IMAGE_MODE_PUBLIC_URL:
+                uri = self._qq_url(await self.build_public_image_url(image, raw))
+                if uri and image:
+                    text = (text or "").replace(image, uri).replace(NotificationMessage._escape_markdown(image), uri)
+                if not uri:
+                    logger.warning("QQ 外链不可用，改用平台素材")
+            if not uri:
+                try:
+                    raw = await prepare_image(image, raw, separate=False)
+                    uri = await media.material(raw)
+                except (ValueError, QQMediaError) as exc:
+                    logger.warning("QQ 素材准备失败，改用独立图片：%s", type(exc).__name__)
 
         # 模板正文已渲染，普通正文才转义；分别构造 Markdown 和无标记退路。
         def escape(value: str) -> str:
@@ -654,12 +695,6 @@ class QQBotChannel(BaseNotificationChannel):
             plain_body = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1：\2", plain_body)
         rich_parts = [f"**{escape(heading)}**" if heading else "", body if formatted else escape(body)]
         plain_parts = [f"【{heading}】" if heading else "", plain_body]
-        image_url = self._qq_url(image_url)
-        separate = kwargs.get("image_separate") or self.image_mode == IMAGE_MODE_SEPARATE
-        if image_url and not separate:
-            width, height = self._poster_dimensions(image_bytes)
-            rich_parts.append(f"![海报 #{width}px #{height}px]({image_url})")
-            plain_parts.append(image_url)
         link = self._qq_url(kwargs.get("link"))
         if link:
             rich_parts.append(f"[查看详情]({link})")
@@ -667,28 +702,61 @@ class QQBotChannel(BaseNotificationChannel):
         full_text = "\n\n".join(filter(None, rich_parts))
         plain_content = "\n".join(filter(None, plain_parts))
 
-        # 构建按钮
-        keyboard = None
-        if reply_markup and self.get_capabilities().supports_buttons:
-            keyboard = self._build_keyboard_from_markup(reply_markup)
+        keyboard = self._build_keyboard_from_markup(kwargs.get("reply_markup"))
 
-        # 确定发送目标（优先使用参数指定的 openid）
-        target_openid = openid or self.user_openid or self.group_openid
-        if not target_openid:
-            raise ValueError("QQ Bot 未配置用户 OpenID 或群组 OpenID")
+        async def rich(body_md: str, verify: bool = False) -> None:
+            markdown = {"content": body_md}
+            if verify:
+                markdown["force_verify_image_resource"] = True
+            payload = {"msg_type": 2, "markdown": markdown}
+            if keyboard:
+                payload["keyboard"] = keyboard
+            await post(payload)
 
-        # 判断是单聊还是群聊
-        is_group = (openid == self.group_openid) if openid else (self.group_openid and not self.user_openid)
+        plain = mode == IMAGE_MODE_TEXT
+        if uri:
+            width, height = self._poster_dimensions(raw)
+            poster = f"![海报 #{width}px #{height}px]({uri})"
+            try:
+                await rich((full_text + "\n\n" + poster).strip(), verify=True)
+                return _Delivery.PUBLIC if uri.startswith("https://") else _Delivery.MATERIAL
+            except QQMediaError as exc:
+                # 只有明确未投递的图片错误或 Markdown 权限错误可以改发。
+                if exc.code == 11244:
+                    plain = True
+                elif exc.code in (40035008, 40035009, 40035010):
+                    media.invalidate(uri)
+                elif exc.code not in (304010, 40034004):
+                    raise
+                logger.warning("QQ 图文被拒绝（%s），改发独立图片和正文", exc.code)
 
-        # 发送消息
-        sent = await self._send_to_target(
-            bool(is_group), target_openid, content=full_text, keyboard=keyboard,
-            image_url=image_url if separate else None, msg_id=msg_id, plain_content=plain_content,
-        )
-        # 编排层以异常记录失败；不能丢弃 SDK 返回的失败状态。
-        if not sent:
-            raise RuntimeError("QQ Bot 消息未成功送达")
-        return True
+        image_sent = False
+        if wants_image:
+            try:
+                picture = await prepare_image(image, raw, separate=True)
+                info = await media.upload(picture, target, group)
+                await post({"msg_type": 7, "media": {"file_info": info}})
+                image_sent = True
+            except (ValueError, QQMediaError) as exc:
+                # 独立图片可能已送达，不重复发图片；正文此时尚未提交。
+                logger.warning("QQ 独立图片未确认，继续发送正文：%s", exc)
+                if not full_text:
+                    raise
+        if full_text:
+            if not plain:
+                try:
+                    await rich(full_text)
+                except QQMediaError as exc:
+                    if exc.code != 11244:
+                        raise
+                    plain = True
+            if plain:
+                await post({"msg_type": 0, "content": plain_content})
+        elif not image_sent:
+            raise ValueError("QQ Bot 无可发送的内容")
+        if image_sent:
+            return _Delivery.SEPARATE if full_text else _Delivery.IMAGE
+        return _Delivery.PARTIAL if wants_image else _Delivery.TEXT
 
     def _build_keyboard_from_markup(self, reply_markup: Optional[List[List[Dict]]]) -> Optional[Dict]:
         """从通用按钮格式转换为 QQ Bot 按钮格式"""
@@ -746,28 +814,27 @@ class QQBotChannel(BaseNotificationChannel):
             if not self.user_openid and not self.group_openid:
                 return {"success": False, "message": "请至少配置一个用户 OpenID 或群组 OpenID"}
 
-            # 未启动的临时渠道只需要 HTTP 客户端，不建立 WebSocket 或修改运行实例。
-            if self._bot_client:
-                await self.send_message("测试连接", "Misaka 弹幕服务器 - QQ 渠道连接测试")
-            else:
-                http = sdk.BotHttp(timeout=10, is_sandbox=False)
-                try:
+            # 测试与正常通知共用投递路径；临时实例无需启动网关。
+            raw = None if self.image_mode == IMAGE_MODE_TEXT else await test_image()
+            http = None
+            try:
+                if self._bot_client:
+                    if self._media is None:
+                        self._media = QQMedia(self._bot_client.api, self.app_id)
+                    media = self._media
+                else:
+                    http = sdk.BotHttp(timeout=10, is_sandbox=False)
                     if not await http.login(sdk.Token(self.app_id, self.app_secret)):
                         return {"success": False, "message": "QQ Bot 登录失败"}
-                    api = sdk.BotAPI(http=http)
-                    data = {"content": "Misaka 弹幕服务器 - QQ 渠道连接测试", "msg_type": 0}
-                    if self.user_openid:
-                        sent = await api.post_c2c_message(openid=self.user_openid, **data)
-                    else:
-                        sent = await api.post_group_message(group_openid=self.group_openid, **data)
-                    if not sent:
-                        return {"success": False, "message": "QQ 测试消息未获得回执"}
-                finally:
+                    media = QQMedia(sdk.BotAPI(http=http), self.app_id)
+                outcome = await self._deliver(media, "测试连接", "Misaka 弹幕服务器 - QQ 渠道连接测试", image_bytes=raw)
+            finally:
+                if http is not None:
                     await http.close()
-            message = "连接成功！测试消息已发送"
+            message = f"QQ 测试结果：{outcome.value}"
             if self.proxy_url:
                 message += f" {self._PROXY_UNSUPPORTED}"
-            return {"success": True, "message": message}
+            return {"success": outcome is not _Delivery.PARTIAL, "message": message}
         except ImportError as e:
             return {"success": False, "message": f"请安装 qq-botpy: pip install qq-botpy"}
         except Exception as e:
@@ -804,6 +871,7 @@ class QQBotChannel(BaseNotificationChannel):
             except Exception as e:
                 logger.debug(f"QQ Bot WebSocket 任务结束异常: {e}")
         self._bot_client = None
+        self._media = None
 
         await super().stop()
         logger.info(f"QQ Bot 渠道已停止: {self.name}")

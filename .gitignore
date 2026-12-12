@@ -25,6 +25,9 @@ src/scrapers/*
 .augment/rules/rule-name.md
 tests/*
 # 通知投递与业务结果回归使用隔离替身，可随源码保留。
+!tests/test_qq_images.py
+!tests/test_qq_media.py
+!tests/test_qq_delivery.py
 !tests/test_notification_channel_snapshot.py
 !tests/test_notification_delivery_receipts.py
 !tests/test_task_notification_routing.py

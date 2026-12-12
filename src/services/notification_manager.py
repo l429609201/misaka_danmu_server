@@ -283,6 +283,9 @@ class NotificationManager:
         # QQ 临时测试也必须遵循与初始化、重载相同的顶层开关。
         if (channel_type == "qq" or is_push_only_channel(channel_type)) and ch_data.get("useProxy"):
             config["__proxy_url"] = await self._get_proxy_url()
+        # 临时测试也使用与正式实例相同的缩略图域名。
+        if config.get("image_mode") == "public_url":
+            config["__custom_api_domain"] = await self._get_custom_api_domain()
         temp = cls(ch_data["id"], ch_data["name"], config, self.notification_service)
         try:
             return await temp.test_connection()
