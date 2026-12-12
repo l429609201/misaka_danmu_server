@@ -5,7 +5,7 @@ import logging
 import math
 from typing import Any, Dict, List, Optional
 
-from src.notification.base import BaseNotificationChannel, ChannelCapability, RenderedMessage
+from src.notification.base import BaseNotificationChannel, ChannelCapability, IMAGE_MODE_TEXT, RenderedMessage
 from src.notification.messages.base import NotificationMessage
 from src.notification.aggregation import NotificationAggregator
 from src.notification.events import EventContext, NotificationEvent, TaskOperation, TaskSource, TaskStatus
@@ -225,7 +225,10 @@ class NotificationWorkflow:
         """读取模板后按渠道能力加载原图，图片失败保留文本和现有渠道降级。"""
         await self._prepare_template(message)
         rendered = self.manager.render_for_channel(message, channel)
-        if message.image_enabled and rendered.image and channel.get_capabilities().supports(ChannelCapability.IMAGES):
+        # 纯文字不下载；自行处理原图的渠道负责一次读取及后续降级，避免串行重复请求。
+        if (message.image_enabled and rendered.image and not rendered.image_bytes
+                and channel.image_mode != IMAGE_MODE_TEXT and getattr(channel, 'preload_image', True)
+                and channel.get_capabilities().supports(ChannelCapability.IMAGES)):
             try:
                 rendered.image_bytes = await load_image_bytes(rendered.image)
             except Exception as exc:
@@ -423,8 +426,11 @@ class NotificationWorkflow:
 
         # 完成事件有进度消息缓存时，需要特殊处理 edit_message
         if is_any_complete and task_id and self.state.get_progress_messages(task_id):
-            # 带进度编辑的场景走旧路径（仅影响有缓存进度消息的渠道）
-            await self._emit_event_with_progress_edit(event_type, data, task_id)
+            try:
+                await self._emit_event_with_progress_edit(event_type, data, task_id)
+            finally:
+                # 终态不会再次上报进度，失败、取消或已移除的渠道也要释放关联。
+                self.state.cleanup_task_progress(task_id)
         else:
             # 常规场景走新路径
             await self.notify_event(event_type, data)
@@ -435,19 +441,18 @@ class NotificationWorkflow:
         对有缓存进度消息的渠道：edit 已有消息
         对其他渠道：通过新路径正常发送
         """
-        channels = self.manager.get_all_channels()
-        cached_channels = set(self.state.get_progress_messages(task_id).keys())
-
+        channels = self.channels
+        cached = self.state.get_progress_messages(task_id)
         event_ctx = self._build_legacy_event_ctx(event_type, data)
-        for ch_id, channel_instance in channels.items():
+        # 先完成已有进度的编辑，避免其他渠道的图片下载阻塞进度收尾。
+        for ch_id in sorted(channels, key=lambda key: key not in cached):
+            channel_instance = channels[ch_id]
             try:
-                has_cached_progress = ch_id in cached_channels
                 # 缓存进度不能绕过订阅；取消勾选后完成消息也不能继续推送。
                 if event_ctx is None:
                     continue
                 scopes = SubscriptionMatcher.channel_scopes(channel_instance.config)
                 if not SubscriptionMatcher.should_send(event_ctx, scopes):
-                    self.state.remove_progress_message(task_id, ch_id)
                     continue
 
                 # 统一使用新消息类渲染（registry + render_for_channel），不再用旧 _format_event_message
@@ -458,15 +463,10 @@ class NotificationWorkflow:
                     # 未注册的事件类型，跳过（由常规路径兜底）
                     continue
                 # why：特殊进度编辑路径也必须复用 send_rendered，不能绕过图片外链处理。
-                if has_cached_progress:
-                    edit_mid = self.state.get_progress_messages(task_id).get(ch_id)
-                    rendered.edit_message_id = edit_mid
+                if ch_id in cached and channel_instance.get_capabilities().supports_editing:
+                    rendered.edit_message_id = cached[ch_id]
                     rendered.metadata["_msg_id_out"] = []
-                    await channel_instance.send_rendered(rendered)
-                    # 清理该渠道的缓存
-                    self.state.remove_progress_message(task_id, ch_id)
-                else:
-                    await channel_instance.send_rendered(rendered)
+                await channel_instance.send_rendered(rendered)
             except Exception as e:
                 logger.error(f"渠道 {ch_id} 发送事件 {event_type} 失败: {e}")
 
@@ -475,9 +475,14 @@ class NotificationWorkflow:
         """通过进度模板发送文本，必须同时订阅进度和对应业务范围。"""
         if not self.manager:
             return
+        # 派发父任务只编辑交互回执，不额外创建进度消息或广播入库成功。
+        dispatch = event_type == "auto_import_dispatch"
+        cached = self.state.get_progress_messages(task_id) if dispatch else {}
+        if dispatch and not cached:
+            return
         channels = {
-            ch_id: channel for ch_id, channel in self.manager.get_all_channels().items()
-            if channel.get_capabilities().supports_editing
+            ch_id: channel for ch_id, channel in self.channels.items()
+            if channel.get_capabilities().supports_editing and (not dispatch or ch_id in cached)
         }
         if not channels:
             return
@@ -506,11 +511,15 @@ class NotificationWorkflow:
             ok, title, text, error = renderer.render(DEFAULT_PROGRESS_TITLE, DEFAULT_PROGRESS_BODY, variables)
         if not ok:
             return
+        if dispatch and percent == 100:
+            # 自定义进度模板可能隐藏描述或固定显示“进行中”，终态直接显示派发结果。
+            title, text = f"派发结束：{task_title}", description
         for ch_id, channel_instance in channels.items():
             try:
                 # 未勾选进度或业务范围时不发送，尤其不能泄漏 Webhook 子任务。
                 scopes = SubscriptionMatcher.channel_scopes(channel_instance.config)
-                event_ctx = self._build_legacy_event_ctx(event_type, {}) if event_type else None
+                scope_event = "auto_import_success" if dispatch else event_type
+                event_ctx = self._build_legacy_event_ctx(scope_event, {}) if scope_event else None
                 if scopes.get("task_progress") is not True or event_ctx is None:
                     continue
                 if not SubscriptionMatcher.should_send(event_ctx, scopes):

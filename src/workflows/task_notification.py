@@ -110,6 +110,9 @@ class TaskNotificationWorkflow:
     async def emit_progress(self, task: Task, progress: int, description: str) -> None:
         """保持内部健康任务静默，普通任务按渠道编辑能力输出进度。"""
         event_type = self.determine_event_type(task, True)
+        if event_type is None and (task.task_parameters or {}).get("notification_event") == "auto_import_dispatch":
+            # TG 菜单的提交回执可继续编辑；不向其他渠道广播派发父任务。
+            event_type = "auto_import_dispatch"
         if event_type is not None:
             await self.notifications.emit_task_progress(
                 task.task_id, task.title, progress, description, event_type=event_type,
@@ -181,8 +184,15 @@ class TaskNotificationWorkflow:
             return
         event_type = self.determine_event_type(task, is_success)
         if not event_type:
-            # 即使不需要发通知，也要清理进度消息缓存
-            self.notifications.state.cleanup_task_progress(task.task_id)
+            try:
+                if (is_success and (task.task_parameters or {}).get("notification_event") == "auto_import_dispatch"
+                        and self.notifications.state.get_progress_messages(task.task_id)):
+                    # 仅用父任务的真实结果收尾，不套用子任务的“导入成功”模板。
+                    await self.notifications.emit_task_progress(
+                        task.task_id, task.title, 100, message, event_type="auto_import_dispatch",
+                    )
+            finally:
+                self.notifications.state.cleanup_task_progress(task.task_id)
             return
 
         # 1. 优先从 task_parameters 取 imageUrl（import/auto_import 任务已有）

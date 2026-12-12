@@ -37,6 +37,7 @@ from src.notification.base import (
 from src.notification.messages.base import NotificationMessage, RenderedMessage
 from src.notification.qq_images import prepare_image, test_image
 from src.notification.qq_media import QQMedia, QQMediaError
+from src.workflows.image_resources import load_image_bytes
 
 logger = logging.getLogger(__name__)
 bot_raw_logger = logging.getLogger("bot_raw")
@@ -75,6 +76,7 @@ class QQBotChannel(BaseNotificationChannel):
 
     # SDK 的鉴权、REST 与 WebSocket 均自行创建会话，没有实例级代理入口。
     hide_proxy = True
+    preload_image = False  # 四种投递模式共用一次限时取图，失败不再重复拉取。
     _PROXY_UNSUPPORTED = "当前 QQ Bot SDK 不支持渠道代理；历史代理设置不会生效，QQ 请求仍然直连。"
 
     # QQ Bot 渠道能力配置
@@ -667,7 +669,16 @@ class QQBotChannel(BaseNotificationChannel):
         wants_image = bool(image or raw) and mode != IMAGE_MODE_TEXT
         separate = mode == IMAGE_MODE_SEPARATE or kwargs.get("image_separate")
         uri = ""
-        if wants_image and not separate:
+        # 原图不可读时切换上传接口也无济于事；把等待预算留给正文投递。
+        if wants_image and not raw:
+            try:
+                async with asyncio.timeout(6):
+                    raw = await load_image_bytes(image, max_bytes=20 * 1024 * 1024)
+            except (TimeoutError, ValueError, OSError):
+                raw = None
+            if not raw:
+                logger.warning("QQ 原图读取失败或超时，跳过上传并保留正文")
+        if wants_image and raw and not separate:
             if mode == IMAGE_MODE_PUBLIC_URL:
                 uri = self._qq_url(await self.build_public_image_url(image, raw))
                 if uri and image:
@@ -731,7 +742,7 @@ class QQBotChannel(BaseNotificationChannel):
                 logger.warning("QQ 图文被拒绝（%s），改发独立图片和正文", exc.code)
 
         image_sent = False
-        if wants_image:
+        if wants_image and raw:
             try:
                 picture = await prepare_image(image, raw, separate=True)
                 info = await media.upload(picture, target, group)
