@@ -65,6 +65,32 @@ TOKEN_SEARCH_TASKS_TTL = 1800
 
 # ============ 辅助函数（从 api/dandan/helpers.py 复制核心逻辑） ============
 
+async def _cache_result_posters(urls: list[str], *, concurrency: int = 4, budget: float = 6.0) -> dict[str, str]:
+    """并行生成本批外联海报；超出整批等待预算后，未完成项沿用源地址。"""
+    unique = dict.fromkeys(url for url in urls if url)
+    pending = iter(unique)
+    saved: dict[str, str] = {}
+    started = time.monotonic()
+
+    async def worker() -> None:
+        for url in pending:
+            try:
+                path = await save_public_thumbnail(url)
+                if path:
+                    saved[url] = path
+            except Exception as exc:
+                logger.debug("后备海报生成失败：%s", type(exc).__name__)
+
+    try:
+        async with asyncio.timeout(budget), asyncio.TaskGroup() as group:
+            for _ in range(min(len(unique), concurrency)):
+                group.create_task(worker())
+    except TimeoutError:
+        logger.debug("后备海报批处理达到等待上限，未完成项保留原地址")
+    logger.info("后备外联海报：去重后 %d 张，本地化 %d 张，耗时 %.2f 秒", len(unique), len(saved), time.monotonic() - started)
+    return saved
+
+
 async def get_db_cache(session: AsyncSession, prefix: str, key: str) -> Optional[Any]:
     """独立短事务读取缓存，避免请求或任务长事务读到旧状态。"""
     try:
@@ -644,6 +670,8 @@ async def _convert_and_cache_results(
             provider_media_pairs
         )
 
+    # 下载不占用数据库事务；结果仍按原始排序和编号生成。
+    poster_paths = await _cache_result_posters([r.imageUrl for r in sorted_results if r.imageUrl]) if poster_proxy_enabled else {}
     for i, result in enumerate(sorted_results):
         current_virtual_anime_id = next_virtual_anime_id + i
         unique_bangumi_id = f"A{current_virtual_anime_id}"
@@ -651,21 +679,9 @@ async def _convert_and_cache_results(
         year_info = f" 年份：{result.year}" if result.year else ""
         title_with_source = f"{result.title} （来源：{result.provider}{year_info}）"
 
-        # 外联海报模式：把源站海报下载到本地并拼接外联地址。
-        # why：dandanplay 等客户端可能无法直接访问源站图片（防盗链/地区限制），
-        # 本地缓存后通过 customApiDomain 返回公网可访问的外联地址。
-        # 使用 save_public_thumbnail：内容 sha256 去重，不重复下载同一张海报。
         effective_image_url = result.imageUrl or ""
-        if poster_proxy_enabled and effective_image_url:
-            try:
-                local_path = await save_public_thumbnail(effective_image_url)
-                if local_path:
-                    # 拼成完整外联地址；custom_domain 未配置时降级为相对路径
-                    effective_image_url = f"{custom_domain}{local_path}" if custom_domain else local_path
-                    logger.debug(f"后备搜索海报外联: {result.imageUrl} → {effective_image_url}")
-            except Exception as e:
-                # 下载失败不影响搜索结果，降级为原 URL
-                logger.debug(f"后备搜索海报外联下载失败（忽略）: {e}")
+        if local_path := poster_paths.get(effective_image_url):
+            effective_image_url = f"{custom_domain}{local_path}"
 
         # 存储bangumiId到原始信息的映射（仅修改内存中的dict）
         # why：同时把处理后的 imageUrl 存入映射，供 /bangumi/{animeId} 详情接口使用；
