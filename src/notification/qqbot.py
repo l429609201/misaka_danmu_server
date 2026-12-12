@@ -10,6 +10,7 @@ import base64
 import json
 import logging
 import re
+import time
 from collections import OrderedDict
 from dataclasses import replace
 from io import BytesIO
@@ -30,7 +31,7 @@ except ImportError:
     MarkdownPayload = None
 
 from src.notification.base import (
-    BaseNotificationChannel, CommandResult,
+    BaseNotificationChannel, CandidateAction, CommandResult,
     ChannelCapability, ChannelCapabilities, IMAGE_MODE_FIELD,
     IMAGE_MODE_TEXT, IMAGE_MODE_PUBLIC_URL, IMAGE_MODE_SEPARATE,
 )
@@ -62,6 +63,10 @@ class QQBotChannel(BaseNotificationChannel):
     display_name_en = "QQ"
     display_name_tw = "QQ"
 
+    # SDK 的鉴权、REST 与 WebSocket 均自行创建会话，没有实例级代理入口。
+    hide_proxy = True
+    _PROXY_UNSUPPORTED = "当前 QQ Bot SDK 不支持渠道代理；历史代理设置不会生效，QQ 请求仍然直连。"
+
     # QQ Bot 渠道能力配置
     _CAPABILITIES = ChannelCapabilities(
         capabilities={
@@ -76,6 +81,10 @@ class QQBotChannel(BaseNotificationChannel):
 
     def __init__(self, channel_id: int, name: str, config: dict, notification_service):
         super().__init__(channel_id, name, config, notification_service)
+
+        # 旧渠道即使开启过顶层开关也仍能运行；明确提示实际传输行为。
+        if self.proxy_url:
+            logger.warning(self._PROXY_UNSUPPORTED)
 
         self.app_id = config.get("app_id", "")
         self.app_secret = config.get("app_secret", "")
@@ -97,6 +106,34 @@ class QQBotChannel(BaseNotificationChannel):
         self._seen_event_ids: "OrderedDict[str, None]" = OrderedDict()
         # 被动回复的 msg_seq 计数：同一 msg_id + msg_seq 重复发送会被平台拒绝
         self._reply_seq: "OrderedDict[str, int]" = OrderedDict()
+        # 仅保存短期收件地址候选，与推送配置、命令授权和原始日志完全独立。
+        self._recent_targets: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+    def _remember_target(self, kind: str, openid: Optional[str]) -> None:
+        if not isinstance(openid, str) or not openid.strip():
+            return
+        key = (kind, openid.strip())
+        self._recent_targets[key] = time.monotonic()
+        self._recent_targets.move_to_end(key)
+        if len(self._recent_targets) > 32:
+            self._recent_targets.popitem(last=False)
+
+    async def recent_qq_targets(self) -> list[tuple[str, str]]:
+        """返回此实例最近十分钟的候选地址，最近互动排在前面。"""
+        cutoff = time.monotonic() - 600
+        while self._recent_targets and next(iter(self._recent_targets.values())) < cutoff:
+            self._recent_targets.popitem(last=False)
+        return [(f"{kind}_openid", target) for kind, target in reversed(self._recent_targets)]
+
+    config_actions = {
+        "recent_targets": CandidateAction(
+            handler=recent_qq_targets, fields=("user_openid", "group_openid"),
+            label="获取 OpenID", label_en="Get OpenID", label_tw="取得 OpenID",
+            description="先私聊机器人或在群内 @机器人，再获取最近 10 分钟的候选（最多 32 个）。无需开启「记录交互」。",
+            description_en="Message the bot or @mention it in a group first. Shows up to 32 targets from the last 10 minutes. Interaction logging is not required.",
+            description_tw="先私訊機器人或在群組內 @機器人，再取得最近 10 分鐘的候選（最多 32 個）。無需開啟「記錄互動」。",
+        ),
+    }
 
     def _is_log_raw(self) -> bool:
         """检查是否启用原始日志"""
@@ -212,8 +249,9 @@ class QQBotChannel(BaseNotificationChannel):
                 "timestamp": message.timestamp if hasattr(message, 'timestamp') else None,
             })
 
-            content = message.content.strip()
             user_openid = message.author.user_openid
+            self._remember_target("user", user_openid)
+            content = (message.content or "").strip()
             msg_id = message.id
 
             # 检查管理员权限（如果配置了白名单）
@@ -291,6 +329,7 @@ class QQBotChannel(BaseNotificationChannel):
 
             content = (message.content or "").strip()
             group_openid = message.group_openid
+            self._remember_target("group", group_openid)
             msg_id = message.id
 
             # 检查管理员权限（如果配置了白名单）
@@ -725,7 +764,10 @@ class QQBotChannel(BaseNotificationChannel):
                         return {"success": False, "message": "QQ 测试消息未获得回执"}
                 finally:
                     await http.close()
-            return {"success": True, "message": "连接成功！测试消息已发送"}
+            message = "连接成功！测试消息已发送"
+            if self.proxy_url:
+                message += f" {self._PROXY_UNSUPPORTED}"
+            return {"success": True, "message": message}
         except ImportError as e:
             return {"success": False, "message": f"请安装 qq-botpy: pip install qq-botpy"}
         except Exception as e:
@@ -830,24 +872,11 @@ class QQBotChannel(BaseNotificationChannel):
                 "description_tw": "可使用管理選單及命令的使用者ID列表，多個ID使用逗號分隔",
             },
             {
-                "key": "use_proxy",
-                "label": "使用代理",
-                "label_en": "Use Proxy",
-                "label_tw": "使用代理",
-                "type": "boolean",
-                "rowGroup": "qq_proxy_row",
-                "description": "启用后，Bot 将使用全局代理配置发送请求",
-                "description_en": "When enabled, Bot will use global proxy settings for requests",
-                "description_tw": "啟用後，Bot 將使用全域代理配置發送請求",
-                "default": False,
-            },
-            {
                 "key": "log_raw",
                 "label": "记录原始交互",
                 "label_en": "Log Raw Interactions",
                 "label_tw": "記錄原始互動",
                 "type": "boolean",
-                "rowGroup": "qq_proxy_row",
                 "description": "启用后，Bot 的所有收发消息将记录到 config/logs/bot_raw.log 文件中，用于调试",
                 "description_en": "When enabled, all Bot messages will be logged to config/logs/bot_raw.log for debugging",
                 "description_tw": "啟用後，Bot 的所有收發訊息將記錄到 config/logs/bot_raw.log 檔案中，用於除錯",

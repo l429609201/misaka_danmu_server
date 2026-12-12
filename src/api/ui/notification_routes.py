@@ -7,7 +7,7 @@ import logging
 import secrets
 from typing import Any, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import PlainTextResponse
 from src.schemas.notification import ChannelCreate, ChannelUpdate, canonical_channel_type, channel_config_for_type, is_push_only_channel
 
@@ -244,6 +244,19 @@ async def delete_channel(
     await manager.remove_channel(channel_id)
 
 
+
+
+@router.get("/notification/channels/{channel_id}/actions/{action_key}", summary="查询已启用渠道的配置候选项")
+async def get_channel_action_candidates(
+    channel_id: int, action_key: str, request: Request, response: Response,
+    current_user=Depends(get_current_user),
+) -> Dict[str, Any]:
+    """统一鉴权后按实例执行只读查询；选择和保存配置仍由用户完成。"""
+    candidates = await _get_notification_manager(request).get_action_candidates(channel_id, action_key)
+    if candidates is None:
+        raise HTTPException(status_code=404, detail="渠道未启用或未声明该配置动作")
+    response.headers["Cache-Control"] = "no-store"
+    return {"candidates": candidates}
 
 
 @router.post("/notification/channels/{channel_id}/test", summary="测试通知渠道连接")

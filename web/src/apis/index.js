@@ -1270,6 +1270,9 @@ export const updateNotificationChannel = (channelId, data) => api.put(`/api/ui/n
 /** 删除通知渠道 */
 export const deleteNotificationChannel = (channelId) => api.delete(`/api/ui/notification/channels/${channelId}`)
 
+/** 仅查询当前渠道已声明的配置候选项。 */
+export const getChannelActionCandidates = (channelId, actionKey) => api.get(`/api/ui/notification/channels/${channelId}/actions/${encodeURIComponent(actionKey)}`)
+
 /** 测试通知渠道连接 */
 export const testNotificationChannel = (channelId) => api.post(`/api/ui/notification/channels/${channelId}/test`)
 

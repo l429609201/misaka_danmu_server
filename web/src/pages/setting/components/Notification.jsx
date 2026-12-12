@@ -12,6 +12,7 @@ import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../../../store/index.js'
 import { ResponsiveTable } from '../../../components/ResponsiveTable'
 import { ResponsiveModal } from '../../../components/ResponsiveModal'
+import { ChannelCandidatePicker } from './ChannelCandidatePicker'
 import { NotificationTemplateEditor } from './NotificationTemplateEditor'
 import {
   getNotificationChannelTypes, getNotificationChannels,
@@ -57,6 +58,9 @@ export const Notification = () => {
   // 监听 channelType 和 config 变化以实现 visibleWhen
   const selectedType = Form.useWatch('channelType', form)
   const configValues = Form.useWatch('config', form)
+  const formEnabled = Form.useWatch('isEnabled', form)
+  const actionsEnabled = !!(editingChannel?.isEnabled && formEnabled && editingChannel.channelType === selectedType)
+  const configActions = channelTypes.find(ct => ct.channelType === selectedType)?.configActions || []
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -243,7 +247,8 @@ export const Notification = () => {
         name: values.name,
         channelType: values.channelType,
         isEnabled: values.isEnabled,
-        useProxy: values.useProxy ?? false,
+        // 不支持代理的渠道不提交隐藏字段，避免编辑 OpenID 时改写旧配置。
+        ...(!getHideProxyForType(values.channelType) && { useProxy: values.useProxy ?? false }),
         config: values.config || {},
         eventsConfig: {
           version: 2,
@@ -416,7 +421,7 @@ export const Notification = () => {
         <div style={{ display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' }}>
           <Tag>{getLocalizedField(typeInfo, 'displayName') || record.channelType}</Tag>
           {renderMode(record)}
-          {record.useProxy && <Tag color="orange">{t('notification.modeProxy')}</Tag>}
+          {record.useProxy && !getHideProxyForType(record.channelType) && <Tag color="orange">{t('notification.modeProxy')}</Tag>}
         </div>
         <Space size="small" wrap>
           <Tooltip title={t('notification.tooltipTest')}>
@@ -633,6 +638,13 @@ export const Notification = () => {
             }
             return nodes
           })()}
+
+          {/* 按编辑会话隔离候选：关闭、换渠道或停用后，旧请求只能更新已卸载组件。 */}
+          {modalVisible && configActions.map(action => action.kind === 'candidate_picker' && (
+            <ChannelCandidatePicker key={`${selectedType}:${editingChannel?.id}:${actionsEnabled}:${action.key}`}
+              channelId={editingChannel?.id} enabled={actionsEnabled} form={form}
+              action={action} schema={currentSchema} />
+          ))}
 
           {/* 编辑已有渠道 + webhook 模式时，展示完整回调地址 */}
           {editingChannel?.id && !isPushOnly(editingChannel.channelType) && (configValues?.mode === 'webhook' || selectedType === 'wechat') && (() => {

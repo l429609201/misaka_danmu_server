@@ -250,10 +250,28 @@ class NotificationManager:
                 "displayName_en": getattr(cls, "display_name_en", ""),
                 "displayName_tw": getattr(cls, "display_name_tw", ""),
                 "configSchema": cls.get_config_schema(),
+                "configActions": [action.schema(key) for key, action in cls.config_actions.items()],
                 "pushOnly": is_push_only_channel(ch_type),
                 "hideProxy": getattr(cls, "hide_proxy", False),
             })
         return result
+
+    async def get_action_candidates(self, channel_id: int, key: str) -> Optional[list[dict[str, str]]]:
+        """按已启用实例查询声明的候选动作，不将请求参数解析成方法名。"""
+        channel = self.get_channel(channel_id)
+        if channel is None:
+            return None
+        action = channel.config_actions.get(key)
+        if action is None:
+            return None
+        allowed = {f["key"] for f in channel.get_config_schema()
+                   if f.get("type") == "string" and f.get("key") in action.fields}
+        results = await action.handler(channel)
+        # 异步查询期间渠道可能已被换绑或停用。
+        if self.get_channel(channel_id) is not channel:
+            return None
+        return [{"field": field, "value": value} for field, value in results
+                if field in allowed and isinstance(value, str) and value.strip()]
 
     async def test_unloaded_channel(self, ch_data: dict) -> Optional[dict]:
         """未启用的渠道用临时实例检测，不注册到管理器或启动监听。"""
@@ -262,7 +280,8 @@ class NotificationManager:
         if cls is None:
             return None
         config = channel_config_for_type(channel_type, ch_data["config"])
-        if is_push_only_channel(channel_type) and ch_data.get("useProxy"):
+        # QQ 临时测试也必须遵循与初始化、重载相同的顶层开关。
+        if (channel_type == "qq" or is_push_only_channel(channel_type)) and ch_data.get("useProxy"):
             config["__proxy_url"] = await self._get_proxy_url()
         temp = cls(ch_data["id"], ch_data["name"], config, self.notification_service)
         try:
