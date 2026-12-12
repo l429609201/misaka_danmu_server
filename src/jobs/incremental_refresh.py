@@ -118,7 +118,7 @@ class IncrementalRefreshJob(BaseJob):
                 await self.task_manager.submit_task(
                     task_coro, task_title, unique_key=unique_key,
                     task_type="auto_import",
-                    task_parameters=payload.model_dump(),
+                    task_parameters={**payload.model_dump(), "notification_event": "auto_import_dispatch"},
                 )
                 # 提交任务不占用状态更新事务，最终状态仍由后续扫描收敛。
                 async with db.transaction():
@@ -289,7 +289,15 @@ class IncrementalRefreshJob(BaseJob):
                 )
 
             try:
-                await self.task_manager.submit_task(create_task_coro_factory(source_info, next_episode_index, source_id), task_title, unique_key=unique_key)
+                await self.task_manager.submit_task(
+                    create_task_coro_factory(source_info, next_episode_index, source_id),
+                    task_title, unique_key=unique_key,
+                    task_parameters={
+                        "notification_event": "incremental_refresh", "sourceId": source_id,
+                        "animeTitle": source_info["title"], "provider": source_info["providerName"],
+                        "season": source_info.get("season"), "episode": next_episode_index,
+                    },
+                )
                 submitted_count += 1
             except HTTPException as e:
                 if e.status_code == status.HTTP_409_CONFLICT:

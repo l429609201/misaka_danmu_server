@@ -12,6 +12,7 @@ import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../../../store/index.js'
 import { ResponsiveTable } from '../../../components/ResponsiveTable'
 import { ResponsiveModal } from '../../../components/ResponsiveModal'
+import { ChannelCandidatePicker } from './ChannelCandidatePicker'
 import { NotificationTemplateEditor } from './NotificationTemplateEditor'
 import {
   getNotificationChannelTypes, getNotificationChannels,
@@ -38,6 +39,7 @@ export const Notification = () => {
   const [modalVisible, setModalVisible] = useState(false)
   const [editingChannel, setEditingChannel] = useState(null)
   const [saving, setSaving] = useState(false)
+  const [eventsEdited, setEventsEdited] = useState(false)
   const [testing, setTesting] = useState({})
   const [webhookApiKey, setWebhookApiKey] = useState('')
   const [form] = Form.useForm()
@@ -56,6 +58,9 @@ export const Notification = () => {
   // 监听 channelType 和 config 变化以实现 visibleWhen
   const selectedType = Form.useWatch('channelType', form)
   const configValues = Form.useWatch('config', form)
+  const formEnabled = Form.useWatch('isEnabled', form)
+  const actionsEnabled = !!(editingChannel?.isEnabled && formEnabled && editingChannel.channelType === selectedType)
+  const configActions = channelTypes.find(ct => ct.channelType === selectedType)?.configActions || []
 
   const loadData = useCallback(async () => {
     setLoading(true)
@@ -116,6 +121,8 @@ export const Notification = () => {
     return found?.configSchema || []
   }
 
+  const isPushOnly = type => channelTypes.some(ct => ct.channelType === type && ct.pushOnly)
+
   const getHideProxyForType = (type) => {
     const found = channelTypes.find(t => t.channelType === type)
     return found?.hideProxy || false
@@ -166,17 +173,19 @@ export const Notification = () => {
   }
 
   const handleEdit = async (record) => {
+    setEventsEdited(false)
     setEditingChannel(record)
+    // 防止上一个编辑对象的密钥残留在未填写 SendKey 的旧记录上。
+    form.resetFields()
 
     // 解析 V2 格式的 eventsConfig
     let selectedScopes = []
     if (record.eventsConfig && typeof record.eventsConfig === 'object') {
-      if (record.eventsConfig.version === 2 && record.eventsConfig.scopes) {
-        // V2 格式：{"version": 2, "scopes": {"scope_key": true/false}}
-        selectedScopes = Object.entries(record.eventsConfig.scopes)
-          .filter(([, enabled]) => enabled === true)
-          .map(([key]) => key)
-      }
+      // 兼容旧扁平订阅；与后端一致，仅显式 true 才视为开启。
+      const scopes = record.eventsConfig.version === 2 ? record.eventsConfig.scopes : record.eventsConfig
+      selectedScopes = Object.entries(scopes || {})
+        .filter(([, enabled]) => enabled === true)
+        .map(([key]) => key)
     }
 
     form.setFieldsValue({
@@ -190,7 +199,7 @@ export const Notification = () => {
     setModalVisible(true)
     // why：已有渠道可能保存了外链模式，但全局域名已被修改或反代失效；
     // 打开编辑时立即复检并告警，避免用户误以为当前配置仍然可用。
-    if (record.config?.image_mode === 'public_url') {
+    if (!isPushOnly(record.channelType) && record.config?.image_mode === 'public_url') {
       await validatePublicDomain({ silent: true })
     }
   }
@@ -221,7 +230,7 @@ export const Notification = () => {
     try {
       const values = await form.validateFields()
       // 保存时再次校验，防止初始化值、脚本赋值或切换请求竞态绕过 onChange 校验。
-      if (values.config?.image_mode === 'public_url') {
+      if (!isPushOnly(values.channelType) && values.config?.image_mode === 'public_url') {
         const valid = await validatePublicDomain({ silent: true })
         if (!valid) return
       }
@@ -238,12 +247,17 @@ export const Notification = () => {
         name: values.name,
         channelType: values.channelType,
         isEnabled: values.isEnabled,
-        useProxy: values.useProxy ?? false,
+        // 不支持代理的渠道不提交隐藏字段，避免编辑 OpenID 时改写旧配置。
+        ...(!getHideProxyForType(values.channelType) && { useProxy: values.useProxy ?? false }),
         config: values.config || {},
         eventsConfig: {
           version: 2,
           scopes: scopesObj,
         },
+      }
+      if (editingChannel && !eventsEdited) {
+        // 仅更新推送配置时不重写订阅，包括未加载或历史范围。
+        delete payload.eventsConfig
       }
       if (editingChannel) {
         await updateNotificationChannel(editingChannel.id, payload)
@@ -354,6 +368,13 @@ export const Notification = () => {
   const currentSchema = getSchemaForType(selectedType)
   const currentHideProxy = getHideProxyForType(selectedType)
 
+  const renderMode = record => {
+    if (isPushOnly(record.channelType)) return <Tag>{t('notification.modePushOnly')}</Tag>
+    if (record.channelType === 'qq') return <Tag color="cyan">WebSocket</Tag>
+    const isWebhook = record.config?.mode === 'webhook' || record.channelType === 'wechat'
+    return isWebhook ? <Tag color="blue">{t('notification.modeWebhook')}</Tag> : <Tag>{t('notification.modePoll')}</Tag>
+  }
+
   const columns = [
     { title: t('notification.colName'), dataIndex: 'name', key: 'name' },
     {
@@ -369,16 +390,7 @@ export const Notification = () => {
     },
     {
       title: t('notification.colMode'), key: 'mode',
-      render: (_, r) => {
-        const mode = r.config?.mode
-        // QQ Bot 使用 WebSocket Gateway 模式
-        if (r.channelType === 'qq') {
-          return <Tag color="cyan">WebSocket</Tag>
-        }
-        // 企业微信使用 Webhook 模式
-        const isWebhook = mode === 'webhook' || r.channelType === 'wechat'
-        return isWebhook ? <Tag color="blue">{t('notification.modeWebhook')}</Tag> : <Tag>{t('notification.modePoll')}</Tag>
-      },
+      render: (_, record) => renderMode(record),
     },
     {
       title: t('notification.colActions'), key: 'actions', width: 260,
@@ -400,7 +412,6 @@ export const Notification = () => {
   // 移动端卡片渲染
   const renderChannelCard = (record) => {
     const typeInfo = channelTypes.find(ct => ct.channelType === record.channelType)
-    const mode = record.config?.mode
     return (
       <div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
@@ -409,13 +420,8 @@ export const Notification = () => {
         </div>
         <div style={{ display: 'flex', gap: 6, marginBottom: 10, flexWrap: 'wrap' }}>
           <Tag>{getLocalizedField(typeInfo, 'displayName') || record.channelType}</Tag>
-          {/* QQ Bot 使用 WebSocket Gateway 模式 */}
-          {record.channelType === 'qq' ? (
-            <Tag color="cyan">WebSocket</Tag>
-          ) : (
-            (mode === 'webhook' || record.channelType === 'wechat') ? <Tag color="blue">{t('notification.modeWebhook')}</Tag> : <Tag>{t('notification.modePoll')}</Tag>
-          )}
-          {record.useProxy && <Tag color="orange">{t('notification.modeProxy')}</Tag>}
+          {renderMode(record)}
+          {record.useProxy && !getHideProxyForType(record.channelType) && <Tag color="orange">{t('notification.modeProxy')}</Tag>}
         </div>
         <Space size="small" wrap>
           <Tooltip title={t('notification.tooltipTest')}>
@@ -525,7 +531,8 @@ export const Notification = () => {
               <Form.Item label={t('notification.fieldChannelType')} name="channelType" rules={[{ required: true }]}>
                 <Select disabled={!!editingChannel} onChange={(val) => {
                   if (!editingChannel) {
-                    form.setFieldsValue({ name: generateChannelName(val), config: {} })
+                    form.setFieldValue('config', {})
+                    form.setFieldValue('name', generateChannelName(val))
                   }
                 }}>
                   {channelTypes.map(ct => (
@@ -632,8 +639,15 @@ export const Notification = () => {
             return nodes
           })()}
 
+          {/* 按编辑会话隔离候选：关闭、换渠道或停用后，旧请求只能更新已卸载组件。 */}
+          {modalVisible && configActions.map(action => action.kind === 'candidate_picker' && (
+            <ChannelCandidatePicker key={`${selectedType}:${editingChannel?.id}:${actionsEnabled}:${action.key}`}
+              channelId={editingChannel?.id} enabled={actionsEnabled} form={form}
+              action={action} schema={currentSchema} />
+          ))}
+
           {/* 编辑已有渠道 + webhook 模式时，展示完整回调地址 */}
-          {editingChannel?.id && (configValues?.mode === 'webhook' || selectedType === 'wechat') && (() => {
+          {editingChannel?.id && !isPushOnly(editingChannel.channelType) && (configValues?.mode === 'webhook' || selectedType === 'wechat') && (() => {
             const webhookUrl = `${(configValues?.server_url || configValues?.webhook_base_url || window.location.origin).replace(/\/$/, '')}/api/notification/channels/${editingChannel.id}/webhook?api_key=${webhookApiKey}`
             return (
               <Form.Item label={t('notification.fieldWebhookUrl')}>
@@ -654,6 +668,7 @@ export const Notification = () => {
             normalize={orderSelectedScopes}>
             <Select
               mode="multiple"
+              onChange={() => setEventsEdited(true)}
               placeholder={t('notification.eventPlaceholder')}
               maxTagCount="responsive"
               optionFilterProp="label"

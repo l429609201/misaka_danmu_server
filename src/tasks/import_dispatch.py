@@ -208,7 +208,10 @@ async def submit_fallback_download(
         title=task_title,
         unique_key=unique_key,
         task_type="refresh_episode",
-        task_parameters={"episodeId": episode_id},
+        task_parameters={
+            "notification_event": "download_fallback", "episodeId": episode_id,
+            "animeTitle": anime_title, "season": season, "episode": episode_index,
+        },
         queue_type="fallback",
         parent_task_id=parent_task_id,
     )
@@ -294,6 +297,11 @@ async def submit_match_fallback_download(
     # 合并通知参数（供完成通知渲染；恢复时 _rebuild_coro_factory 只取下载字段，忽略这些）
     if notification_params:
         task_parameters.update(notification_params)
+    # 下载由匹配后备触发，沿用匹配结果分类，不与后备搜索下载混淆。
+    task_parameters["notification_event"] = "match_fallback"
+    task_parameters.setdefault("anime_title", display_title)
+    task_parameters.setdefault("season", final_season)
+    task_parameters.setdefault("episode", episode_number)
 
     # 首次派发与恢复使用同一注册处理器，避免包初始化依赖。
     coro_factory = task_manager.build_task_coro_factory(

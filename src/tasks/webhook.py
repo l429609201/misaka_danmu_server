@@ -25,6 +25,13 @@ from src.workflows.search.webhook_library import find_webhook_favorite
 logger = logging.getLogger(__name__)
 
 
+def _import_notification_parameters(webhook_source: str) -> dict[str, str]:
+    """手动媒体库导入复用搜索流程，但只为真正的 Webhook 保留来源。"""
+    if webhook_source == "media_server":
+        return {"notification_event": "import"}
+    return {"notification_event": "webhook_import", "webhookSource": webhook_source}
+
+
 async def _submit_webhook_import_task(
     *,
     best_match: Any,
@@ -92,7 +99,7 @@ async def _submit_webhook_import_task(
         "doubanId": doubanId,
         "bangumiId": bangumiId,
         "imageUrl": imageUrl or best_match.imageUrl,
-        "webhookSource": webhookSource,
+        **_import_notification_parameters(webhookSource),
         # 实际派发只读取此字典，关联 ID 必须在这里持久化。
         "mediaServerType": mediaServerType,
         "mediaServerSeriesId": mediaServerSeriesId,
@@ -231,7 +238,7 @@ async def webhook_search_and_dispatch_task(
                 "doubanId": doubanId,
                 "bangumiId": bangumiId,
                 "imageUrl": imageUrl or favorited_source.get("localImagePath") or favorited_source.get("imageUrl"),
-                "webhookSource": webhookSource,
+                **_import_notification_parameters(webhookSource),
                 "mediaServerType": mediaServerType,
                 "mediaServerSeriesId": mediaServerSeriesId,
                 "mediaServerSeasonId": mediaServerSeasonId,

@@ -231,7 +231,12 @@ async def refresh_anime(
             title_recognition_manager=title_recognition_manager
         )
         task_type = "incremental_refresh"
-        task_parameters = {"sourceId": sourceId, "nextEpisodeIndex": next_episode_index, "animeTitle": source_info["title"]}
+        task_parameters = {
+            "notification_event": "incremental_refresh", "sourceId": sourceId,
+            "nextEpisodeIndex": next_episode_index, "episode": next_episode_index,
+            "animeTitle": source_info["title"], "provider": source_info["providerName"],
+            "season": source_info.get("season"),
+        }
         message_to_return = f"番剧 '{source_info['title']}' 的增量刷新任务已提交。"
     elif mode == "fill_missing":
         logger.info(f"用户 '{current_user.username}' 为番剧 '{source_info['title']}' (源ID: {sourceId}) 启动了分集补全任务。")

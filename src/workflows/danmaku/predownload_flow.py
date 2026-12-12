@@ -262,6 +262,7 @@ async def predownload_next_episode_flow(
                 queue_type="fallback",  # 预下载使用后备队列
                 # 结构化参数：供预下载完成通知渲染「作品名/季集/弹幕源」结构块 + 海报
                 task_parameters={
+                    "notification_event": "predownload",
                     "anime_title": anime.title,
                     "season": anime.season,
                     "episode": next_episode_index,

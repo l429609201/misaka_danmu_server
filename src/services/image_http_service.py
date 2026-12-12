@@ -42,8 +42,16 @@ async def fetch_image(
                         return None
                     data.extend(chunk)
                 return (bytes(data), content_type) if data else None
-    except (httpx.HTTPError, ValueError):
-        logger.warning("图片下载失败", exc_info=True)
+    except (httpx.HTTPError, ValueError) as exc:
+        # 只记录主机和错误类别，避免在日志中暴露签名参数或请求头。
+        try:
+            host = exc.request.url.host if isinstance(exc, httpx.HTTPError) else "未知"
+        except RuntimeError:
+            host = "未知"
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        logger.warning("图片下载失败：主机=%s，错误=%s，HTTP=%s，代理=%s",
+                       host, type(exc).__name__, status or "无响应",
+                       "显式代理" if proxy else "默认")
         return None
 
 

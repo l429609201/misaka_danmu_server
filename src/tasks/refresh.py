@@ -8,7 +8,7 @@ from src.rate_limiter import RateLimiter
 from src.workflows.source_refresh_import import prepare_source_refresh_import
 from src.services.scraper_manager import ScraperManager
 from src.services.task_manager import TaskManager
-from src.utils.diagnostics.task_exceptions import TaskSuccess
+from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
 from src.workflows.title_recognition import TitleRecognitionWorkflow
 from src.services.metadata_service import MetadataService
 from src.services.performance_service import TaskProfiler
@@ -36,9 +36,12 @@ async def full_refresh_task(sourceId: int, session: AsyncSession, scraper_manage
         message, result = await refresh_stored_source(
             sourceId, scraper_manager, rate_limiter, progress_callback, config_service,
         )
+        # 空响应或无净增是跳过；只有所有已处理条目都失败才标记失败。
+        if result["failed_count"] and not (result["success_count"] or result["skipped_count"]):
+            raise TaskFailed(message)
         raise TaskSuccess(message, result=result)
 
-    except TaskSuccess:
+    except (TaskSuccess, TaskFailed):
         await profiler.flush(session)
         raise
     except Exception as e:
@@ -106,10 +109,18 @@ async def refresh_bulk_episodes_task(episodeIds: List[int], session: AsyncSessio
         failed_ranges = "<" + (format_episode_ranges([item[0] for item in failed_episodes], separator=",") or "无") + ">"
 
         comment_part = f"共获取 {total_added_comments} 条弹幕" if total_added_comments > 0 else "暂无新弹幕"
-        message = f"批量刷新完成，共处理 {total} 个，成功 {success_count} 个 {success_ranges}，失败 {failed_count} 个 {failed_ranges}，{comment_part}。"
+        # 只有非空批次的每个条目都失败时，才报告任务失败。
+        all_failed = failed_count > 0 and failed_count == total
+        outcome = "失败" if all_failed else "完成"
+        message = f"批量刷新{outcome}，共处理 {total} 个，成功 {success_count} 个 {success_ranges}，失败 {failed_count} 个 {failed_ranges}，{comment_part}。"
+        if all_failed:
+            raise TaskFailed(message)
         counts.episode_range = format_episode_ranges([index for index, _ in success_episodes], separator=",")
-        raise TaskSuccess(message, result={**counts.model_dump(), "success_count": success_count, "failed_count": failed_count})
-    except TaskSuccess:
+        raise TaskSuccess(message, result={
+            **counts.model_dump(), "success_count": success_count,
+            "failed_count": failed_count, "skipped_count": 0,
+        })
+    except (TaskSuccess, TaskFailed):
         await profiler.flush(session)
         raise
     except Exception as e:

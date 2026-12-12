@@ -7,7 +7,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 import logging
 import time
 
@@ -223,9 +223,9 @@ class ProgressTracker:
             # 进度刷新失败不应中断主流程（搜索/导入本身仍要继续）
             self._channel.logger.debug("进度消息刷新失败，已忽略", exc_info=True)
             return
-        # 首次发送时记录 message_id，后续复用以编辑同一条消息
-        if msg_id_out and not self._message_id:
-            self._message_id = msg_id_out[0]
+        # 编辑失败后渠道可能改发新消息，后续更新必须跟随替代消息。
+        if msg_id_out:
+            self._message_id = msg_id_out[-1]
 
 
 
@@ -233,9 +233,33 @@ class ProgressTracker:
 # 渠道抽象基类
 # ═══════════════════════════════════════════
 
+@dataclass(frozen=True)
+class CandidateAction:
+    """已启用渠道的只读配置动作；处理函数只在服务端使用。"""
+
+    handler: Callable[[Any], Awaitable[list[tuple[str, str]]]]
+    fields: tuple[str, ...]
+    label: str
+    description: str = ""
+    label_en: str = ""
+    label_tw: str = ""
+    description_en: str = ""
+    description_tw: str = ""
+
+    def schema(self, key: str) -> dict[str, Any]:
+        """仅公开展示元数据及可回填的字段，不暴露处理函数。"""
+        return {
+            "key": key, "kind": "candidate_picker", "fields": list(self.fields),
+            "label": self.label, "label_en": self.label_en, "label_tw": self.label_tw,
+            "description": self.description, "description_en": self.description_en,
+            "description_tw": self.description_tw,
+        }
+
+
 class BaseNotificationChannel(ABC):
     """所有通知渠道的抽象基类"""
 
+    config_actions: dict[str, CandidateAction] = {}
     channel_type: str = ""       # 渠道标识，如 "telegram"
     display_name: str = ""       # 显示名称，如 "Telegram"
 

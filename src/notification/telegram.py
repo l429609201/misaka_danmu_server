@@ -1124,6 +1124,11 @@ class TelegramChannel(BaseNotificationChannel):
         """
         if not result or not result.text:
             return
+        # 输入适配器与通知流程共用 state。消息编号只在同一会话内有效。
+        state = getattr(self.service, "state", self.service)
+        track_task = (result.task_id and str(chat_id) == str(self.config.get("chat_id", "")).strip()
+                      and hasattr(state, "set_progress_message"))
+        sent = None
         try:
             markup = None
             if result.reply_markup:
@@ -1152,10 +1157,8 @@ class TelegramChannel(BaseNotificationChannel):
                         self._bot.send_message, chat_id, result.text,
                         reply_markup=markup, parse_mode=parse_mode,
                     )
-                    if result.task_id and sent and hasattr(self.service, '_task_progress_tg_msg'):
-                        self.service._task_progress_tg_msg.setdefault(
-                            result.task_id, {}
-                        )[self.channel_id] = sent.message_id
+                elif track_task:
+                    state.set_progress_message(result.task_id, self.channel_id, result.edit_message_id)
             else:
                 cover_url = ""
                 # why：交互卡片不走 send_rendered，外链模式下需先本地化海报地址。
@@ -1209,19 +1212,17 @@ class TelegramChannel(BaseNotificationChannel):
                     self.service.update_conversation_message_id(
                         str(chat_id), sent.message_id
                     )
-                if result.task_id and sent and hasattr(self.service, '_task_progress_tg_msg'):
-                    self.service._task_progress_tg_msg.setdefault(
-                        result.task_id, {}
-                    )[self.channel_id] = sent.message_id
         except Exception as e:
             self.logger.error(f"渲染消息失败: {e}")
             try:
-                await asyncio.to_thread(self._bot.send_message, chat_id, result.text, reply_markup=markup)
+                sent = await asyncio.to_thread(self._bot.send_message, chat_id, result.text, reply_markup=markup)
             except Exception:
                 try:
-                    await asyncio.to_thread(self._bot.send_message, chat_id, result.text)
+                    sent = await asyncio.to_thread(self._bot.send_message, chat_id, result.text)
                 except Exception:
                     pass
+        if track_task and sent and sent.message_id:
+            state.set_progress_message(result.task_id, self.channel_id, sent.message_id)
 
     def _start_polling(self):
         """在后台线程中启动长轮询"""
@@ -1290,13 +1291,13 @@ class TelegramChannel(BaseNotificationChannel):
         photo.name = f"poster{suffix}"
         return photo
 
-    async def send_message(self, title: str, text: str, **kwargs):
+    async def send_message(self, title: str, text: str, **kwargs: Any) -> None:
+        """发送或编辑通知，无法投递时向调用方报告错误。"""
         if not self._bot:
-            return
+            raise RuntimeError("Telegram Bot 未初始化")
         chat_id = kwargs.get("chat_id") or self.config.get("chat_id", "")
-        if not chat_id:
-            self.logger.warning("未配置 Chat ID，无法发送消息")
-            return
+        if not chat_id or not str(chat_id).strip():
+            raise ValueError("Telegram 未配置 Chat ID，无法发送消息")
         image: str = kwargs.get("image", "") or ""
         # image_bytes：聚合海报 PNG 字节（如后备搜索九宫格），优先级高于单图 URL
         image_bytes: Optional[bytes] = kwargs.get("image_bytes")
@@ -1385,6 +1386,8 @@ class TelegramChannel(BaseNotificationChannel):
                     success = await self._edit_with_retry(
                         chat_id, edit_message_id, caption,
                         markup=markup, parse_mode="MarkdownV2",
+                        # 任务回调总预算为 10 秒，不能把它全部消耗在两次退避上。
+                        retry_delay=1.0 if msg_id_out is not None else 5.0,
                     )
                 if not success:
                     # 重试全部失败，降级为发新消息（纯文本，不带 parse_mode）
@@ -1564,6 +1567,9 @@ class TelegramChannel(BaseNotificationChannel):
         bot_token = self.config.get("bot_token", "")
         if not bot_token:
             return {"success": False, "message": "Bot Token 未配置"}
+        chat_id = self.config.get("chat_id")
+        if not chat_id or not str(chat_id).strip():
+            return {"success": False, "message": "Chat ID 未配置"}
         try:
             telebot = _get_telebot()
             # 测试时同样应用代理/出网代理配置
@@ -1581,20 +1587,16 @@ class TelegramChannel(BaseNotificationChannel):
             telebot.apihelper.READ_TIMEOUT = 15
             bot = telebot.TeleBot(bot_token, threaded=False)
             info = await asyncio.to_thread(bot.get_me)
-            # 发送测试消息到配置的 chat_id
-            chat_id = self.config.get("chat_id", "")
-            if chat_id:
-                try:
-                    await asyncio.to_thread(
-                        bot.send_message,
-                        chat_id,
-                        f"🔔 测试连接成功！\nBot: @{info.username} ({info.first_name})\n来自 Misaka 弹幕服务器的测试消息。\n版本：v{APP_VERSION}",
-                    )
-                except Exception as e:
-                    self.logger.warning(f"测试消息发送失败: {e}")
+            # get_me 只验证身份；只有目标会话返回消息 ID 才表示投递成功。
+            sent = await asyncio.to_thread(
+                bot.send_message, chat_id,
+                f"🔔 测试连接成功！\nBot: @{info.username} ({info.first_name})\n来自 Misaka 弹幕服务器的测试消息。\n版本：v{APP_VERSION}",
+            )
+            if not getattr(sent, "message_id", None):
+                return {"success": False, "message": "测试消息未获得 Telegram 回执"}
             return {
                 "success": True,
-                "message": f"连接成功！Bot: @{info.username} ({info.first_name})" + (f"，测试消息已发送到 {chat_id}" if chat_id else ""),
+                "message": f"连接成功！Bot: @{info.username} ({info.first_name})，测试消息已发送到 {chat_id}",
                 "botInfo": {"username": info.username, "firstName": info.first_name, "id": info.id},
             }
         except Exception as e:

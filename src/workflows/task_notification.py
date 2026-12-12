@@ -110,95 +110,72 @@ class TaskNotificationWorkflow:
     async def emit_progress(self, task: Task, progress: int, description: str) -> None:
         """保持内部健康任务静默，普通任务按渠道编辑能力输出进度。"""
         event_type = self.determine_event_type(task, True)
+        if event_type is None and (task.task_parameters or {}).get("notification_event") == "auto_import_dispatch":
+            # TG 菜单的提交回执可继续编辑；不向其他渠道广播派发父任务。
+            event_type = "auto_import_dispatch"
         if event_type is not None:
             await self.notifications.emit_task_progress(
                 task.task_id, task.title, progress, description, event_type=event_type,
             )
 
     def determine_event_type(self, task: Task, is_success: bool) -> Optional[str]:
-        """根据任务的 unique_key 和 title 判断应触发的通知事件类型"""
+        """按提交时记录的业务事件分类；旧任务仅使用类型和稳定键回退。"""
         key = task.unique_key or ""
-        title = task.title or ""
-        suffix = "_success" if is_success else "_failed"
-
-        # 内部健康统计保留任务历史，但不发送用户通知。
-        if task.task_type == "search_health_update":
-            return None
-
-        # 删除任务不发通知（必须覆盖所有删除前缀，否则会掉到末尾兜底被误判为 import_success，
-        # 导致出现"? 导入成功 / 删除成功"这种标题与内容矛盾的通知）
-        if key.startswith((
-            "delete-source-",        # 删除单个数据源
-            "delete-bulk-sources-",  # 批量删除数据源
-            "delete-anime-",         # 删除作品
-            "delete-episode-",       # 删除单个分集
-            "delete-bulk-episodes-", # 批量删除分集
-            "modify-episodes-",      # 集数偏移（管理类操作，非导入，避免误判为"导入成功"）
+        kind = task.task_type
+        params = task.task_parameters or {}
+        if kind == "search_health_update" or key.startswith((
+            "delete-source-", "delete-bulk-sources-", "delete-anime-", "delete-episode-",
+            "delete-bulk-episodes-", "modify-episodes-",
         )):
             return None
 
-        # Webhook 搜索任务成功只代表"已创建导入任务"，真正结果由导入子任务推送；
-        # 两条都发会先收到一条"创建导入任务"的假成功通知。搜索失败（没找到源）仍推送。
-        if task.task_type == "webhook_search" or key.startswith("webhook-search-"):
-            return None if is_success else "webhook_import_failed"
+        event = params.get("notification_event")
+        if event is None:
+            # media_server 是手动导入复用搜索处理器的旧标记，不是真正的 Webhook。
+            source = params.get("webhookSource")
+            if kind == "webhook_search" or key.startswith("webhook-search-"):
+                event = "import_dispatch" if source == "media_server" else "webhook_import_dispatch"
+            elif source:
+                event = "import" if source == "media_server" else "webhook_import"
+            elif kind == "auto_import" or key.startswith(("calendar-subscribe-", "auto-import-")):
+                event = "auto_import_dispatch"
+            elif kind in ("import_media_items", "import_all_unimported") or key.startswith("media-import-"):
+                event = "import_dispatch"
+            elif kind == "incremental_refresh" or key.startswith("incremental-refresh:"):
+                event = "incremental_refresh"
+            elif kind in ("match_fallback_download", "download_comments") or key.startswith("match_fallback_comments_"):
+                event = "match_fallback"
+            elif key.startswith("fallback-download:"):
+                event = "download_fallback"
+            elif kind == "predownload" or key.startswith("predownload-"):
+                event = "predownload"
+            elif kind in ("tg_refresh", "refresh_episode", "full_refresh", "fill_missing") or key.startswith((
+                "refresh-episode-", "full-refresh-", "bulk-refresh-", "refresh-latest-", "fill-missing-",
+            )):
+                event = "refresh"
+            elif kind == "media_scan" or key.startswith("scan-media-server-"):
+                event = "media_scan"
+            elif kind in ("generic_import", "manual_import", "batch_manual_import", "edited_import", "local_danmaku_import") or key.startswith((
+                "ui-import-", "url-import-", "manual-import-", "batch-manual-import-", "import-", "scan-import-",
+            )):
+                event = "import"
+            elif task.scheduled_task_id:
+                event = "scheduled_task"
 
-        # 结构化来源优先，搜索派发后的导入子任务仍属于 Webhook。
-        if (task.task_parameters or {}).get("webhookSource"):
-            return f"webhook_import{suffix}"
-
-        # 匹配后备实际在搜索队列运行；队列决定调度，不决定通知归属。
-        if (task.task_parameters or {}).get("notification_event") == "match_fallback":
-            return f"match_fallback{suffix}"
-        if getattr(task, "queue_type", "") == "search" and title.startswith(("匹配后备:", "后备匹配:")):
-            return f"match_fallback{suffix}"
-
-        # 数据源刷新（含定时"刷新最新集" refresh-latest- 前缀；补全缺集 fill-missing- 同属刷新已有源）
-        if (key.startswith("refresh-episode-") or key.startswith("full-refresh-")
-                or key.startswith("bulk-refresh-") or key.startswith("refresh-latest-")
-                or key.startswith("fill-missing-")):
-            return f"refresh{suffix}"
-
-        # 追更刷新（增量刷新 job 提交的导入任务，通过 title 识别）
-        if "追更" in title or "增量刷新" in title:
-            return f"incremental_refresh{suffix}"
-
-        # 自动导入（日历订阅 calendar-subscribe- 提交的同样是 auto_import 任务；
-        # 8dc0ffb0 去掉"有 key 即按导入"兜底后，这类任务曾完全不推送）
-        if key.startswith(("auto-import-", "calendar-subscribe-")):
-            return f"auto_import{suffix}"
-
-        # 媒体库扫描
-        if key.startswith("scan-media-server-"):
-            return "media_scan_complete" if is_success else "media_scan_failed"
-
-        # 通用导入（UI导入、URL导入、手动导入、批量导入、编辑后导入等）
-        # 媒体服务器导入（media-import- / media-import-all-）与日历"立即导入订阅"（scan-import-）同属导入，
-        # 显式列出而非恢复全量兜底，避免维护类任务被误报为"导入成功"
-        if key.startswith((
-            "ui-import-", "url-import-", "manual-import-", "batch-manual-import-", "import-",
-            "media-import-", "scan-import-",
-        )):
-            return f"import{suffix}"
-
-        # 后备下载/搜索任务 —— 按 title 前缀细分，与 _get_progress_callback 的
-        # _FALLBACK_PROGRESS_KEY_MAP 保持一致，确保进度和完成通知使用相同的订阅 key
-        if getattr(task, "queue_type", "") == "fallback":
-            _FALLBACK_EVENT_MAP = {
-                "后备搜索:": "fallback_search",
-                "预下载弹幕:": "predownload",
-                "后备匹配:": "match_fallback",
-            }
-            prefix = next(
-                (v for k, v in _FALLBACK_EVENT_MAP.items() if title.startswith(k)),
-                "download_fallback",  # 兜底
-            )
-            return f"{prefix}{suffix}"
-
-        # 业务分类优先；仅非作品类定时维护使用定时任务模板。
-        if task.scheduled_task_id:
-            return "scheduled_task_complete" if is_success else "scheduled_task_failed"
-
-        # 未识别业务不冒充导入；仅已注册的类型能选择模板和发送范围。
+        # 派发成功不是入库成功。父任务只报告失败，子任务负责进度和真正的终态。
+        if event in ("auto_import_dispatch", "import_dispatch", "webhook_import_dispatch"):
+            return None if is_success else event.removesuffix("_dispatch") + "_failed"
+        if event in ("media_scan", "scheduled_task"):
+            return event + ("_complete" if is_success else "_failed")
+        if event in ("import", "auto_import", "webhook_import", "refresh", "incremental_refresh",
+                     "fallback_search", "download_fallback", "predownload", "match_fallback"):
+            result = getattr(task, "completion_result", {}) or {}
+            # 缺少计数不能推定为零；异常也不能冒充“暂无更新”。
+            added = result.get("added_count")
+            if (event == "incremental_refresh" and is_success and type(added) is int
+                    and added == 0 and not result.get("failed_count")):
+                return "incremental_refresh_no_change"
+            return event + ("_success" if is_success else "_failed")
         return None
 
     async def emit_task_event(self, task: Task, is_success: bool, message: str = ""):
@@ -207,8 +184,15 @@ class TaskNotificationWorkflow:
             return
         event_type = self.determine_event_type(task, is_success)
         if not event_type:
-            # 即使不需要发通知，也要清理进度消息缓存
-            self.notifications.state.cleanup_task_progress(task.task_id)
+            try:
+                if (is_success and (task.task_parameters or {}).get("notification_event") == "auto_import_dispatch"
+                        and self.notifications.state.get_progress_messages(task.task_id)):
+                    # 仅用父任务的真实结果收尾，不套用子任务的“导入成功”模板。
+                    await self.notifications.emit_task_progress(
+                        task.task_id, task.title, 100, message, event_type="auto_import_dispatch",
+                    )
+            finally:
+                self.notifications.state.cleanup_task_progress(task.task_id)
             return
 
         # 1. 优先从 task_parameters 取 imageUrl（import/auto_import 任务已有）
@@ -344,6 +328,9 @@ class TaskNotificationWorkflow:
 
         try:
             params = task.task_parameters or {}
+            # 旧媒体手动导入快照保留处理器标记，但不能让渠道按 Webhook 覆盖手动分类。
+            if event_type.startswith("import_") and params.get("webhookSource") == "media_server":
+                params = {key: value for key, value in params.items() if key != "webhookSource"}
             # 提取任务参数中的上下文字段，供通知格式化使用
             extra = {
                 "search_term": params.get("searchTerm", ""),

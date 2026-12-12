@@ -4,7 +4,7 @@ Webhook相关的API端点
 import logging
 from typing import Optional, List, Dict
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from src.api.auth import get_current_user
 from src.schemas.auth import User
@@ -82,7 +82,7 @@ async def run_webhook_tasks_now(
     if not task_ids:
         return {"message": "未选择任何任务"}
 
-    submitted_count = await dispatch_pending_webhooks(
+    result = await dispatch_pending_webhooks(
         task_ids,
         WebhookDispatchContext(
             task_manager=task_manager,
@@ -95,7 +95,6 @@ async def run_webhook_tasks_now(
         ),
     )
 
-    if submitted_count > 0:
-        return {"message": f"已成功提交 {submitted_count} 个任务到执行队列。"}
-    else:
-        return {"message": "未找到可执行的待处理任务"}
+    if result.failed:
+        raise HTTPException(status_code=500, detail=result.summary())
+    return {"message": result.summary() if result.submitted or result.duplicate else "未找到可执行的待处理任务"}

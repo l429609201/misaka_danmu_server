@@ -39,7 +39,7 @@ from src.schemas.dandan.constants import (
 from src.services.performance_service import TaskProfiler
 from src.schemas.performance import FLOW_FALLBACK_MATCH
 # 从零依赖异常模块导入，避免旧任务管理器路径及额外依赖链。
-from src.utils.diagnostics.task_exceptions import TaskSuccess
+from src.utils.diagnostics.task_exceptions import TaskFailed
 from src.services.danmaku_service import DanmakuService
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.comments.output_flow import apply_output_config
@@ -175,7 +175,7 @@ async def handle_match_fallback_comments(
         cache_key = f"comments_{episodeId}"
         for _ in range(30):
             await asyncio.sleep(1)
-            cached_comments = await get_db_cache(session, COMMENTS_FETCH_CACHE_PREFIX, cache_key)
+            cached_comments = await get_db_cache(None, COMMENTS_FETCH_CACHE_PREFIX, cache_key)
             if cached_comments:
                 logger.info(f"从缓存中获取到弹幕数据，共 {len(cached_comments)} 条")
                 # 命中缓存时直接返回实际弹幕，避免成功下载仍输出空列表。
@@ -186,9 +186,13 @@ async def handle_match_fallback_comments(
                 return DandanCommentResponse(count=len(processed), comments=processed)
 
         if async_mode:
-            return DandanCommentResponse(
-                count=0, comments=[], status="pending", taskId=existing_task.taskId,
-            )
+            # 旧任务可能已在等待期间失败，不能继续让客户端轮询已结束的任务。
+            async with db.transaction():
+                latest = await db.task.get_task_by_id(existing_task.taskId)
+            if latest and latest["status"] in {'排队中', '运行中', '已暂停'}:
+                return DandanCommentResponse(
+                    count=0, comments=[], status="pending", taskId=existing_task.taskId,
+                )
         return DandanCommentResponse(count=0, comments=[])
 
     # 步骤7：提交弹幕下载任务
@@ -232,7 +236,7 @@ async def handle_match_fallback_comments(
         )
         return DandanCommentResponse(count=len(processed), comments=processed)
 
-    if async_mode:
+    if async_mode and comments_data is None:
         return DandanCommentResponse(count=0, comments=[], status="pending")
 
     return DandanCommentResponse(count=0, comments=[])
@@ -322,7 +326,7 @@ async def _submit_download_task(
     """
     提交弹幕下载任务
 
-    :return: 弹幕数据（如果在30秒内完成）或 None
+    :return: 已结束时返回弹幕列表（可为空），仅等待超时且任务可能继续时返回 None。
     """
     # 保存变量到闭包（避免闭包问题）
     current_scraper = scraper
@@ -343,9 +347,12 @@ async def _submit_download_task(
     current_imageUrl = imageUrl
     current_year = year
     current_episodes_list = episodes_list
+    # 只有保存成功的真实分集才能用来回读弹幕，虚拟编号不保证与其相同。
+    saved_episode_id: Optional[int] = None
 
     async def download_match_fallback_comments_task(task_session, progress_callback):
         """匹配后备弹幕下载任务"""
+        nonlocal saved_episode_id
         # 自持事务只覆盖建库阶段，下载和文件保存不占用该事务。
         task_db = get_database_service()
 
@@ -373,7 +380,7 @@ async def _submit_download_task(
 
             if not comments:
                 logger.warning(f"下载失败，未获取到弹幕")
-                raise TaskSuccess("未获取到弹幕，源站可能暂时不可用")
+                raise TaskFailed("未获取到弹幕，源站可能暂时不可用")
 
             logger.info(f"下载成功，共 {len(comments)} 条弹幕")
 
@@ -440,6 +447,8 @@ async def _submit_download_task(
                 fire_threshold=current_scraper.likes_fire_threshold
             )
 
+            saved_episode_id = episode_db_id
+
             # 将弹幕数据写入短期缓存表
             cache_key = f"comments_{current_episodeId}"
             await set_db_cache(task_session, COMMENTS_FETCH_CACHE_PREFIX, cache_key, comments, 300)
@@ -454,7 +463,7 @@ async def _submit_download_task(
             await progress_callback(100, "完成")
             return f"后备下载完成，共获取 {len(comments)} 条弹幕"
 
-        except TaskSuccess:
+        except TaskFailed:
             raise
         except Exception as e:
             logger.error(f"匹配后备弹幕下载任务执行失败: {e}", exc_info=True)
@@ -465,6 +474,7 @@ async def _submit_download_task(
     try:
         # 结构化通知参数
         _mf_params = {
+            "notification_event": "match_fallback",
             "anime_title": display_title or final_title or "",
             "season": final_season,
             "episode": episode_number,
@@ -484,71 +494,26 @@ async def _submit_download_task(
         )
         logger.info(f"已提交匹配后备弹幕下载任务: {task_id}")
 
-        # 用于标记是否已触发预下载
-        predownload_triggered = False
-        predownload_lock = asyncio.Lock()
-
-        # 添加后台任务完成回调（超时场景下触发预下载）
-        def handle_task_completion(event):
-            """后台任务完成时的回调"""
-            async def trigger_predownload():
-                nonlocal predownload_triggered
-                try:
-                    await event.wait()
-
-                    async with predownload_lock:
-                        if predownload_triggered:
-                            logger.info(f"预下载已在30秒内触发，跳过回调触发 (episodeId={episodeId})")
-                            return
-                        predownload_triggered = True
-
-                    logger.info(f"匹配后备任务已完成（超时后），检查是否需要触发预下载 (episodeId={episodeId})")
-
-                    # 通过统一事务检查后台刚提交的数据，不再另开原始 Session。
-                    check_db = get_database_service()
-                    async with check_db.transaction():
-                        check_comments = await DanmakuService(check_db).fetch_comments(episodeId)
-                        if check_comments:
-                            logger.info(f"匹配后备任务成功，触发预下载下一集 (episodeId={episodeId})")
-                            # TODO: 触发预下载逻辑
-                        else:
-                            logger.warning(f"匹配后备任务完成但未找到弹幕，跳过预下载 (episodeId={episodeId})")
-                except Exception as e:
-                    logger.error(f"匹配后备完成回调异常 (episodeId={episodeId}): {e}", exc_info=True)
-
-            asyncio.create_task(trigger_predownload())
-
-        # 注册完成回调
-        handle_task_completion(done_event)
-
-        # 等待任务完成（30秒超时）
+        # 当前没有实际预下载动作；单次等待即可区分终态与仍在后台运行。
         try:
             await asyncio.wait_for(done_event.wait(), timeout=30.0)
-            logger.info(f"匹配后备弹幕下载任务完成，从数据库重新读取弹幕")
-
-            # 新会话避免主请求的事务快照看不到后台刚提交的分集。
-            db = get_database_service()
-            async with db.transaction():
-                comments_data = await DanmakuService(db).fetch_comments(episodeId)
-            if comments_data:
-                logger.info(f"从数据库读取到 {len(comments_data)} 条弹幕")
-
-                # 30秒内完成，立即触发预下载
-                async with predownload_lock:
-                    if not predownload_triggered:
-                        predownload_triggered = True
-                        logger.info(f"匹配后备场景：已触发预下载下一集")
-                        # TODO: 实际的预下载逻辑
-
-                return comments_data
-            else:
-                logger.warning(f"任务完成但数据库中未找到弹幕数据")
-                return None
-
         except asyncio.TimeoutError:
-            logger.info(f"匹配后备弹幕下载任务超时（30秒），任务将在后台继续执行")
+            logger.info("匹配后备弹幕下载任务超时（30秒），任务将在后台继续执行")
             return None
 
+        try:
+            cached = await get_db_cache(None, COMMENTS_FETCH_CACHE_PREFIX, f"comments_{episodeId}")
+        except Exception as exc:
+            logger.warning("读取后备弹幕缓存失败，尝试按真实分集回读: %s", exc)
+            cached = None
+        if cached:
+            return cached
+        if saved_episode_id is not None:
+            db = get_database_service()
+            async with db.transaction():
+                return await DanmakuService(db).fetch_comments(saved_episode_id) or []
+        return []
+
     except Exception as e:
-        logger.error(f"提交匹配后备弹幕下载任务失败: {e}", exc_info=True)
-        return None
+        logger.error(f"提交或读取匹配后备弹幕下载任务失败: {e}", exc_info=True)
+        return []

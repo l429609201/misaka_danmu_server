@@ -337,7 +337,10 @@ class LibraryMenuMixin:
             task_id, _ = await self.task_manager.submit_task(
                 coro_factory=task_coro, title=task_title,
                 task_type="tg_refresh",
-                task_parameters={"sourceId": source_id}
+                task_parameters={
+                    "notification_event": "refresh", "sourceId": source_id,
+                    "animeTitle": title, "provider": provider, "episodeRange": ep_desc,
+                },
             )
             return CommandResult(
                 text=f"✅ 刷新任务已提交\n{title} [{provider}]\n集数: {ep_desc}\n任务ID: {task_id}",

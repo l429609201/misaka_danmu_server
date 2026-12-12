@@ -387,8 +387,6 @@ async def _run_startup_services(app: FastAPI, session_factory, startup_start: fl
     recovery = TaskRecoveryResolver(app.state.task_manager, execution_dependencies)
     app.state.task_manager.set_recovery_callback(recovery.rebuild, recovery.resolve_queue)
 
-    # 启动服务（使用异步方法，确保任务恢复完成后再启动 worker）
-    await app.state.task_manager.start_async()
     await create_initial_admin_user(
         database_service=get_database_service(),
         username=settings.admin.initial_user,
@@ -414,11 +412,7 @@ async def _run_startup_services(app: FastAPI, session_factory, startup_start: fl
         database_service=db,
     )
     init_scheduler_manager(app.state.scheduler_manager)  # C7：注册到服务容器
-    await app.state.scheduler_manager.start()
-
-    # 内置轮询任务管理器
     app.state.internal_polling = InternalPollingManager(app)
-    await app.state.internal_polling.start()
 
     # 初始化通知服务
     app.state.notification_state = NotificationService()
@@ -441,8 +435,6 @@ async def _run_startup_services(app: FastAPI, session_factory, startup_start: fl
         app.state.notification_manager, app.state.notification_state, db,
     )
     await app.state.notification_workflow.start()
-    await app.state.notification_manager.start_channels()
-
     # 初始化通知模板（订阅配置重置已迁移到 migrations.py 统一管理）
     logger.info("初始化通知模板...")
     # ✅ 改为通过 DatabaseService 访问 Repository
@@ -454,16 +446,27 @@ async def _run_startup_services(app: FastAPI, session_factory, startup_start: fl
     except Exception as e:
         logger.error(f"通知模板初始化失败: {e}", exc_info=True)
 
-    # 初始化 TunnelService
+    # TaskManager 保留通知订阅；Webhook 接收通知由 Workflow 执行。
+    task_notifications = TaskNotificationWorkflow(db, app.state.notification_workflow)
+    async def notify_recovery_error(message: str) -> None:
+        # 缺少任务元数据时走系统异常订阅，不假造业务操作。
+        await app.state.notification_workflow.notify_event_v2(EventContext(
+            event_type=NotificationEvent.SYSTEM_EVENT, system_type=SystemEventType.EXCEPTION,
+            context={"error": message},
+        ))
+
+    app.state.task_manager.set_task_event_callbacks(
+        task_notifications.emit_task_event, task_notifications.emit_progress, notify_recovery_error,
+    )
+
+    # 恢复任务、调度和轮询都可能立即产生终态；先接好回调并启动投递渠道。
+    await app.state.notification_manager.start_channels()
     app.state.tunnel_service = TunnelService()
     await _apply_tunnel_from_channels(app)
     logger.info("隧道服务已初始化")
-
-    # TaskManager 保留通知订阅；Webhook 接收通知由 Workflow 执行。
-    task_notifications = TaskNotificationWorkflow(db, app.state.notification_workflow)
-    app.state.task_manager.set_task_event_callbacks(
-        task_notifications.emit_task_event, task_notifications.emit_progress,
-    )
+    await app.state.task_manager.start_async()
+    await app.state.scheduler_manager.start()
+    await app.state.internal_polling.start()
 
     total_time = time.time() - startup_start
     logger.info(f"应用启动完成，总耗时 {total_time:.2f} 秒")

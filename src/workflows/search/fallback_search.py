@@ -65,6 +65,32 @@ TOKEN_SEARCH_TASKS_TTL = 1800
 
 # ============ 辅助函数（从 api/dandan/helpers.py 复制核心逻辑） ============
 
+async def _cache_result_posters(urls: list[str], *, concurrency: int = 4, budget: float = 6.0) -> dict[str, str]:
+    """并行生成本批外联海报；超出整批等待预算后，未完成项沿用源地址。"""
+    unique = dict.fromkeys(url for url in urls if url)
+    pending = iter(unique)
+    saved: dict[str, str] = {}
+    started = time.monotonic()
+
+    async def worker() -> None:
+        for url in pending:
+            try:
+                path = await save_public_thumbnail(url)
+                if path:
+                    saved[url] = path
+            except Exception as exc:
+                logger.debug("后备海报生成失败：%s", type(exc).__name__)
+
+    try:
+        async with asyncio.timeout(budget), asyncio.TaskGroup() as group:
+            for _ in range(min(len(unique), concurrency)):
+                group.create_task(worker())
+    except TimeoutError:
+        logger.debug("后备海报批处理达到等待上限，未完成项保留原地址")
+    logger.info("后备外联海报：去重后 %d 张，本地化 %d 张，耗时 %.2f 秒", len(unique), len(saved), time.monotonic() - started)
+    return saved
+
+
 async def get_db_cache(session: AsyncSession, prefix: str, key: str) -> Optional[Any]:
     """独立短事务读取缓存，避免请求或任务长事务读到旧状态。"""
     try:
@@ -228,12 +254,12 @@ async def handle_fallback_search(
             # 供完成通知（FallbackSearchMessage）聚合九宫格海报。
             # why：海报聚合放在通知链路异步执行，不阻塞搜索返回；此处仅做轻量URL提取。
             await _attach_poster_urls_to_task(session_inner, search_key, task_id_ref.get("id"))
-        except Exception as e:
-            logger.error(f"后备搜索任务执行失败: {e}", exc_info=True)
-            search_info_failed = await get_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
-            if search_info_failed:
-                search_info_failed["status"] = "failed"
-                await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info_failed, FALLBACK_SEARCH_CACHE_TTL)
+        except Exception:
+            # 播放器从缓存读取空结果，调度器从原异常记录失败，两种契约互不替代。
+            search_info_failed = await get_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key) or search_info
+            await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key,
+                               {**search_info_failed, "status": "failed"}, FALLBACK_SEARCH_CACHE_TTL)
+            raise
         finally:
             existing_token_key = await get_db_cache(session_inner, TOKEN_SEARCH_TASKS_PREFIX, token)
             if existing_token_key == search_key:
@@ -272,7 +298,7 @@ async def handle_fallback_search(
             token_name = token[:8]
         task_id, done_event = await task_manager.submit_task(
             fallback_search_coro_factory, task_title, run_immediately=True, queue_type="fallback",
-            task_parameters={"token_name": token_name, "search_term": search_term}
+            task_parameters={"notification_event": "fallback_search", "token_name": token_name, "search_term": search_term}
         )
         task_id_ref["id"] = task_id  # 回填，供 coro_factory 完成后写海报URL
         logger.info(f"后备搜索任务已提交: {task_id}")
@@ -431,17 +457,9 @@ async def execute_fallback_search_task(
             timer, shared_cache_key_out
         )
 
-    except Exception as e:
-        logger.error(f"后备搜索任务执行失败: {e}", exc_info=True)
+    except Exception:
         timer.finish()
-        search_info_failed = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
-        if search_info_failed:
-            search_info_failed["status"] = "failed"
-            await set_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info_failed, FALLBACK_SEARCH_CACHE_TTL)
-    finally:
-        existing_token_key = await get_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token)
-        if existing_token_key == search_key:
-            await delete_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token)
+        raise
 
 
 async def _execute_fallback_search_core(
@@ -652,6 +670,8 @@ async def _convert_and_cache_results(
             provider_media_pairs
         )
 
+    # 下载不占用数据库事务；结果仍按原始排序和编号生成。
+    poster_paths = await _cache_result_posters([r.imageUrl for r in sorted_results if r.imageUrl]) if poster_proxy_enabled else {}
     for i, result in enumerate(sorted_results):
         current_virtual_anime_id = next_virtual_anime_id + i
         unique_bangumi_id = f"A{current_virtual_anime_id}"
@@ -659,21 +679,9 @@ async def _convert_and_cache_results(
         year_info = f" 年份：{result.year}" if result.year else ""
         title_with_source = f"{result.title} （来源：{result.provider}{year_info}）"
 
-        # 外联海报模式：把源站海报下载到本地并拼接外联地址。
-        # why：dandanplay 等客户端可能无法直接访问源站图片（防盗链/地区限制），
-        # 本地缓存后通过 customApiDomain 返回公网可访问的外联地址。
-        # 使用 save_public_thumbnail：内容 sha256 去重，不重复下载同一张海报。
         effective_image_url = result.imageUrl or ""
-        if poster_proxy_enabled and effective_image_url:
-            try:
-                local_path = await save_public_thumbnail(effective_image_url)
-                if local_path:
-                    # 拼成完整外联地址；custom_domain 未配置时降级为相对路径
-                    effective_image_url = f"{custom_domain}{local_path}" if custom_domain else local_path
-                    logger.debug(f"后备搜索海报外联: {result.imageUrl} → {effective_image_url}")
-            except Exception as e:
-                # 下载失败不影响搜索结果，降级为原 URL
-                logger.debug(f"后备搜索海报外联下载失败（忽略）: {e}")
+        if local_path := poster_paths.get(effective_image_url):
+            effective_image_url = f"{custom_domain}{local_path}"
 
         # 存储bangumiId到原始信息的映射（仅修改内存中的dict）
         # why：同时把处理后的 imageUrl 存入映射，供 /bangumi/{animeId} 详情接口使用；

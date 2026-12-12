@@ -202,6 +202,7 @@ class TaskManagerMenuMixin:
             return
 
         async def _loop():
+            nonlocal message_id
             last_hash = ""
             try:
                 for _ in range(TM_REFRESH_MAX_ROUNDS):
@@ -221,13 +222,16 @@ class TaskManagerMenuMixin:
                     digest = hashlib.md5(result.text.encode("utf-8")).hexdigest()
                     if digest != last_hash:
                         last_hash = digest
-                        await channel.send_message(
+                        # 编辑失败降级成新消息时，下轮应编辑替代消息。
+                        replacement_id = await channel.send_message(
                             title="",
                             text=result.text,
                             chat_id=chat_id,
                             edit_message_id=message_id,
                             reply_markup=result.reply_markup,
                         )
+                        if replacement_id and not isinstance(replacement_id, bool):
+                            message_id = replacement_id
                     if not has_running:
                         break
                 else:

@@ -202,7 +202,7 @@ async def auto_import(
         task_id, _ = await task_manager.submit_task(
             task_coro, task_title, unique_key=unique_key,
             task_type="auto_import",
-            task_parameters=payload.model_dump(),
+            task_parameters={**payload.model_dump(), "notification_event": "auto_import_dispatch"},
             # 父任务负责搜索与派发，实际下载子任务仍走下载队列流控。
             queue_type="search",
         )

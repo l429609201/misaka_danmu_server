@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .base import BaseJob
 from src.services.performance_service import profile_flow
 from src.schemas.performance import FLOW_WEBHOOK_PROCESSOR
+from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
 from src.workflows.webhook_dispatch import WebhookDispatchContext, dispatch_due_webhooks
 
 
@@ -26,7 +27,7 @@ class WebhookProcessorJob(BaseJob):
         """委托 Workflow 提交到期任务；调度层不操作 ORM 或事务。"""
         del session
         await progress_callback(0, "开始检查待处理的 Webhook 任务...")
-        await dispatch_due_webhooks(
+        result = await dispatch_due_webhooks(
             WebhookDispatchContext(
                 task_manager=self.task_manager,
                 scraper_manager=self.scraper_manager,
@@ -39,3 +40,6 @@ class WebhookProcessorJob(BaseJob):
             progress_callback,
             include_future=manual_run,
         )
+        if result.failed:
+            raise TaskFailed(result.summary())
+        raise TaskSuccess(result.summary() if result.submitted or result.duplicate else "没有需要处理的 Webhook 任务。")

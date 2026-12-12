@@ -39,13 +39,14 @@ async def refresh_stored_source(
         raise TaskFailed("刷新失败：该源没有已存储的分集。请先导入分集。")
     counts = ImportCounts()
     added_total = 0
-    succeeded, skipped, failures = [], [], {}
+    # 同一集号可对应多条记录，失败按实际处理条目累计，不按集号去重。
+    succeeded, skipped, failures = [], [], []
     total = len(episodes)
     for position, (episode_id, index, provider_id, title, url) in enumerate(episodes):
         progress = 5 + int(position / total * 90)
         await progress_callback(progress, f"正在刷新第 {index} 集 ({position + 1}/{total})...")
         if not provider_id:
-            failures[index] = "缺少源站分集ID"
+            failures.append((index, "缺少源站分集ID"))
             continue
         while True:
             try:
@@ -84,20 +85,24 @@ async def refresh_stored_source(
             except Exception as exc:
                 logger.error("分集 %s (第%s集) 刷新失败: %s", episode_id, index, exc, exc_info=True)
                 text = str(exc)
-                failures[index] = text[:50] + "..." if len(text) > 50 else text
+                failures.append((index, text[:50] + "..." if len(text) > 50 else text))
                 break
     await progress_callback(98, "正在生成刷新报告...")
     comment_part = f"共获取 {added_total} 条弹幕" if added_total else "暂无新弹幕"
-    message = f"全量刷新完成，处理了 {total} 个分集，{comment_part}。"
+    outcome = "失败" if len(failures) == total else "完成"
+    message = f"全量刷新{outcome}，处理了 {total} 个分集，{comment_part}。"
     if succeeded:
         message += f"\n成功刷新: {len(succeeded)} 集"
     if skipped:
         message += f"\n跳过(弹幕未增加): {len(skipped)} 集"
     if failures:
-        details = [f"第{index}集: {text}" for index, text in sorted(failures.items())]
+        details = [f"第{index}集: {text}" for index, text in sorted(failures)]
         message += f"\n失败 {len(failures)} 集:\n" + "\n".join(details[:10])
         if len(details) > 10:
             message += f"\n... 还有 {len(details) - 10} 条失败记录"
     # 只发布成功刷新的集号，跳过与失败不能冒充成功。
     counts.episode_range = format_episode_ranges(succeeded, separator=",")
-    return message, {**counts.model_dump(), "success_count": len(succeeded), "failed_count": len(failures)}
+    return message, {
+        **counts.model_dump(), "success_count": len(succeeded),
+        "failed_count": len(failures), "skipped_count": len(skipped),
+    }

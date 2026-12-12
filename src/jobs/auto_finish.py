@@ -1,15 +1,13 @@
-from src.services.service_container import get_database_service
-import logging
 import asyncio
-from datetime import datetime
-from typing import Callable, List, Dict, Any
+from datetime import date, datetime
+from typing import Any, Callable
 
+from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
 
-from src.db import orm_models
+from src.services.service_container import get_database_service
+from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
 from .base import BaseJob
-from src.utils.diagnostics.task_exceptions import TaskSuccess
 
 
 class AutoFinishJob(BaseJob):
@@ -42,7 +40,8 @@ class AutoFinishJob(BaseJob):
 
     FINISHED_STATUSES = {"Ended", "Canceled"}
 
-    async def run(self, session: AsyncSession, progress_callback: Callable, task_config: dict = None):
+    async def run(self, session: AsyncSession, progress_callback: Callable, task_config: dict | None = None) -> None:
+        """检查追更源；单项失败不阻塞其余项，但整批不能报告成功。"""
         if task_config is None:
             task_config = {}
         delay_days = int(task_config.get("delayDays", 2))
@@ -51,8 +50,8 @@ class AutoFinishJob(BaseJob):
         db = get_database_service()
         # 仅为源列表读取开启短事务，避免后续 TMDB 请求长期占用数据库连接。
         async with db.transaction():
-            source_ids = await db.source.get_sources_with_incremental_refresh_enabled()
-        total = len(source_ids)
+            candidates = await db.source.get_auto_finish_candidates()
+        total = len(candidates)
         if not total:
             raise TaskSuccess("没有找到任何启用追更的源，任务结束。")
 
@@ -61,7 +60,7 @@ class AutoFinishJob(BaseJob):
 
         tmdb_source = self.metadata_manager.sources.get("tmdb")
         if not tmdb_source:
-            raise TaskSuccess("TMDB 元数据源未启用，无法检测完结状态。")
+            raise TaskFailed("TMDB 元数据源未启用，无法检测完结状态。")
 
         canceled_count = 0
         skipped_count = 0
@@ -71,23 +70,21 @@ class AutoFinishJob(BaseJob):
         # 使用 async with 管理 TMDB client，确保异常时也能释放连接
         try:
             client = await tmdb_source._create_client()
-        except ValueError as e:
-            raise TaskSuccess(f"TMDB 客户端创建失败: {e}")
+        except Exception as e:
+            raise TaskFailed("TMDB 客户端创建失败，请检查元数据源配置。") from e
 
         try:
             async with client:
-                for i, source_id in enumerate(source_ids):
+                for i, candidate in enumerate(candidates):
+                    source_id = candidate["source_id"]
                     try:
-                        async with self._session_factory() as task_session:
-                            result = await self._check_and_finish_source(
-                                task_session, client, source_id, delay_days, today
-                            )
-                            if result == "canceled":
-                                canceled_count += 1
-                            elif result == "error":
-                                error_count += 1
-                            else:
-                                skipped_count += 1
+                        result = await self._check_and_finish_source(client, candidate, delay_days, today)
+                        if result == "canceled":
+                            canceled_count += 1
+                        elif result == "error":
+                            error_count += 1
+                        else:
+                            skipped_count += 1
                     except Exception as e:
                         self.logger.error(f"处理源 ID {source_id} 时发生错误: {e}", exc_info=True)
                         error_count += 1
@@ -95,33 +92,21 @@ class AutoFinishJob(BaseJob):
                     progress = 5 + int(((i + 1) / total) * 90)
                     await progress_callback(progress, f"已检查 {i + 1}/{total} 个源")
         except Exception as e:
-            self.logger.error(f"追更自动完结任务执行异常: {e}", exc_info=True)
+            raise TaskFailed(f"追更自动完结中断：已取消 {canceled_count} 个，跳过 {skipped_count} 个，失败 {error_count} 个。") from e
 
         summary = f"追更自动完结完成：共 {total} 个源，自动取消 {canceled_count} 个，跳过 {skipped_count} 个"
         if error_count:
-            summary += f"，失败 {error_count} 个"
+            raise TaskFailed(f"{summary}，失败 {error_count} 个")
         raise TaskSuccess(summary)
 
     async def _check_and_finish_source(
-        self, session: AsyncSession, client, source_id: int, delay_days: int, today
+        self, client: AsyncClient, candidate: dict[str, Any], delay_days: int, today: date,
     ) -> str:
-        source = await session.get(orm_models.AnimeSource, source_id)
-        if not source:
-            return "skip"
-
-        metadata = await session.execute(
-            select(orm_models.AnimeMetadata).where(
-                orm_models.AnimeMetadata.animeId == source.animeId
-            )
-        )
-        meta = metadata.scalar_one_or_none()
-        tmdb_id = meta.tmdbId if meta else None
-
+        source_id = candidate["source_id"]
+        tmdb_id = candidate["tmdbId"]
         if not tmdb_id:
             return "skip"
-
-        anime = await session.get(orm_models.Anime, source.animeId)
-        title = anime.title if anime else f"源ID:{source_id}"
+        title = candidate["title"]
 
         try:
             response = await asyncio.wait_for(client.get(f"/tv/{tmdb_id}"), timeout=30)
@@ -137,7 +122,10 @@ class AutoFinishJob(BaseJob):
             self.logger.warning(f"'{title}' 查询 TMDB 状态失败: {e}")
             return "error"
 
-        tmdb_status = data.get("status", "")
+        tmdb_status = data.get("status")
+        if not tmdb_status:
+            self.logger.warning(f"'{title}' TMDB 响应缺少状态")
+            return "error"
         if tmdb_status not in self.FINISHED_STATUSES:
             return "skip"
 
@@ -150,7 +138,7 @@ class AutoFinishJob(BaseJob):
             last_air_date = datetime.strptime(last_air_date_str, "%Y-%m-%d").date()
         except ValueError:
             self.logger.warning(f"'{title}' last_air_date 格式异常: {last_air_date_str}")
-            return "skip"
+            return "error"
 
         days_since = (today - last_air_date).days
         if days_since < delay_days:
@@ -160,9 +148,11 @@ class AutoFinishJob(BaseJob):
             )
             return "skip"
 
-        source.incrementalRefreshEnabled = False
-        source.isFinished = True
-        await session.commit()
+        db = get_database_service()
+        async with db.transaction():
+            source = await db.source.update(source_id, incrementalRefreshEnabled=False, isFinished=True)
+            if source is None:
+                return "skip"
         self.logger.info(
             f"'{title}' 已完结({tmdb_status})，最后播出 {last_air_date_str}，"
             f"距今 {days_since} 天 >= 延迟 {delay_days} 天，已自动取消追更并标记完结"
