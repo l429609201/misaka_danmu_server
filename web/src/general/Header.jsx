@@ -24,6 +24,7 @@ import HistoryLogModal from '@/components/HistoryLogModal'
 import { FeatureSearch } from '@/components/FeatureSearch'
 import { GlobalSearchBar } from '@/components/GlobalSearchBar'
 import { RateLimitIndicator } from '@/components/RateLimitIndicator'
+import { TaskStatusIndicator } from '@/components/TaskStatusIndicator'
 import { clearBrowserCache } from '@/utils/clearCache'
 import { useMessage } from '../MessageContext'
 import { useThemeMode } from '../ThemeProvider'
@@ -258,7 +259,7 @@ const DesktopSidebar = ({ activeKey, docsUrl }) => {
         })}
       </nav>
 
-      {/* 侧栏底部：GitHub / Telegram（流控面板已挪回顶栏右侧）；提示气泡：展开态在上方，折叠态向右弹出 */}
+      {/* 侧栏底部：GitHub / Telegram / 任务状态 / 流控告警；提示气泡：展开态在上方，折叠态向右弹出 */}
       <div className={classNames('flex-shrink-0 border-t border-gray-200/50 dark:border-gray-800/30 py-2 flex gap-3', collapsed ? 'flex-col items-center' : 'flex-col px-3')}>
         <div className={classNames('flex items-center gap-4', collapsed ? 'flex-col' : 'justify-center')}>
           <Tooltip title="GitHub" placement={footerTipPlacement}>
@@ -279,6 +280,8 @@ const DesktopSidebar = ({ activeKey, docsUrl }) => {
             </Tooltip>
           )}
         </div>
+        <TaskStatusIndicator />
+        <RateLimitIndicator />
       </div>
 
       {/* 底部折叠按钮 */}
@@ -683,6 +686,7 @@ const MobileHeader = ({ activeKey, docsUrl, version, hasUpdate, onVersionClick, 
             <GlobalSearchBar mobile onClose={() => setMobileSearchOpen(false)} />
           )}
           <div className="flex items-center gap-2 ml-auto min-w-0">
+            <TaskStatusIndicator />
             <RateLimitIndicator />
             <Badge dot={hasUpdate} offset={[-5, 5]}>
               <Tag className="cursor-pointer m-0" onClick={onVersionClick}>{version}</Tag>
@@ -1022,8 +1026,7 @@ const DesktopHeader = ({ activeKey, version, hasUpdate, onVersionClick, onRealti
                 {version}
               </Tag>
             </Badge>
-            {/* 流控/下载进度 */}
-            <RateLimitIndicator />
+            {/* 桌面端：流控和任务状态指示器已移至左侧边栏底部，顶栏不再显示 */}
             <Dropdown
               menu={{
                 items: [

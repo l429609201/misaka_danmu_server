@@ -354,6 +354,15 @@ export default {
     resetIn: '{{minutes}} 分鐘後重設',
     doubleClickForDetail: '雙擊跳轉詳情頁',
     tapForDetail: '單擊跳轉 · 長按檢視詳情',
+    verificationFailed: '流控配置驗證失敗',
+  },
+
+  taskStatusIndicator: {
+    running: '執行中',
+    pending: '排隊',
+    paused: '暫停',
+    idle: '閒置',
+    clickToView: '點擊檢視詳情',
   },
 
   // 頁面樣式選擇器

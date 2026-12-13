@@ -70,7 +70,8 @@ class AniBTMetadataSource(BaseMetadataSource):
         if proxy_mode == "http_socks":
             # 已迁移：改走 Repository 层（DatabaseService.metadata_source）
             db = get_database_service()
-            setting = await db.metadata_source.get_metadata_source_setting_by_name(self.provider_name)
+            async with db.transaction():
+                setting = await db.metadata_source.get_metadata_source_setting_by_name(self.provider_name)
             if setting and setting.get("useProxy"):
                 proxy = await self.config_service.get("proxyUrl", "") or None
         return httpx.AsyncClient(

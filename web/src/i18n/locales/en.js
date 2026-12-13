@@ -354,6 +354,15 @@ export default {
     resetIn: 'Resets in {{minutes}} min',
     doubleClickForDetail: 'Double-click for details',
     tapForDetail: 'Tap to go · Long press for details',
+    verificationFailed: 'Rate limit config verification failed',
+  },
+
+  taskStatusIndicator: {
+    running: 'Running',
+    pending: 'Pending',
+    paused: 'Paused',
+    idle: 'Idle',
+    clickToView: 'Click to view',
   },
 
   // Page style picker
