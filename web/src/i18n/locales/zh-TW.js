@@ -354,6 +354,7 @@ export default {
     resetIn: '{{minutes}} 分鐘後重設',
     doubleClickForDetail: '雙擊跳轉詳情頁',
     tapForDetail: '單擊跳轉 · 長按檢視詳情',
+    verificationFailed: '流控配置驗證失敗',
   },
 
   // 頁面樣式選擇器

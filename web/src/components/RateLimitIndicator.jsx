@@ -9,7 +9,7 @@ import { useRateLimitSSE } from '@/hooks/useRateLimitSSE'
 /**
  * 导航栏流控状态 Tag 指示器
  * Tag 形状 + 双进度条：上行=下载流控，下行=后备流控
- * 颜色逻辑：<80% 绿色 / 80-99% 橙色 / 100% 红色
+ * 颜色逻辑：<80% 绿色 / 80-99% 橙色 / 100% 红色 / 验证失败红底感叹号
  * PC端：hover/click 弹出详情，双击跳转流控页
  * 移动端：单击跳转流控页，长按弹出详情
  * 流控未启用时不显示
@@ -62,6 +62,7 @@ export const RateLimitIndicator = () => {
 
   if (!data || !data.enabled) return null
 
+  const verificationFailed = data.verificationFailed || false
   const globalPercent = data.globalLimit > 0
     ? Math.min(100, Math.round((data.globalRequestCount / data.globalLimit) * 100))
     : 0
@@ -69,14 +70,20 @@ export const RateLimitIndicator = () => {
     ? Math.min(100, Math.round((data.fallback.totalCount / data.fallback.totalLimit) * 100))
     : 0
 
-  const globalColor = getColor(globalPercent)
-  const fallbackColor = getColor(fallbackPercent)
-  const isWarning = globalPercent >= 80 || fallbackPercent >= 80
-  const warningColor = globalPercent >= 100 || fallbackPercent >= 100 ? '#ff4d4f' : '#faad14'
+  // 验证失败时强制标红并显示感叹号；否则按用量着色
+  const globalColor = verificationFailed ? '#ff4d4f' : getColor(globalPercent)
+  const fallbackColor = verificationFailed ? '#ff4d4f' : getColor(fallbackPercent)
+  const isWarning = verificationFailed || globalPercent >= 80 || fallbackPercent >= 80
+  const warningColor = verificationFailed || globalPercent >= 100 || fallbackPercent >= 100 ? '#ff4d4f' : '#faad14'
 
   const detailContent = (
     <div style={{ fontSize: 12 }}>
       <div style={{ fontWeight: 600, marginBottom: 4 }}>{t('rateLimitIndicator.title')}</div>
+      {verificationFailed && (
+        <div style={{ color: '#ff4d4f', fontWeight: 600, marginBottom: 4 }}>
+          ⚠️ {t('rateLimitIndicator.verificationFailed')}
+        </div>
+      )}
       <div style={{ color: globalColor }}>
         {t('rateLimitIndicator.download')}: {data.globalRequestCount}/{data.globalLimit} ({globalPercent}%)
       </div>

@@ -354,6 +354,7 @@ export default {
     resetIn: 'Resets in {{minutes}} min',
     doubleClickForDetail: 'Double-click for details',
     tapForDetail: 'Tap to go · Long press for details',
+    verificationFailed: 'Rate limit config verification failed',
   },
 
   // Page style picker

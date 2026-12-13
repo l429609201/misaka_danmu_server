@@ -258,7 +258,7 @@ const DesktopSidebar = ({ activeKey, docsUrl }) => {
         })}
       </nav>
 
-      {/* 侧栏底部：GitHub / Telegram（流控面板已挪回顶栏右侧）；提示气泡：展开态在上方，折叠态向右弹出 */}
+      {/* 侧栏底部：GitHub / Telegram / 流控告警；提示气泡：展开态在上方，折叠态向右弹出 */}
       <div className={classNames('flex-shrink-0 border-t border-gray-200/50 dark:border-gray-800/30 py-2 flex gap-3', collapsed ? 'flex-col items-center' : 'flex-col px-3')}>
         <div className={classNames('flex items-center gap-4', collapsed ? 'flex-col' : 'justify-center')}>
           <Tooltip title="GitHub" placement={footerTipPlacement}>
@@ -279,6 +279,7 @@ const DesktopSidebar = ({ activeKey, docsUrl }) => {
             </Tooltip>
           )}
         </div>
+        <RateLimitIndicator />
       </div>
 
       {/* 底部折叠按钮 */}
