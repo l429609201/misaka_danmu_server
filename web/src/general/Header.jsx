@@ -1026,8 +1026,7 @@ const DesktopHeader = ({ activeKey, version, hasUpdate, onVersionClick, onRealti
                 {version}
               </Tag>
             </Badge>
-            {/* 流控/下载进度 */}
-            <RateLimitIndicator />
+            {/* 桌面端：流控和任务状态指示器已移至左侧边栏底部，顶栏不再显示 */}
             <Dropdown
               menu={{
                 items: [
