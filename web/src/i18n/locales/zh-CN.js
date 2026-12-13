@@ -361,6 +361,7 @@ export default {
     running: '执行中',
     pending: '排队',
     paused: '暂停',
+    idle: '空闲',
     clickToView: '点击查看详情',
   },
 

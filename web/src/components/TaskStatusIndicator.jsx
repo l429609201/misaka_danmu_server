@@ -14,10 +14,12 @@ export const TaskStatusIndicator = () => {
   const { data } = useTaskStatusSSE()
 
   const runningCount = data.running?.length || 0
+  const pendingCount = data.pendingCount || 0
   const firstTask = data.running?.[0]
 
-  // 没有运行中的任务时不显示
-  if (runningCount === 0) return null
+  // 有任务时显示蓝色高亮，无任务时显示灰色静默状态
+  const hasRunning = runningCount > 0
+  const statusColor = hasRunning ? 'text-blue-500' : 'text-gray-400 dark:text-gray-600'
 
   return (
     <div
@@ -34,9 +36,16 @@ export const TaskStatusIndicator = () => {
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600 }}>
-        <MyIcon icon="renwu" size={14} className="text-blue-500" />
+        <MyIcon icon="renwu" size={14} className={statusColor} />
         <span className="text-gray-700 dark:text-gray-300">
-          {t('taskStatusIndicator.running')}: {runningCount}
+          {hasRunning ? (
+            <>
+              {t('taskStatusIndicator.running')}: {runningCount}
+              {pendingCount > 0 && ` (+${pendingCount})`}
+            </>
+          ) : (
+            t('taskStatusIndicator.idle')
+          )}
         </span>
       </div>
       {firstTask && (

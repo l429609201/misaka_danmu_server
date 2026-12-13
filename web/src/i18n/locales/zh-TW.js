@@ -361,6 +361,7 @@ export default {
     running: '執行中',
     pending: '排隊',
     paused: '暫停',
+    idle: '閒置',
     clickToView: '點擊檢視詳情',
   },
 

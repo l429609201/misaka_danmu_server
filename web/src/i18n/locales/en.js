@@ -361,6 +361,7 @@ export default {
     running: 'Running',
     pending: 'Pending',
     paused: 'Paused',
+    idle: 'Idle',
     clickToView: 'Click to view',
   },
 
