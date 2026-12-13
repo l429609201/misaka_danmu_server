@@ -283,6 +283,8 @@ class ScraperManager:
             settings_list = await db.scraper.get_all_scraper_settings()
 
         self.scraper_settings = {s['providerName']: s for s in settings_list}
+        # 兼容已发布源读取的缓存名，批量重载后不能继续引用启动快照。
+        self._cached_scraper_settings = self.scraper_settings
 
     async def _instantiate_scrapers(self):
         """实例化所有已发现的爬虫类"""
@@ -733,6 +735,13 @@ class ScraperManager:
         重新加载单个搜索源实例。
         当配置更新时调用此方法以使更改生效。
         """
+        # 先读取已提交的开关，防止重建实例后仍按旧设置选择出口。
+        db = get_database_service()
+        async with db.transaction():
+            settings_list = await db.scraper.get_all_scraper_settings()
+        self.scraper_settings = {s['providerName']: s for s in settings_list}
+        self._cached_scraper_settings = self.scraper_settings
+
         # 关闭现有实例
         if provider_name in self.scrapers:
             try:
