@@ -357,6 +357,13 @@ export default {
     verificationFailed: '流控配置验证失败',
   },
 
+  taskStatusIndicator: {
+    running: '执行中',
+    pending: '排队',
+    paused: '暂停',
+    clickToView: '点击查看详情',
+  },
+
   // 页面样式选择器
   pageStyle: {
     title: '页面样式',

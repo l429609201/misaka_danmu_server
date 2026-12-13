@@ -10,7 +10,7 @@ from src.api.ui import (
     notification_routes, anime_group, auth_mfa, calendar, cache, debug,
     health, diagnostics, data_check, recognition_check, config_history,
     trends, audit, calendar_extra, ai_explain, scan_index, subscriptions,
-    perf, assistant, assistant_sessions, oauth,
+    perf, assistant, assistant_sessions, oauth, task_status,
 )
 from src.api import webhook_api
 
@@ -64,6 +64,7 @@ for endpoint, prefix, tag in (
     (perf.router, "/ui", "Perf"),
     (assistant.router, "/ui", "Assistant"),
     (assistant_sessions.router, "/ui", "Assistant"),
+    (task_status.router, "/ui", "TaskStatus"),
     (webhook_api.router, "/webhook", "Webhook"),
 ):
     api_router.include_router(endpoint, prefix=prefix, tags=[tag], include_in_schema=False)

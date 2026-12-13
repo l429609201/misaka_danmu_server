@@ -357,6 +357,13 @@ export default {
     verificationFailed: 'Rate limit config verification failed',
   },
 
+  taskStatusIndicator: {
+    running: 'Running',
+    pending: 'Pending',
+    paused: 'Paused',
+    clickToView: 'Click to view',
+  },
+
   // Page style picker
   pageStyle: {
     title: 'Page Style',

@@ -357,6 +357,13 @@ export default {
     verificationFailed: '流控配置驗證失敗',
   },
 
+  taskStatusIndicator: {
+    running: '執行中',
+    pending: '排隊',
+    paused: '暫停',
+    clickToView: '點擊檢視詳情',
+  },
+
   // 頁面樣式選擇器
   pageStyle: {
     title: '頁面樣式',
