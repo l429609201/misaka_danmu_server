@@ -90,8 +90,9 @@ async def prepare_auto_import_metadata(
                 if chinese_title:
                     main_title = chinese_title
                     aliases.add(chinese_title)
-        if getattr(details, "type", None):
-            media_type = AutoImportMediaType(details.type)
+        # 保留用户明确选择的搜索形态，不能由模糊分类覆盖。
+        if media_type is None:
+            media_type = AutoImportMediaType.from_category(getattr(details, "type", None))
         if getattr(details, "year", None):
             year = details.year
         enriched = await search_aliases_from_enabled_sources(metadata_manager, main_title, user)

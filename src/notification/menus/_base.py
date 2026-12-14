@@ -7,7 +7,7 @@ import logging
 
 from src.notification.base import CommandResult
 from src.schemas.import_schemas import EditedImportRequest, ProviderEpisodeInfo
-from src.schemas.media_types import get_type_label, to_form_type
+from src.schemas.media_types import get_type_label
 from src.schemas.control import ControlAutoImportRequest, AutoImportSearchType, AutoImportMediaType
 from src.tasks import auto_search_and_import_task, edited_import_task
 
@@ -27,7 +27,7 @@ class ImportBaseMixin:
         try:
             st = AutoImportSearchType(search_type)
             # 导入接口只接受剧集和电影两种形态，回执仍保留具体分类。
-            mt = AutoImportMediaType(to_form_type(media_type)) if media_type else None
+            mt = AutoImportMediaType.from_category(media_type)
             payload = ControlAutoImportRequest(
                 searchType=st, searchTerm=search_term,
                 season=season, episode=str(episode) if episode is not None else None, mediaType=mt,
