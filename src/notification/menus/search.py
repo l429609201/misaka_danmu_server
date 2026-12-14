@@ -165,11 +165,13 @@ class SearchMenuMixin:
 
         lines = [f"🔍 搜索「{keyword}」({start+1}-{end}/{total}):\n"]
         articles = []
+        # QQ 的 Markdown 会把“31. ”重新编号为“1. ”，改用顿号保留按钮对应的全局序号。
+        separator = '、' if getattr(channel, 'channel_type', None) == 'qq' else '. '
         for i, r in enumerate(page_items):
             idx = start + i
             year_str = f" ({r['year']})" if r.get('year') else ""
             ep_str = f" {r.get('episodeCount', '?')}集" if r.get('episodeCount') else ""
-            lines.append(f"{idx+1}. [{r['provider']}] {r['title']}{year_str}{ep_str}")
+            lines.append(f"{idx+1}{separator}[{r['provider']}] {r['title']}{year_str}{ep_str}")
             articles.append({
                 "title": f"{idx+1}. {r['title']}{year_str}{ep_str}",
                 "description": f"[{r['provider']}]  回复 {idx+1} 导入",
