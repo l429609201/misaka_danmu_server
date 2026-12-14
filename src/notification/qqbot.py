@@ -117,6 +117,9 @@ class QQBotChannel(BaseNotificationChannel):
 
         # 已处理的事件 ID（botpy RESUME 后可能重放事件，按 ID 去重，容量有限防止无限增长）
         self._seen_event_ids: "OrderedDict[str, None]" = OrderedDict()
+        # 只认本实例收到的按钮消息回执，避免群管理员误撤其他人的消息。
+        self._menus: OrderedDict[tuple[bool, str, str], float] = OrderedDict()
+        self._busy_menus: set[tuple[bool, str, str]] = set()
         # 被动回复的 msg_seq 计数：同一 msg_id + msg_seq 重复发送会被平台拒绝
         self._reply_seq: "OrderedDict[str, int]" = OrderedDict()
         # 仅保存短期收件地址候选，与推送配置、命令授权和原始日志完全独立。
@@ -439,11 +442,17 @@ class QQBotChannel(BaseNotificationChannel):
         if not allowed or not callback_data or self._should_stop or client is not self._bot_client:
             return
 
+        target = group_openid or user_openid
+        old_id = getattr(resolved, 'message_id', None)
+        key = (bool(group_openid), target, old_id)
+        # 同一菜单不同按钮也互斥；负值表示已替换，拦截延迟到达的重复点击。
+        if not target or key in self._busy_menus or self._menus.get(key, 0) < 0:
+            return
+        self._busy_menus.add(key)
         try:
             result = await self.service.handle_callback(
                 callback_data, user_openid, self,
-                chat_id=group_openid or user_openid,
-                message_id=resolved.message_id,
+                chat_id=target, message_id=old_id,
             )
             if self._should_stop or client is not self._bot_client:
                 return
@@ -455,16 +464,40 @@ class QQBotChannel(BaseNotificationChannel):
                 keyboard = self._build_keyboard_from_markup(result.reply_markup)
             # 按钮回调没有可引用的 msg_id，使用 event_id 进行被动回复
             event_id = getattr(interaction, "event_id", None)
-            if group_openid:
-                await self._send_group_message(
-                    group_openid=group_openid, content=text, keyboard=keyboard, event_id=event_id,
-                )
-            else:
-                await self._send_c2c_message(
-                    user_openid=user_openid, content=text, keyboard=keyboard, event_id=event_id,
-                )
+            # 纯提示和业务失败不替换菜单，方便用户继续选择。
+            replace = result.success and result.text and (not result.reply_markup or keyboard)
+            await self._send_to_target(
+                bool(group_openid), target, content=text, keyboard=keyboard, event_id=event_id,
+                replace_id=old_id if replace else None,
+            )
         except Exception as e:
             logger.error(f"QQ Bot 处理按钮回调失败: {e}", exc_info=True)
+        finally:
+            self._busy_menus.discard(key)
+
+    async def _record_reply(self, group: bool, target: str, new_id: str,
+                            has_buttons: bool, replace_id: Optional[str]) -> None:
+        """登记新菜单，确认替换后再尽力撤回两分钟内的旧菜单。"""
+        now = time.monotonic()
+        old_key = (group, target, replace_id)
+        deadline = self._menus.get(old_key, 0)
+        if has_buttons:
+            self._menus[group, target, new_id] = now + 120
+            while len(self._menus) > self._MAX_TRACKED_IDS:
+                self._menus.popitem(last=False)
+        if not replace_id or new_id == replace_id or deadline <= 0:
+            return
+        if old_key in self._menus:
+            self._menus[old_key] = -1
+        if now >= deadline:
+            return
+        try:
+            if self._media is None:
+                self._media = QQMedia(self._bot_client.api, self.app_id)
+            await self._media.recall(target, group, replace_id)
+        except Exception as exc:
+            # 新消息已送达，撤回失败不能触发重发。
+            logger.warning("QQ Bot 新消息已发送，旧菜单撤回失败：%s", exc)
 
     @staticmethod
     def _is_markdown_denied(err: Exception) -> bool:
@@ -485,6 +518,7 @@ class QQBotChannel(BaseNotificationChannel):
         markdown: bool = True,
         event_id: Optional[str] = None,
         plain_content: Optional[str] = None,
+        replace_id: Optional[str] = None,
     ) -> bool:
         """单聊/群聊共用的发送实现，返回是否全部发送成功
 
@@ -501,7 +535,8 @@ class QQBotChannel(BaseNotificationChannel):
             logger.error("Bot 客户端未初始化")
             return False
 
-        api = self._bot_client.api
+        client = self._bot_client
+        api = client.api
         if is_group:
             upload = lambda **kw: api.post_group_file(group_openid=target, **kw)
             post = lambda **kw: api.post_group_message(group_openid=target, **kw)
@@ -566,11 +601,17 @@ class QQBotChannel(BaseNotificationChannel):
                     if not (use_md and self._is_markdown_denied(send_err)):
                         raise
                     logger.warning(f"QQ Bot Markdown 发送被拒（{send_err}），回退纯文本")
+                    use_md = False
                     resp = await post(**with_reply(dict(plain_payload)))
-                if not resp:
+                new_id = resp.get('id') if isinstance(resp, dict) else None
+                if not isinstance(new_id, str) or not new_id.strip() or any(
+                    resp.get(k) not in (None, 0, '0') for k in ('code', 'err_code')
+                ):
                     ok = False
-                    logger.warning(f"QQ Bot {kind}文本发送无响应（可能超时）: {target}")
+                    logger.warning(f"QQ Bot {kind}文本发送未获得有效回执")
                 else:
+                    if ok and client is self._bot_client and not self._should_stop and (not keyboard or use_md):
+                        await self._record_reply(is_group, target, new_id, bool(keyboard), replace_id)
                     self._log_raw(f"✅ {kind}消息发送成功", {"target": target})
                     logger.info(f"QQ Bot {kind}文本发送成功: {target}")
             except Exception as e:
@@ -671,6 +712,8 @@ class QQBotChannel(BaseNotificationChannel):
             result = await media.post(target, group, payload)
             if not result or not result.get("id"):
                 raise QQMediaError("QQ 消息未获得有效回执，不自动重发")
+            if payload.get('keyboard') and media is self._media and isinstance(result['id'], str):
+                await self._record_reply(group, target, result['id'], True, None)
 
         image = kwargs.get("image") or ""
         raw = kwargs.get("image_bytes")
@@ -893,6 +936,7 @@ class QQBotChannel(BaseNotificationChannel):
                 logger.debug(f"QQ Bot WebSocket 任务结束异常: {e}")
         self._bot_client = None
         self._media = None
+        self._menus.clear()
 
         await super().stop()
         logger.info(f"QQ Bot 渠道已停止: {self.name}")
