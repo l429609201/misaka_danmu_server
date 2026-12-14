@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 # 启动预处理：检查配置文件、环境变量、打印来源日志
-# 必须在 settings 导入之前调用，确保配置文件存在
+# 使用核心模块已解析的配置，避免预检和监听端口不一致
 from src.core.bootstrap import preload_config, _safe_print
 preload_config()
 
@@ -30,6 +30,7 @@ def _load_step(_desc: str):
 
 # 内部模块导入
 from src.core import settings
+from src.startup_gate import StartupGate
 _load_step("核心配置已加载")
 from src.api.router import api_router
 from src.api.control import control_router
@@ -146,6 +147,9 @@ def _get_static_dir() -> Path:
 STATIC_DIR = _get_static_dir()
 app.mount("/static/swagger-ui", StaticFiles(directory=STATIC_DIR), name="swagger-ui-static")
 
+# 外层门禁在业务生命周期完成前不分发任何业务请求。
+app = StartupGate(app, settings)
+
 # 添加一个运行入口，以便直接从配置启动
 # 这样就可以通过 `python -m src.main` 来运行，并自动使用 config.yml 中的端口和主机
 if __name__ == "__main__":
@@ -153,7 +157,7 @@ if __name__ == "__main__":
     ipv6_enabled = getattr(settings.server, 'ipv6', True)
     is_reload = settings.environment == "development"
 
-    if ipv6_enabled:
+    if ipv6_enabled and settings.server.host in {"0.0.0.0", "::"}:
         # 双栈模式：监听 [::] 并 patch socket 使其同时接受 IPv4
         # 通过设置 IPV6_V6ONLY=0，让 [::] 同时监听 IPv4 和 IPv6
         _original_bind = socket.socket.bind

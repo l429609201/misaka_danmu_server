@@ -36,7 +36,8 @@ from fastapi import HTTPException
 
 # ✅ 统一在文件头部导入 ORM 模型
 from src.db import orm_models
-from src.db.database import get_db_session
+from src.core.config import DatabaseConfig
+from src.db.database import get_db_session, probe_installation
 
 # ✅ 改为从 src.db.repositories 导入（新实现）
 from src.db.repositories import (
@@ -152,6 +153,12 @@ class DatabaseService:
         episodes = await db.episode.get_by_source(source_id)
     ```
     """
+
+    @staticmethod
+    async def probe_setup(config: DatabaseConfig) -> bool:
+        """在全局会话工厂创建前，用独立短连接确认已有用户。"""
+        async with asyncio.timeout(10):
+            return await probe_installation(config)
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
         """

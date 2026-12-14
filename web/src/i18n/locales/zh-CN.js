@@ -1,5 +1,54 @@
 // 简体中文（默认语言，作为所有翻译 key 的真值来源）
 export default {
+  initialize: {
+    "mysql": "MySQL",
+    "postgresql": "PostgreSQL",
+    "redis": "Redis",
+    "title": "首次设置",
+    "saved": "配置已保存",
+    "theme": "切换明暗主题",
+    "intro": "请从启动终端或容器日志复制首次安装验证码。",
+    "code": "初始化码",
+    "verify": "验证并打开设置",
+    "locked": "环境变量 · 只读",
+    "keep": "已配置，留空保留",
+    "required": "请填写此项",
+    "connected": "连接成功",
+    "starting": "正在启动服务，请稍候…",
+    "offline": "暂时无法连接，正在重试…",
+    "database_unavailable": "数据库连接失败，正在自动重试…",
+    "db": "数据库",
+    "database": {
+      "type": "数据库类型",
+      "host": "服务器地址",
+      "port": "端口",
+      "user": "数据库用户名",
+      "password": "数据库密码",
+      "name": "数据库名称"
+    },
+    "empty": "使用空密码",
+    "testDB": "测试数据库连接",
+    "cacheTitle": "缓存",
+    "cache": {
+      "backend": "缓存方式",
+      "redis_url": "Redis 连接地址"
+    },
+    "memory": "内存",
+    "databaseCache": "数据库",
+    "hybrid": "混合（内存 + 数据库）",
+    "testRedis": "测试 Redis 连接",
+    "account": "管理员",
+    "keepUsers": "数据库已有用户，将保留现有账户。",
+    "testFirst": "请先测试数据库连接。",
+    "admin": {
+      "initial_user": "管理员用户名",
+      "initial_password": "管理员密码"
+    },
+    "confirm": "确认密码",
+    "mismatch": "两次输入的密码不一致",
+    "hint": "设置将保存到 config.yml，环境变量不会写入文件。",
+    "save": "保存并初始化"
+  },
   // 通用文案
   common: {
     confirm: '确定',

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Dict, Tuple, Optional
 
 from pydantic import BaseModel, field_validator
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
+from pydantic_settings import BaseSettings, EnvSettingsSource, PydanticBaseSettingsSource
 
 from src.core.env import is_docker_environment
 
@@ -152,31 +152,34 @@ environment: "production"
 
 
 # 2. 创建一个自定义的配置源，用于从 YAML 文件加载设置
+def get_config_path() -> Path:
+    """启动、预检和向导共享同一配置路径，不依赖工作目录。"""
+    root = Path('/app') if is_docker_environment() else Path(__file__).resolve().parents[2]
+    return root / 'config' / 'config.yml'
+
+
 class YamlConfigSettingsSource(PydanticBaseSettingsSource):
     def __init__(self, settings_cls: type[BaseSettings]):
         super().__init__(settings_cls)
-        # 在项目根目录的 config/ 文件夹下查找 config.yml
-        # 修正：根据运行环境自动调整路径
-        if is_docker_environment():
-            # 容器环境
-            self.yaml_file = Path("/app/config/config.yml")
-        else:
-            # 源码运行环境：基于本文件位置推算项目根目录
-            # config.py 位于 src/core/config.py → 项目根 = ../../
-            project_root = Path(__file__).resolve().parent.parent.parent
-            self.yaml_file = project_root / "config" / "config.yml"
-
-        # 不再自动创建配置文件，由 bootstrap.preload_config() 负责
-        # 这样辅助脚本（如 reset_password.py）导入 settings 时不会意外生成新配置文件
+        self.yaml_file = get_config_path()
 
     def get_field_value(self, field, field_name):
         return None, None, False
 
     def __call__(self) -> Dict[str, Any]:
-        if not self.yaml_file.is_file():
+        try:
+            with self.yaml_file.open(encoding='utf-8') as stream:
+                data = yaml.safe_load(stream)
+        except FileNotFoundError:
             return {}
-        with open(self.yaml_file, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+        except (yaml.YAMLError, UnicodeError):
+            # YAML 异常可能包含明文密码，不回显原始行。
+            raise ValueError('config.yml 格式错误，请修复后重新启动') from None
+        if data is None:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError('config.yml 顶层必须是键值映射')
+        return data
 
 
 # 缓存配置
@@ -224,19 +227,22 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> Tuple[PydanticBaseSettingsSource, ...]:
-        # 定义加载源的优先级:
-        # 1. 环境变量 (最高)
-        # 2. .env 文件
-        # 3. YAML 文件
-        # 4. 文件密钥
-        # 5. Pydantic 模型中的默认值 (最低)
-        return (
-            env_settings,
-            dotenv_settings,
-            YamlConfigSettingsSource(settings_cls),
-            file_secret_settings,
-            init_settings,
+        # 不加载环境文件或密钥目录，未显式设置的可选项由模型补齐。
+        return env_settings, YamlConfigSettingsSource(settings_cls)
+
+    @property
+    def needs_setup(self) -> bool:
+        """内置的示例凭据不代表完成初始化；允许明确指定空密码。"""
+        db = self.database
+        return not (
+            {'host', 'user', 'name', 'password'} <= db.model_fields_set
+            and db.host.strip() and db.user.strip() and db.name.strip()
         )
+
+
+def environment_values() -> Dict[str, Any]:
+    """预检与向导沿用 Pydantic 的大小写、JSON 和嵌套字段解析规则。"""
+    return EnvSettingsSource(Settings)()
 
 
 settings = Settings()

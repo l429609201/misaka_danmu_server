@@ -227,6 +227,9 @@ class QQBotChannel(BaseNotificationChannel):
 
                 async def on_interaction_create(self, interaction):
                     """处理按钮交互回调"""
+                    # 热重载前的连接不能代替新客户端处理按钮。
+                    if self.parent_channel._bot_client is not self:
+                        return
                     await self.parent_channel._handle_interaction(interaction)
 
             self._bot_client = MessageBot(self)
@@ -404,6 +407,10 @@ class QQBotChannel(BaseNotificationChannel):
 
     async def _handle_interaction(self, interaction):
         """处理按钮交互回调：先 ACK（否则客户端提示操作失败），再交给统一回调分发并回复结果"""
+        # SDK 已派发的回调可能晚于渠道关闭；不能再提交导入任务。
+        client = self._bot_client
+        if self._should_stop or client is None:
+            return
         if self._is_duplicate_event(getattr(interaction, "id", None)):
             return
         resolved = interaction.data.resolved
@@ -425,11 +432,11 @@ class QQBotChannel(BaseNotificationChannel):
         allowed = self._is_allowed(user_openid)
         try:
             # code: 0 成功，4 没有权限
-            await self._bot_client.api.on_interaction_result(interaction.id, 0 if allowed else 4)
+            await client.api.on_interaction_result(interaction.id, 0 if allowed else 4)
         except Exception as ack_err:
             logger.warning(f"QQ Bot 按钮回调 ACK 失败: {ack_err}")
 
-        if not allowed or not callback_data:
+        if not allowed or not callback_data or self._should_stop or client is not self._bot_client:
             return
 
         try:
@@ -438,6 +445,8 @@ class QQBotChannel(BaseNotificationChannel):
                 chat_id=group_openid or user_openid,
                 message_id=resolved.message_id,
             )
+            if self._should_stop or client is not self._bot_client:
+                return
             text = (result.text if result else None) or (result.answer_callback_text if result else None)
             if not text:
                 return
@@ -855,6 +864,7 @@ class QQBotChannel(BaseNotificationChannel):
         """启动渠道"""
         await super().start()
         # 启动 Bot WebSocket 客户端（主循环中的后台任务）
+        self._should_stop = False
         await self._start_bot_client()
 
         # QQ 不发布客户端命令清单；聊天内的 /help 仍由命令处理器响应。
@@ -1200,4 +1210,3 @@ class QQBotChannel(BaseNotificationChannel):
                 )
             except Exception:
                 pass
-

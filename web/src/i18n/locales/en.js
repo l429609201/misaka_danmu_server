@@ -1,5 +1,54 @@
 // English
 export default {
+  initialize: {
+    "mysql": "MySQL",
+    "postgresql": "PostgreSQL",
+    "redis": "Redis",
+    "title": "Initial setup",
+    "saved": "Settings saved",
+    "theme": "Toggle theme",
+    "intro": "Copy the setup code from the terminal or container logs.",
+    "code": "Setup code",
+    "verify": "Verify and continue",
+    "locked": "Environment · read only",
+    "keep": "Leave blank to keep the existing value",
+    "required": "This field is required",
+    "connected": "Connected",
+    "starting": "Starting services…",
+    "offline": "Unable to connect. Retrying…",
+    "database_unavailable": "Database unavailable. Retrying…",
+    "db": "Database",
+    "database": {
+      "type": "Database type",
+      "host": "Host",
+      "port": "Port",
+      "user": "Database user",
+      "password": "Database password",
+      "name": "Database name"
+    },
+    "empty": "Use an empty password",
+    "testDB": "Test database connection",
+    "cacheTitle": "Cache",
+    "cache": {
+      "backend": "Cache backend",
+      "redis_url": "Redis URL"
+    },
+    "memory": "Memory",
+    "databaseCache": "Database",
+    "hybrid": "Hybrid (memory + database)",
+    "testRedis": "Test Redis connection",
+    "account": "Administrator",
+    "keepUsers": "Existing accounts will be preserved.",
+    "testFirst": "Test the database connection first.",
+    "admin": {
+      "initial_user": "Administrator username",
+      "initial_password": "Administrator password"
+    },
+    "confirm": "Confirm password",
+    "mismatch": "Passwords do not match",
+    "hint": "Settings are saved to config.yml without copying environment variables.",
+    "save": "Save and initialize"
+  },
   // Common
   common: {
     confirm: 'Confirm',

@@ -6,7 +6,7 @@
 2. 检测环境变量覆盖情况
 3. 打印配置来源日志（ENV / FILE / DEFAULT）
 
-优先级：环境变量 (DANMUAPI_*) > .env 文件 > config.yml > Pydantic 默认值
+优先级：环境变量 (DANMUAPI_*) > config.yml；缺少必要配置时打开初始化向导
 
 辅助脚本（如 reset_password.py）直接使用 settings 不会触发自动生成配置文件。
 """
@@ -18,7 +18,7 @@ import logging
 import time
 import socket
 import subprocess
-from pathlib import Path
+from src.core.config import environment_values, get_config_path, settings
 
 from src.core.env import is_docker_environment as _is_docker_environment
 
@@ -46,16 +46,6 @@ _CORE_ENV_KEYS = [
     ("DANMUAPI_CACHE__REDIS_URL", "cache.redis_url", "Redis地址"),
     ("DANMUAPI_SERVER__PORT", "server.port", "监听端口"),
 ]
-
-
-def _get_config_path() -> Path:
-    """获取配置文件路径（基于源码位置推算，不依赖 CWD）"""
-    if _is_docker_environment():
-        return Path("/app/config/config.yml")
-    else:
-        # bootstrap.py 位于 src/core/bootstrap.py → 项目根 = ../../
-        project_root = Path(__file__).resolve().parent.parent.parent
-        return project_root / "config" / "config.yml"
 
 
 def _generate_config_template(jwt_secret: str) -> str:
@@ -269,31 +259,15 @@ def preload_config() -> None:
         _safe_print(f"{_TAG} 热重载子进程，跳过重复预检")
         return
 
-    config_path = _get_config_path()
+    config_path = get_config_path()
     docker = _is_docker_environment()
 
     _safe_print(f"{_TAG} 运行环境: {'Docker 容器' if docker else '本地开发'}")
     _safe_print(f"{_TAG} 配置文件: {config_path.resolve()}")
 
-    # --- Step 0: 读取端口并检查旧实例 ---
-    port = 7768  # 默认端口
-    if config_path.is_file():
-        try:
-            import yaml
-            with open(config_path, "r", encoding="utf-8") as f:
-                raw_cfg = yaml.safe_load(f) or {}
-            port = int(raw_cfg.get("server", {}).get("port", 7768))
-        except Exception:
-            pass
-    env_port = os.environ.get("DANMUAPI_SERVER__PORT")
-    if env_port:
-        try:
-            port = int(env_port)
-        except ValueError:
-            pass
-
-    if not docker:
-        _kill_old_instances(port)
+    # 初始化模式不干预已有监听进程，正式启动也只使用已校验的端口。
+    if not docker and not settings.needs_setup:
+        _kill_old_instances(settings.server.port)
 
     # --- Step 1: 确保示例配置文件存在 ---
     example_path = config_path.parent / "config.example.yml"
@@ -313,57 +287,19 @@ def preload_config() -> None:
     else:
         _safe_print(f"{_TAG} [WARN] 配置文件 {config_path.name} 不存在，将使用默认值和环境变量")
 
-    # --- Step 3: 参数来源分析 ---
-    # 读取配置文件中的值
-    file_values = {}
-    if config_path.is_file():
-        try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                raw = yaml.safe_load(f) or {}
-            def _flatten(d, prefix=""):
-                for k, v in d.items():
-                    full_key = f"{prefix}{k}" if not prefix else f"{prefix}.{k}"
-                    if isinstance(v, dict):
-                        _flatten(v, full_key)
-                    else:
-                        file_values[full_key] = v
-            _flatten(raw)
-        except Exception:
-            pass
-
-    # 脱敏函数
-    def _mask(val, key):
-        """按 key 名与值形态双重判定脱敏。
-
-        why：仅按 key 名匹配会漏掉把凭据内嵌在值里的情况——
-        cache.redis_url 的 key 不含 password/secret，但值形如
-        redis://:密码@host:6379/5，原实现会把密码整串明文打印。
-        """
-        s = str(val)
-        lowered = key.lower()
-
-        # 1) 敏感 key：整体截断
-        if any(mark in lowered for mark in ("password", "secret", "token", "cookie", "apikey", "api_key")):
-            return s[:3] + "***" if len(s) > 3 else "***"
-
-        # 2) 连接串：只replace掉 userinfo 段的密码，保留结构便于排查
-        #    形如 scheme://user:pass@host/path 或 scheme://:pass@host/path
-        if "://" in s and "@" in s:
-            return _mask_url_credentials(s)
-
-        return s
-
-    # 打印每个核心参数的值和来源
+    # 从最终模型判断显式字段，避免重复解析文件或误报环境变量来源。
+    env = environment_values()
     _safe_print(f"{_TAG} 配置参数:")
-    for env_key, config_key, display_name in _CORE_ENV_KEYS:
-        env_val = os.environ.get(env_key)
-        file_val = file_values.get(config_key)
-
-        if env_val is not None:
-            _safe_print(f"  {display_name}: {_mask(env_val, config_key)} [环境变量]")
-        elif file_val is not None:
-            _safe_print(f"  {display_name}: {_mask(file_val, config_key)} [配置文件]")
-        else:
-            _safe_print(f"  {display_name}: (默认值) [内置默认]")
-
+    for _, key, label in _CORE_ENV_KEYS:
+        section, _, field = key.partition('.')
+        model = getattr(settings, section) if field else settings
+        supplied = env.get(section, {}) if field else env
+        field = field or section
+        if field not in model.model_fields_set:
+            continue
+        source = '环境变量' if field in supplied else '配置文件'
+        value = '***' if field in {'password', 'secret_key', 'redis_url'} else getattr(model, field)
+        _safe_print(f"  {label}: {value} [{source}]")
+    if settings.needs_setup:
+        _safe_print(f"{_TAG} 数据库配置不完整，进入 Web 初始化向导")
     _safe_print(f"{_TAG} 预处理完成")

@@ -7,6 +7,7 @@ import logging
 
 from src.notification.base import CommandResult
 from src.schemas.import_schemas import EditedImportRequest, ProviderEpisodeInfo
+from src.schemas.media_types import get_type_label, to_form_type
 from src.schemas.control import ControlAutoImportRequest, AutoImportSearchType, AutoImportMediaType
 from src.tasks import auto_search_and_import_task, edited_import_task
 
@@ -18,17 +19,18 @@ class ImportBaseMixin:
 
     async def _submit_auto_import(self, search_type: str, search_term: str,
                                    media_type: str = None, season: int = None,
-                                   episode: str = None,
+                                   episode: str | int | None = None,
                                    edit_message_id: int = None) -> CommandResult:
         """构造 ControlAutoImportRequest 并提交到 TaskManager"""
         if not self.task_manager:
             return CommandResult(success=False, text="任务管理器未就绪。")
         try:
             st = AutoImportSearchType(search_type)
-            mt = AutoImportMediaType(media_type) if media_type else None
+            # 导入接口只接受剧集和电影两种形态，回执仍保留具体分类。
+            mt = AutoImportMediaType(to_form_type(media_type)) if media_type else None
             payload = ControlAutoImportRequest(
                 searchType=st, searchTerm=search_term,
-                season=season, episode=episode, mediaType=mt,
+                season=season, episode=str(episode) if episode is not None else None, mediaType=mt,
             )
             title_parts = [f"TG导入: {search_term} ({search_type})"]
             if season is not None:
@@ -52,7 +54,7 @@ class ImportBaseMixin:
             )
             type_label = {"keyword": "关键词", "tmdb": "TMDB", "tvdb": "TVDB",
                           "douban": "豆瓣", "imdb": "IMDB", "bangumi": "Bangumi"}.get(search_type, search_type)
-            mt_label = {"tv_series": "📺 剧集", "movie": "🎬 电影"}.get(media_type or "", "")
+            mt_label = {"tv_series": "📺 剧集", "movie": "🎬 电影"}.get(media_type or "", get_type_label(media_type) if media_type else "")
             lines = [
                 f"✅ 导入任务已提交",
                 f"🔍 搜索词：{search_term}（{type_label}）",
@@ -136,4 +138,3 @@ class ImportBaseMixin:
         except Exception as e:
             logger.error(f"提交编辑导入失败: {e}", exc_info=True)
             return CommandResult(text=f"❌ 提交编辑导入失败: {e}")
-

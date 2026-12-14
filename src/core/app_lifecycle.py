@@ -5,7 +5,6 @@ why：从 main.py 抽离约 230 行的 lifespan 启动/关闭流程，main.py �
 调用 run_startup / run_shutdown。此处为 1:1 忠实迁移，初始化顺序与依赖注入保持完全一致。
 """
 
-import os
 import time
 import asyncio
 import secrets
@@ -186,20 +185,21 @@ async def cleanup_task(app: FastAPI):
 async def run_startup(app: FastAPI):
     """应用启动逻辑（原 main.py lifespan yield 之前部分，1:1 迁移）。"""
 
-    setup_logging()
-    logger.info(f"Misaka Danmaku API 版本 {APP_VERSION} 正在启动...")
-
-    # 创建必要的目录
-    _ensure_required_directories()
-
-    # 初始化技能目录并加载用户自制技能（config/skills/*/SKILL.md）
-    _init_skills()
+    # 数据库离线重试时不能反复注册日志处理器、重新加载技能。
+    if not getattr(app.state, 'startup_prepared', False):
+        setup_logging()
+        logger.info(f"Misaka Danmaku API 版本 {APP_VERSION} 正在启动...")
+        _ensure_required_directories()
+        _init_skills()
+        app.state.startup_prepared = True
 
     # init_db_tables 处理数据库创建、引擎和会话工厂的创建
     try:
         await init_db_tables(app)
     except DatabaseStartupError:
-        os._exit(1)
+        # 启动门禁负责重试，不能直接退出或重新开放安装。
+        await close_db_engine(app)
+        raise
     session_factory = app.state.db_session_factory
 
     # 组合根先初始化统一数据库入口，启动业务 SQL 也经服务事务。

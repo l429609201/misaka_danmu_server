@@ -38,14 +38,16 @@ def _no_store_headers() -> dict[str, str]:
     }
 
 
-def mount_frontend(app: FastAPI, app_settings: Any) -> None:
+def mount_frontend(app: FastAPI, app_settings: Any, *, public_only: bool = False) -> None:
     """
     挂载前端静态资源和 SPA fallback。
 
     必须在所有 API 路由注册完毕后调用，以确保 API 路由优先匹配。
     """
     # 用户缓存图片仍属于当前应用工作目录，不能指向生产实例的数据目录。
-    app.mount("/data/images", StaticFiles(directory="config/image"), name="cached_images")
+    # 初始化期间只提供构建产物，不依赖或暴露用户图片目录。
+    if not public_only:
+        app.mount("/data/images", StaticFiles(directory="config/image"), name="cached_images")
 
     if app_settings.environment == "development":
         @app.get("/{full_path:path}", include_in_schema=False)
@@ -66,7 +68,7 @@ def mount_frontend(app: FastAPI, app_settings: Any) -> None:
                 return Response(status_code=404)
             return FileResponse(
                 _WEB_DIST / "index.html",
-                headers=_no_store_headers(),
+                headers={**_no_store_headers(), 'X-Frame-Options': 'DENY'} if public_only else _no_store_headers(),
             )
 
 

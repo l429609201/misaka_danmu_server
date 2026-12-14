@@ -1,5 +1,54 @@
 // 繁體中文
 export default {
+  initialize: {
+    "mysql": "MySQL",
+    "postgresql": "PostgreSQL",
+    "redis": "Redis",
+    "title": "首次設定",
+    "saved": "設定已儲存",
+    "theme": "切換明暗主題",
+    "intro": "請從啟動終端或容器日誌複製首次安裝驗證碼。",
+    "code": "初始化碼",
+    "verify": "驗證並開啟設定",
+    "locked": "環境變數 · 唯讀",
+    "keep": "已設定，留空保留",
+    "required": "請填寫此項",
+    "connected": "連線成功",
+    "starting": "正在啟動服務，請稍候…",
+    "offline": "暫時無法連線，正在重試…",
+    "database_unavailable": "資料庫連線失敗，正在自動重試…",
+    "db": "資料庫",
+    "database": {
+      "type": "資料庫類型",
+      "host": "伺服器位址",
+      "port": "連接埠",
+      "user": "資料庫使用者名稱",
+      "password": "資料庫密碼",
+      "name": "資料庫名稱"
+    },
+    "empty": "使用空密碼",
+    "testDB": "測試資料庫連線",
+    "cacheTitle": "快取",
+    "cache": {
+      "backend": "快取方式",
+      "redis_url": "Redis 連線位址"
+    },
+    "memory": "記憶體",
+    "databaseCache": "資料庫",
+    "hybrid": "混合（記憶體 + 資料庫）",
+    "testRedis": "測試 Redis 連線",
+    "account": "管理員",
+    "keepUsers": "資料庫已有使用者，將保留現有帳戶。",
+    "testFirst": "請先測試資料庫連線。",
+    "admin": {
+      "initial_user": "管理員使用者名稱",
+      "initial_password": "管理員密碼"
+    },
+    "confirm": "確認密碼",
+    "mismatch": "兩次輸入的密碼不一致",
+    "hint": "設定將儲存至 config.yml，環境變數不會寫入檔案。",
+    "save": "儲存並初始化"
+  },
   // 通用文案
   common: {
     confirm: '確定',
