@@ -479,6 +479,9 @@ class MetadataService:
         # 新增：告知前端此源是否为故障转移源，以决定是否显示“强制辅助”开关
         if source_class:
             config_values['isFailoverSource'] = getattr(source_class, 'is_failover_source', False)
+            # 只读帮助链接与动态表单字段分开返回。
+            if links := getattr(source_class, 'config_links', None):
+                config_values['configLinks'] = links
 
             # 返回 configurableFields 元数据，让前端动态渲染。
             # why：config_keys 使用原始键名，旧动态字段使用 provider_ 前缀；这里统一兼容两种存储约定。
@@ -511,9 +514,9 @@ class MetadataService:
 
         # 添加特殊逻辑：Bangumi 认证模式
         if providerName == "bangumi":
-            # 如果数据库中没有保存 authMode，设置默认值为 token
+            # 与实际请求保持一致：已有手动令牌沿用，否则默认公共授权。
             if not config_values.get("authMode"):
-                config_values["authMode"] = "token"
+                config_values["authMode"] = "token" if config_values.get("bangumiToken") else "oauth"
 
         return config_values
 

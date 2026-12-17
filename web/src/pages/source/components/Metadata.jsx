@@ -201,6 +201,10 @@ export const Metadata = () => {
             formValues.imdbEnableFallback = res.data.imdbEnableFallback ?? true
           }
 
+          // 旧配置可能存有空串，优先回显源声明的默认地址。
+          for (const [key, field] of Object.entries(res.data.configurableFields || {})) {
+            if (field.type === 'url' && !formValues[key] && field.default) formValues[key] = field.default
+          }
           form.setFieldsValue(formValues)
         })
         .catch(() => {
@@ -419,7 +423,7 @@ export const Metadata = () => {
                 label: t('metadata.sourceConfig'),
                 children: (
                   <div className="py-4">
-                    {selectedSource?.providerName === 'bangumi' && <BangumiConfig form={form} />}
+                    {selectedSource?.providerName === 'bangumi' && <BangumiConfig form={form} links={configData?.configLinks} />}
                     {selectedSource?.providerName === 'tmdb' && <TMDBConfig form={form} />}
                     {selectedSource?.providerName === 'tvdb' && <TVDBConfig form={form} />}
                     {selectedSource?.providerName === 'douban' && <DoubanConfig form={form} />}
@@ -431,6 +435,8 @@ export const Metadata = () => {
                         ? { label: fieldInfo[0], type: fieldInfo[1] || 'string', tooltip: fieldInfo[2] || '' }
                         : { type: 'string', tooltip: '', required: false, ...fieldInfo }
 
+                      if (config.labelKey) config.label = t(config.labelKey)
+                      if (config.tooltipKey) config.tooltip = t(config.tooltipKey)
                       if (config.type === 'boolean') {
                         return (
                           <div key={key} className="flex items-center justify-start flex-wrap md:flex-nowrap gap-2 mb-4">
@@ -450,7 +456,8 @@ export const Metadata = () => {
                       if (!['string', 'url', 'password'].includes(config.type)) return null
                       const input = config.type === 'password'
                         ? <Input.Password placeholder={config.placeholder} />
-                        : <Input type={config.type === 'url' ? 'url' : 'text'} placeholder={config.placeholder} />
+                        // 多镜像地址是逗号分隔的字符串，不能按单个 URL 校验。
+                        : <Input type={config.type === 'url' && !config.multiple ? 'url' : 'text'} placeholder={config.placeholder ?? (config.type === 'url' ? config.default : undefined)} />
 
                       return (
                         <Form.Item

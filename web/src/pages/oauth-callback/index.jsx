@@ -30,7 +30,11 @@ export default function OAuthCallback({ provider: fixedProvider }) {
     exchangeStarted.current = true
     const storageKey = getOAuthStateKey(provider)
     const url = new URL(window.location.href)
-    const payload = Object.fromEntries(url.searchParams.entries())
+    // 兼容 Worker 在已有 state 后用第二个问号追加首个令牌字段。
+    const query = url.search.slice(1).replace(/(^|&)state=([^&?]+)\?(?=\w+=)/, '$1state=$2&')
+    const payload = Object.fromEntries(new URLSearchParams(query))
+    // 不让回跳参数继续留在浏览器地址栏与历史记录中。
+    window.history.replaceState(window.history.state, '', url.pathname)
     // 部分 Worker 回跳时用 "?xxx=" 直接拼在已含 "?state=" 的地址后，
     // 浏览器会把 state 解析成 "<JWT>?xxx=..."；JWT 不含 "?"，截掉即可还原
     const urlState = (payload.state || '').split('?')[0]

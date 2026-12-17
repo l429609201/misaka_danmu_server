@@ -244,7 +244,8 @@ class BaseScraper(ABC):
         超时统一由 _search_timeout 控制（由 scraper_manager 从 config 注入），
         忽略子类传入的 timeout 参数。
         """
-        proxy_to_use = await self._get_proxy_for_provider()
+        # 动态切换出口的源已解析过代理；显式 None 表示直连，不再重复读取配置。
+        proxy_to_use = kwargs.pop('proxy') if 'proxy' in kwargs else await self._get_proxy_for_provider()
         await self._log_proxy_usage(proxy_to_use)
         self._current_proxy_config = proxy_to_use
 

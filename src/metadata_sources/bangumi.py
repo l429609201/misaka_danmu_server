@@ -103,7 +103,7 @@ class BangumiSearchResponse(BaseModel):
 
 class BangumiMetadataSource(BaseMetadataSource):
     provider_name = "bangumi"
-    config_keys = ["bangumiClientId", "bangumiClientSecret", "bangumiToken", "authMode", "bangumiApiBaseUrl", "bangumiImageBaseUrl", "bangumiDataSyncEnabled", "bangumiDataOfflineEnabled", "bangumiDataSyncCron", "bangumiDataUrl"]
+    config_keys = ["bangumiToken", "authMode", "bangumiApiBaseUrl", "bangumiImageBaseUrl", "bangumiDataSyncEnabled", "bangumiDataOfflineEnabled", "bangumiDataSyncCron", "bangumiDataUrl"]
     # 需要做布尔转换的配置 key（getProviderConfig 时返回 true/false 布尔值）
     bool_config_keys = ["bangumiDataSyncEnabled", "bangumiDataOfflineEnabled"]
     config_schedules = [{
@@ -131,6 +131,9 @@ class BangumiMetadataSource(BaseMetadataSource):
 
     DEFAULT_API_BASE_URL = "https://api.bgm.tv"
     DEFAULT_IMAGE_BASE_URL = "https://lain.bgm.tv"
+    config_links = {
+        "bangumiToken": "https://next.bgm.tv/demo/access-token",
+    }
 
     # ============ 搜索补充源能力（bangumi-data 离线 id 直链）============
     # 复用 360 同款补充源模板：当某弹幕源搜索无结果时，用 bangumi-data 离线库里
@@ -146,6 +149,19 @@ class BangumiMetadataSource(BaseMetadataSource):
         "iqiyi": "iqiyi",
     }
     configurable_fields = {
+        # 沿用 config_keys 中的原始键名，已有镜像配置无需迁移。
+        "bangumiApiBaseUrl": {
+            "type": "url", "default": DEFAULT_API_BASE_URL,
+            "labelKey": "metadataConfig.apiDomain", "tooltipKey": "metadataConfig.bangumiApiDomainTip",
+        },
+        "bangumiImageBaseUrl": {
+            "type": "url", "default": DEFAULT_IMAGE_BASE_URL,
+            "labelKey": "metadataConfig.imageDomain", "tooltipKey": "metadataConfig.bangumiImageDomainTip",
+        },
+        "bangumiDataUrl": {
+            "type": "url", "multiple": True, "default": "https://unpkg.com/bangumi-data@0.3/dist/data.json",
+            "labelKey": "metadataConfig.bgmDataUrl", "tooltipKey": "metadataConfig.bgmDataUrlTip",
+        },
         "searchSupplementEnabled": ("启用搜索补充", "boolean", "启用后，当弹幕源搜索无结果时，将通过 bangumi-data 离线库的平台直链为其补充搜索结果"),
     }
 
@@ -154,6 +170,7 @@ class BangumiMetadataSource(BaseMetadataSource):
         # 注意：父类 BaseMetadataSource 的 __init__ 可能也需要相应调整
         super().__init__(session_factory, config_service, scraper_manager)
         self._token: Optional[str] = None
+        self._auth_mode = "oauth"
         self._config_loaded = False
 
     @property
@@ -274,6 +291,8 @@ class BangumiMetadataSource(BaseMetadataSource):
         if self._config_loaded:
             return
         self._token = await self.config_service.get("bangumiToken")
+        # 旧配置没有模式时保留已填写的手动令牌，否则默认公共授权。
+        self._auth_mode = await self.config_service.get("authMode", "") or ("token" if self._token else "oauth")
         self._config_loaded = True
 
     async def _get_proxy(self) -> Optional[str]:
@@ -300,10 +319,10 @@ class BangumiMetadataSource(BaseMetadataSource):
         await self._ensure_config()
         # why: User-Agent 会经过目标站与代理日志，不能携带任何密钥片段。
         headers = {"User-Agent": "DanmuApiServer/1.0"}
-        if self._token:
-            self.logger.debug("Bangumi: 正在使用 Access Token 进行认证。")
-            headers["Authorization"] = f"Bearer {self._token}"
-        else:
+        if self._auth_mode == "token":
+            if self._token:
+                headers["Authorization"] = f"Bearer {self._token}"
+        elif user is not None:
             auth_info = await get_oauth_service().credentials("bangumi", user.id, auto_refresh=True)
 
             if auth_info and auth_info.get("accessToken"):
@@ -807,30 +826,14 @@ class BangumiMetadataSource(BaseMetadataSource):
         try:
             await self._ensure_config()
 
-            # 1. 优先检查 Access Token 模式
-            if self._token:
-                return {"code": "ok", "message": "Access Token 模式 (已配置)"}
-
-            # 2. 检查 OAuth 模式
-            client_id = await self.config_service.get("bangumiClientId", "")
-            client_secret = await self.config_service.get("bangumiClientSecret", "")
-
-            if client_id and client_secret:
-                # 检查是否有用户已授权
-                try:
-                    valid_token_count = await get_oauth_service().count_valid("bangumi")
-
-                    if valid_token_count > 0:
-                        return {"code": "ok", "message": f"OAuth 模式 ({valid_token_count}个用户已授权)"}
-                    else:
-                        return {"code": "warning", "message": "OAuth 模式 (App已配置，等待用户授权)"}
-                except Exception:
-                    return {"code": "ok", "message": "OAuth 模式 (App已配置)"}
-            elif client_id:
-                return {"code": "warning", "message": "OAuth 模式 (App ID已填，App Secret 未填)"}
-            else:
-                return {"code": "unconfigured", "message": "未配置 (请填写Access Token 或 OAuth App信息)"}
-
+            if self._auth_mode == "token":
+                if self._token:
+                    return {"code": "ok", "message": "Access Token 模式 (已配置)"}
+                return {"code": "unconfigured", "message": "请填写 Access Token"}
+            count = await get_oauth_service().count_valid("bangumi")
+            if count:
+                return {"code": "ok", "message": f"OAuth 模式 ({count} 个用户已授权)"}
+            return {"code": "warning", "message": "公共 OAuth 模式，请登录 Bangumi"}
         except Exception as e:
             return {"code": "error", "message": f"配置检查失败: {e}"}
 

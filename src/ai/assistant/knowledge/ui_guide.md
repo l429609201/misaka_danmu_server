@@ -1093,8 +1093,7 @@ webhookEnabled = false
 
 | 配置键名 | 默认值 | 说明 |
 |---|---|---|
-| `bangumiClientId` | 空 | OAuth App ID |
-| `bangumiClientSecret` | 空 | OAuth App Secret |
+| `authMode` | 有手动令牌时默认 token，否则 oauth | 公共服务登录或手动 Access Token，无需自行注册应用 |
 | `bangumiApiBaseUrl` | `https://api.bgm.tv` | API 域名，可改镜像 |
 | `bangumiImageBaseUrl` | `https://lain.bgm.tv` | 图片域名，可改镜像 |
 
