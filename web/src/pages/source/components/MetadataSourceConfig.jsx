@@ -13,6 +13,7 @@ import {
 } from '@ant-design/icons'
 import {
   getBangumiConfig,
+  setProviderConfig,
   getOAuthStatus,
   revokeOAuth,
   refreshOAuth,
@@ -35,11 +36,12 @@ import dayjs from 'dayjs'
  * @param {string} provider 后端注册的平台名
  * @param {string} callbackPath 回调路径，必须与平台登记的地址一致
  */
-async function startOAuthLogin(popupRef, provider, callbackPath, messageApi, t) {
+async function startOAuthLogin(popupRef, provider, callbackPath, messageApi, t, prepare) {
   try {
-    popupRef.current = await openOAuthPopup({ provider, callbackPath })
+    popupRef.current = await openOAuthPopup({ provider, callbackPath, prepare })
   } catch (error) {
     popupRef.current = null
+    if (error.errorFields) return // 表单已在对应字段显示校验错误
     if (error.code === 'popup-blocked') {
       messageApi.error(t('metadataConfig.popupBlocked'))
     } else if (error.code === 'empty-url') {
@@ -61,6 +63,7 @@ export function BangumiConfig({ form, links = {} }) {
   const [authMode, setAuthMode] = useState('token') // 'token' or 'oauth'
   const [authInfo, setAuthInfo] = useState({})
   const [showToken, setShowToken] = useState(false)
+  const defaultCallback = `${window.location.origin}${RoutePaths.BGM_OAUTH_CALLBACK}`
   // bangumi-data 离线索引状态
   const [bgmDataCount, setBgmDataCount] = useState(null)
   const [bgmDataSyncing, setBgmDataSyncing] = useState(false)
@@ -98,9 +101,8 @@ export function BangumiConfig({ form, links = {} }) {
     const handleMessage = (event) => {
       if (isOAuthCompleteMessage(event, 'bangumi', oauthPopupRef.current)) {
         sessionStorage.removeItem(getOAuthStateKey('bangumi'))
-        if (oauthPopupRef.current) {
-          oauthPopupRef.current.close()
-        }
+        // 结果弹窗展示账号后自行关闭，父页面立即更新授权状态。
+        oauthPopupRef.current = null
         loadAuth()
       }
     }
@@ -135,6 +137,9 @@ export function BangumiConfig({ form, links = {} }) {
 
       form.setFieldsValue({
         bangumiToken: config.bangumiToken || '',
+        bangumiClientId: config.bangumiClientId || '',
+        bangumiClientSecret: config.bangumiClientSecret || '',
+        bangumiRedirectUri: config.bangumiRedirectUri || defaultCallback,
         bangumiDataSyncEnabled: config.bangumiDataSyncEnabled ?? false,
         bangumiDataOfflineEnabled: config.bangumiDataOfflineEnabled ?? true,
         bangumiDataSyncCron: config.bangumiDataSyncCron || '0 4 * * *',
@@ -206,7 +211,17 @@ export function BangumiConfig({ form, links = {} }) {
       oauthPopupRef.current.focus()
       return
     }
-    await startOAuthLogin(oauthPopupRef, 'bangumi', RoutePaths.BGM_OAUTH_CALLBACK, messageApi, t)
+    // 同步打开窗口后再保存，仅提交授权字段，不改动手动令牌或同步任务。
+    await startOAuthLogin(oauthPopupRef, 'bangumi', RoutePaths.BGM_OAUTH_CALLBACK, messageApi, t, async () => {
+      const values = await form.validateFields(['bangumiClientId', 'bangumiClientSecret', 'bangumiRedirectUri'])
+      // 只在登录时要求应用凭据，允许未授权用户单独保存离线库等设置。
+      if (!values.bangumiClientId?.trim()) throw new Error(t('metadataConfig.inputAppId'))
+      if (!values.bangumiClientSecret?.trim()) throw new Error(t('metadataConfig.inputAppSecret'))
+      const redirect = new URL(values.bangumiRedirectUri || defaultCallback).href
+      await setProviderConfig('bangumi', { ...values, authMode: 'oauth', bangumiRedirectUri: redirect })
+      form.setFieldValue('bangumiRedirectUri', redirect)
+      return redirect
+    })
   }
 
   const handleLogout = () => {
@@ -333,6 +348,33 @@ export function BangumiConfig({ form, links = {} }) {
           }}
         />
       </Form.Item>
+
+      {authMode === 'oauth' && (
+        <>
+          <Form.Item name="bangumiClientId" label={<span>App ID{' '}
+            {links.bangumiClientId && <a href={links.bangumiClientId} target="_blank" rel="noopener noreferrer"><QuestionCircleOutlined /></a>}
+          </span>} tooltip={t('metadataConfig.appIdTip')} normalize={value => value.trim()}>
+            <Input placeholder={t('metadataConfig.inputAppId')} />
+          </Form.Item>
+          <Form.Item name="bangumiClientSecret" label="App Secret" tooltip={t('metadataConfig.appSecretTip')} normalize={value => value.trim()}>
+            <Input.Password autoComplete="new-password" placeholder={t('metadataConfig.inputAppSecret')} />
+          </Form.Item>
+          <Form.Item name="bangumiRedirectUri" label={t('metadataConfig.bgmCallback')}
+            extra={t('metadataConfig.bgmCallbackHint')}
+            rules={[{ validator: async (_, value) => {
+              if (!value) return
+              try {
+                const url = new URL(value)
+                if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+                  url.pathname.endsWith(RoutePaths.BGM_OAUTH_CALLBACK) && url.href === url.origin + url.pathname && url.href.length <= 512) return
+              } catch { /* 统一显示地址格式提示 */ }
+              throw new Error(t('metadataConfig.bgmInvalidCallback'))
+            } }]}>
+            <Input placeholder={defaultCallback} suffix={<Button type="link" size="small"
+              onClick={() => form.setFieldValue('bangumiRedirectUri', defaultCallback)}>{t('metadataConfig.bgmReset')}</Button>} />
+          </Form.Item>
+        </>
+      )}
 
       {/* Access Token 方式 */}
       {authMode === 'token' && (
@@ -470,6 +512,7 @@ export function BangumiConfig({ form, links = {} }) {
                     )
                   )
                 })()}
+                <Button size="small" onClick={handleOAuthLogin}>{t('metadataConfig.reauth')}</Button>
                 <Button size="small" danger onClick={handleLogout}>
                   {t('metadataConfig.logout')}
                 </Button>
@@ -775,7 +818,6 @@ export function TraktConfig({ form }) {
     const handleMessage = (event) => {
       if (isOAuthCompleteMessage(event, 'trakt', oauthPopupRef.current)) {
         sessionStorage.removeItem(getOAuthStateKey('trakt'))
-        if (oauthPopupRef.current && !oauthPopupRef.current.closed) oauthPopupRef.current.close()
         oauthPopupRef.current = null
         loadAuth()
         messageApi.success(t('metadataConfig.traktAuthSuccess'))

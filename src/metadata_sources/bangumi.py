@@ -103,7 +103,7 @@ class BangumiSearchResponse(BaseModel):
 
 class BangumiMetadataSource(BaseMetadataSource):
     provider_name = "bangumi"
-    config_keys = ["bangumiToken", "authMode", "bangumiApiBaseUrl", "bangumiImageBaseUrl", "bangumiDataSyncEnabled", "bangumiDataOfflineEnabled", "bangumiDataSyncCron", "bangumiDataUrl"]
+    config_keys = ["bangumiClientId", "bangumiClientSecret", "bangumiRedirectUri", "bangumiToken", "authMode", "bangumiApiBaseUrl", "bangumiImageBaseUrl", "bangumiDataSyncEnabled", "bangumiDataOfflineEnabled", "bangumiDataSyncCron", "bangumiDataUrl"]
     # 需要做布尔转换的配置 key（getProviderConfig 时返回 true/false 布尔值）
     bool_config_keys = ["bangumiDataSyncEnabled", "bangumiDataOfflineEnabled"]
     config_schedules = [{
@@ -132,6 +132,7 @@ class BangumiMetadataSource(BaseMetadataSource):
     DEFAULT_API_BASE_URL = "https://api.bgm.tv"
     DEFAULT_IMAGE_BASE_URL = "https://lain.bgm.tv"
     config_links = {
+        "bangumiClientId": "https://bgm.tv/dev/app",
         "bangumiToken": "https://next.bgm.tv/demo/access-token",
     }
 
@@ -291,7 +292,7 @@ class BangumiMetadataSource(BaseMetadataSource):
         if self._config_loaded:
             return
         self._token = await self.config_service.get("bangumiToken")
-        # 旧配置没有模式时保留已填写的手动令牌，否则默认公共授权。
+        # 旧配置没有模式时保留已填写的手动令牌，否则默认 OAuth。
         self._auth_mode = await self.config_service.get("authMode", "") or ("token" if self._token else "oauth")
         self._config_loaded = True
 
@@ -830,10 +831,12 @@ class BangumiMetadataSource(BaseMetadataSource):
                 if self._token:
                     return {"code": "ok", "message": "Access Token 模式 (已配置)"}
                 return {"code": "unconfigured", "message": "请填写 Access Token"}
+            if not await self.config_service.get("bangumiClientId", "") or not await self.config_service.get("bangumiClientSecret", ""):
+                return {"code": "unconfigured", "message": "请配置 Bangumi App ID 和 App Secret"}
             count = await get_oauth_service().count_valid("bangumi")
             if count:
                 return {"code": "ok", "message": f"OAuth 模式 ({count} 个用户已授权)"}
-            return {"code": "warning", "message": "公共 OAuth 模式，请登录 Bangumi"}
+            return {"code": "warning", "message": "OAuth 模式，请登录 Bangumi"}
         except Exception as e:
             return {"code": "error", "message": f"配置检查失败: {e}"}
 

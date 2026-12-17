@@ -29,10 +29,11 @@ export const isOAuthCompleteMessage = (event, provider, popup) =>
  * @param {object} options
  * @param {string} options.provider 后端注册的平台名
  * @param {string} [options.callbackPath] 回调路径；需与平台后台登记的回调一致，默认通用路径
+ * @param {Function} [options.prepare] 弹窗创建后、授权前保存配置并返回完整回调地址
  * @returns {Promise<Window>} 已跳转的弹窗
  * @throws {Error} code 为 'popup-blocked' 或 'empty-url'，或接口原始错误
  */
-export async function openOAuthPopup({ provider, callbackPath = getOAuthCallbackPath(provider) }) {
+export async function openOAuthPopup({ provider, callbackPath = getOAuthCallbackPath(provider), prepare }) {
   const width = 600
   const height = 700
   const left = window.screen.width / 2 - width / 2
@@ -44,7 +45,9 @@ export async function openOAuthPopup({ provider, callbackPath = getOAuthCallback
   }
   const storageKey = getOAuthStateKey(provider)
   try {
-    const res = await getOAuthAuthorizeUrl(provider, { redirect_uri: `${window.location.origin}${callbackPath}` })
+    const redirect = prepare ? await prepare() : `${window.location.origin}${callbackPath}`
+    if (popup.closed) return popup
+    const res = await getOAuthAuthorizeUrl(provider, { redirect_uri: redirect })
     const data = res.data || res
     if (!data.url || !data.state) {
       throw Object.assign(new Error('empty authorize url'), { code: 'empty-url' })

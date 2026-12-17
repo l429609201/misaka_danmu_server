@@ -7,9 +7,10 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
-import { Spin, Result, Button } from 'antd'
+import { Avatar, Button, Spin, theme } from 'antd'
+import { CheckCircleFilled, CloseCircleFilled, UserOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
-import { exchangeOAuth } from '../../apis'
+import { exchangeOAuth, getOAuthStatus } from '../../apis'
 import { OAUTH_COMPLETE_MESSAGE, getOAuthStateKey } from '../../utils/oauth'
 
 /**
@@ -22,6 +23,10 @@ export default function OAuthCallback({ provider: fixedProvider }) {
   const provider = fixedProvider || params.provider
   const [status, setStatus] = useState('loading') // loading | success | error
   const [message, setMessage] = useState('')
+  const { token } = theme.useToken()
+  const [account, setAccount] = useState(null)
+  const [seconds, setSeconds] = useState(null)
+  const platform = provider === 'bangumi' ? 'Bangumi' : provider === 'trakt' ? 'Trakt' : provider
   const exchangeStarted = useRef(false)
 
   useEffect(() => {
@@ -62,11 +67,15 @@ export default function OAuthCallback({ provider: fixedProvider }) {
         const data = res.data
         if (data.success) {
           setStatus('success')
-          setMessage(data.message || t('oauthCallback.authSuccess'))
+          // 资料只用于展示，查询失败不能将已完成的授权改判为失败。
+          getOAuthStatus(provider).then(res => {
+            const info = res.data || res
+            if (info.isAuthenticated) setAccount(info)
+          }).catch(() => {})
           try {
-            if (window.opener) {
+            if (window.opener && !window.opener.closed) {
               window.opener.postMessage({ type: OAUTH_COMPLETE_MESSAGE, provider }, window.location.origin)
-              setTimeout(() => window.close(), 1500)
+              setSeconds(5)
             }
           } catch (e) {
             console.error('Failed to notify parent:', e)
@@ -82,49 +91,62 @@ export default function OAuthCallback({ provider: fixedProvider }) {
       })
   }, [])
 
-  const handleClose = () => {
-    window.close()
-  }
+  // 由回调窗口管理关闭时机，独立标签页不显示虚假的倒计时。
+  useEffect(() => {
+    if (seconds === null) return
+    if (seconds === 0) {
+      window.close()
+      setSeconds(null)
+      return
+    }
+    const timer = setTimeout(() => setSeconds(seconds - 1), 1000)
+    return () => clearTimeout(timer)
+  }, [seconds])
+
+  const busy = status === 'loading'
+  const success = status === 'success'
+  const accent = busy ? token.colorPrimary : success ? token.colorSuccess : token.colorError
+  const title = busy ? 'authorizing' : success ? 'successTitle' : 'failedTitle'
+  const name = account?.nickname || account?.providerUsername || account?.username || account?.bangumiUserId
+  const expires = account?.expiresAt && new Date(account.expiresAt)
 
   return (
-    <div style={{
-      display: 'flex',
-      justifyContent: 'center',
-      alignItems: 'center',
-      height: '100vh',
-      background: 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
-    }}>
-      <div style={{
-        background: 'white',
-        padding: '40px',
-        borderRadius: '10px',
-        boxShadow: '0 10px 40px rgba(0,0,0,0.1)',
-        textAlign: 'center',
-        minWidth: '320px',
-      }}>
-        {status === 'loading' && (
-          <div>
-            <Spin size="large" />
-            <p style={{ marginTop: 16, color: '#666' }}>{t('oauthCallback.authorizing')}</p>
+    <main className="min-h-screen flex items-center justify-center p-4" style={{ color: token.colorText }}>
+      <section className="login-panel w-full max-w-md min-w-0 rounded-2xl shadow-lg border p-5 sm:p-7"
+        style={{ borderColor: token.colorBorderSecondary, overflowWrap: 'anywhere' }}>
+        <header className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2 font-semibold"><img src="/images/logo.png" width="34" alt="" />Misaka</div>
+          <span className="text-xs font-medium rounded-full px-3 py-1" style={{ color: token.colorPrimaryText, background: token.colorPrimaryBg }}>{platform} · OAuth</span>
+        </header>
+        <div className="text-center py-7" role="status" aria-live="polite">
+          <div className="inline-flex items-center justify-center rounded-full w-16 h-16 text-4xl"
+            style={{ color: accent, background: busy ? token.colorPrimaryBg : success ? token.colorSuccessBg : token.colorErrorBg }}>
+            {busy ? <Spin size="large" /> : success ? <CheckCircleFilled /> : <CloseCircleFilled />}
+          </div>
+          <h1 className="mt-4 mb-2 text-xl font-bold">{t(`oauthCallback.${title}`)}</h1>
+          <div className="text-sm" style={{ color: token.colorTextSecondary }}>
+            {busy ? t('oauthCallback.wait') : success ? t('oauthCallback.connected', { platform }) : t('oauthCallback.retryHint')}
+          </div>
+        </div>
+        {success && name && (
+          <div className="flex items-center gap-3 rounded-xl p-4 mb-5" style={{ background: token.colorFillQuaternary }}>
+            <Avatar size={44} className="shrink-0" src={account.avatarUrl} icon={<UserOutlined />} />
+            <div className="min-w-0">
+              <div className="font-semibold">{name}</div>
+              <div className="text-xs mt-1" style={{ color: token.colorTextSecondary }}>
+                {account.bangumiUserId && <span className="mr-2">UID {account.bangumiUserId}</span>}
+                {expires && !Number.isNaN(expires.getTime()) && t('oauthCallback.expires', { date: expires.toLocaleDateString() })}
+              </div>
+            </div>
           </div>
         )}
-        {status === 'success' && (
-          <Result
-            status="success"
-            title={t('oauthCallback.successTitle')}
-            subTitle={message || t('oauthCallback.autoClose')}
-            extra={<Button onClick={handleClose}>{t('oauthCallback.closeWindow')}</Button>}
-          />
-        )}
-        {status === 'error' && (
-          <Result
-            status="error"
-            title={t('oauthCallback.failedTitle')}
-            subTitle={message}
-            extra={<Button onClick={handleClose}>{t('oauthCallback.closeWindow')}</Button>}
-          />
-        )}
-      </div>
-    </div>
+        {status === 'error' && <div className="rounded-xl p-3 text-sm mb-5" style={{ background: token.colorErrorBg, color: token.colorErrorText }}>
+          {typeof message === 'string' ? message : t('oauthCallback.requestFailed')}
+        </div>}
+        {!busy && <Button type="primary" block size="large" onClick={() => window.close()}>
+          {t('oauthCallback.closeWindow')}{seconds > 0 && ` (${seconds}s)`}
+        </Button>}
+      </section>
+    </main>
   )
 }

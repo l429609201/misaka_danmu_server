@@ -75,6 +75,9 @@ def get_default_configs(settings=None, ai_prompts=None):
         'tmdbApiBaseUrl': ('https://api.themoviedb.org', 'TMDB API 的基础域名。'),
         'tmdbImageBaseUrl': ('https://image.tmdb.org', 'TMDB 图片服务的基础 URL。'),
         'tvdbApiKey': ('', '用于访问 TheTVDB API 的密钥。'),
+        'bangumiClientId': ('', 'Bangumi OAuth App ID。'),
+        'bangumiClientSecret': ('', 'Bangumi OAuth App Secret。'),
+        'bangumiRedirectUri': ('', 'Bangumi 应用登记的完整回调地址，留空时由浏览器生成。'),
         # why: 以下两项此前仅在 metadata_sources/bangumi.py 的 config_keys 中声明，
         # 未在此注册，导致缺少默认值与描述，现补齐。
         'bangumiApiBaseUrl': ('https://api.bgm.tv', 'Bangumi API 的基础域名，可改为镜像地址。'),

@@ -514,7 +514,7 @@ class MetadataService:
 
         # 添加特殊逻辑：Bangumi 认证模式
         if providerName == "bangumi":
-            # 与实际请求保持一致：已有手动令牌沿用，否则默认公共授权。
+            # 与实际请求保持一致：已有手动令牌沿用，否则默认 OAuth。
             if not config_values.get("authMode"):
                 config_values["authMode"] = "token" if config_values.get("bangumiToken") else "oauth"
 
