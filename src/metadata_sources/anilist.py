@@ -111,7 +111,9 @@ class AniListMetadataSource(BaseMetadataSource):
         if proxy_mode != "http_socks":
             return None
         db = get_database_service()
-        setting = await db.metadata_source.get_metadata_source_setting_by_name(self.provider_name)
+        # 事务仅覆盖源设置查询，避免网络请求期间占用数据库连接。
+        async with db.transaction():
+            setting = await db.metadata_source.get_metadata_source_setting_by_name(self.provider_name)
         if setting and setting.get("useProxy"):
             return await self.config_service.get("proxyUrl", "") or None
         return None
