@@ -97,6 +97,8 @@ const api = {
       url: getURL(url).url,
       headers: { ...other.headers },
       params: data,
+      signal: other.signal,
+      timeout: other.timeout,
       onDownloadProgress: other.onDownloadProgress,
     })
   },

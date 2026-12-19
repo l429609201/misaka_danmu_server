@@ -37,10 +37,11 @@ import os
 import shutil
 import stat
 import tempfile
+from threading import RLock
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
-from typing import AsyncIterator, Awaitable, List, Optional, Set, TypeVar
+from typing import AsyncIterator, Awaitable, BinaryIO, List, Optional, Set, TypeVar
 
 from src.core.env import is_docker_environment as _is_docker_environment
 
@@ -180,6 +181,11 @@ class FileStorageService:
         return path.read_text(*args, **kwargs)
 
     @staticmethod
+    def resource_open_binary(path: Path) -> BinaryIO:
+        """向工作线程提供可寻址的只读流，由调用方用 with 关闭。"""
+        return path.open('rb')
+
+    @staticmethod
     def resource_read_bytes(path: Path) -> bytes:
         """读取二进制文件。"""
         return path.read_bytes()
@@ -233,9 +239,78 @@ class FileStorageService:
         path.rmdir()
 
     @staticmethod
+    def atomic_resource_copy(source: Path, target: Path) -> None:
+        """同目录换入新文件，避免截断进程正在映射的旧动态库。"""
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
     def resource_copy2(source: Path, target: Path) -> str:
         """复制文件并保留元数据。"""
         return shutil.copy2(source, target)
+
+    _publish_lock = RLock()
+
+    @classmethod
+    def publish_resources(cls, changes: dict[Path, Path | bytes | None]) -> None:
+        """按顺序发布资源；先准备全部新文件和旧快照，失败逆序补偿。None 表示移除。"""
+        with cls._publish_lock:
+            stages: dict[Path, Path] = {}
+            snapshots: dict[Path, Path | None] = {}
+            applied: list[Path] = []
+            retained: set[Path] = set()
+            try:
+                for target, source in changes.items():
+                    parent = target.parent
+                    if parent not in stages:
+                        parent.mkdir(parents=True, exist_ok=True)
+                        stages[parent] = Path(tempfile.mkdtemp(dir=parent, prefix='.publish-'))
+                    stage = stages[parent]
+                    if target.is_symlink() or (target.exists() and not target.is_file()):
+                        raise ValueError(f'部署目标不是普通文件：{target}')
+                    snapshots[target] = None
+                    if target.exists():
+                        previous = stage / ('old-' + target.name)
+                        try:
+                            os.link(target, previous)
+                        except OSError:
+                            shutil.copy2(target, previous)
+                        snapshots[target] = previous
+                    incoming = stage / ('new-' + target.name)
+                    if isinstance(source, bytes):
+                        incoming.write_bytes(source)
+                    elif source is not None:
+                        shutil.copy2(source, incoming)
+
+                for target, source in changes.items():
+                    if source is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        os.replace(stages[target.parent] / ('new-' + target.name), target)
+                    applied.append(target)
+            except BaseException as error:
+                for target in reversed(applied):
+                    try:
+                        previous = snapshots[target]
+                        if previous is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            os.replace(previous, target)
+                    except OSError:
+                        retained.add(stages[target.parent])
+                        logging.exception('恢复资源失败，保留快照：%s', stages[target.parent])
+                if retained:
+                    raise RuntimeError(f'资源更新失败且未完全恢复，快照：{retained}') from error
+                raise
+            finally:
+                for stage in stages.values():
+                    if stage not in retained:
+                        shutil.rmtree(stage, ignore_errors=True)
 
     @staticmethod
     def resource_rmtree(path: Path, *args: object, **kwargs: object) -> None:
@@ -1148,4 +1223,3 @@ def get_file_storage_service() -> FileStorageService:
     if _file_storage_service is None:
         _file_storage_service = FileStorageService()
     return _file_storage_service
-

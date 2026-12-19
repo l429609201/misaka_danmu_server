@@ -3,7 +3,6 @@
 """
 
 from src.services.ai_service import get_ai_service
-from src.services.service_container import get_database_service
 import json
 import logging
 import re
@@ -91,7 +90,7 @@ async def search_anime_flow(
 
     # ===== 指令处理 =====
     command_response = await handle_command(
-        search_term, token, db._session, config_service,
+        search_term, token, None, config_service,
         scraper_manager=scraper_manager,
         metadata_manager=metadata_manager,
         rate_limiter=rate_limiter,
@@ -109,7 +108,8 @@ async def search_anime_flow(
     episode_to_search = parsed_info.get("episode")
 
     # 首先搜索本地库（使用解析后的标题，而非原始搜索词）
-    db_results = await db.anime.search_animes_for_dandan(title_to_search)
+    async with db.transaction():
+        db_results = await db.anime.search_animes_for_dandan(title_to_search)
 
     # 如果指定了具体集数，需要检查该集数是否存在。
     should_trigger_fallback = False
@@ -137,22 +137,15 @@ async def search_anime_flow(
 
     if search_fallback_enabled and not should_trigger_fallback and db_results and episode_to_search is not None:
         # 仅在后备搜索开启时，才因指定集数缺失而触发在线搜索。
-        episode_exists = False
-        for anime_result in db_results:
-            anime_id = anime_result['animeId']
-            # #460 同源问题：原调用按"分集标题包含作品名"匹配，几乎恒为空，
-            # 导致库内已有该集也会误触发后备搜索；改为按作品+集数+季度精确判断
+        async with db.transaction():
             episodes = await db.episode.search_episodes_by_anime_title(
                 anime_title=title_to_search,
                 episode_number=episode_to_search,
                 season_number=season_to_search,
-                anime_id=anime_id,
+                candidate_ids=[item['animeId'] for item in db_results], first_only=True,
             )
-            if episodes:
-                episode_exists = True
-                break
 
-        if not episode_exists:
+        if not episodes:
             logger.info(f"本地库中找到番剧但不存在指定集数 E{episode_to_search:02d}，将触发后备搜索")
             should_trigger_fallback = True
 
@@ -164,7 +157,8 @@ async def search_anime_flow(
     if search_fallback_enabled and (not db_results or should_trigger_fallback):
         # 检查Token是否被允许使用后备搜索功能
         if not await _check_fallback_token_permission(token, db, config_service):
-            return DandanSearchAnimeResponse(animes=[])
+            # 禁用在线后备不影响已有库内结果。
+            return DandanSearchAnimeResponse(animes=format_db_results(db_results))
 
         # 使用解析后的标题进行后备搜索，但保留原始搜索词用于缓存键
         search_title_for_fallback = _build_fallback_search_title(
@@ -175,7 +169,7 @@ async def search_anime_flow(
         ai_service = get_ai_service()
 
         fallback_response = await handle_fallback_search(
-            search_title_for_fallback, token, db._session, scraper_manager,
+            search_title_for_fallback, token, None, scraper_manager,
             metadata_manager, config_service, rate_limiter, title_recognition_manager,
             task_manager, ai_service
         )
@@ -216,29 +210,18 @@ async def _check_fallback_token_permission(
     """
     try:
         # 获取当前token的信息
-        current_token_obj = await db.api_token.get_by_token_str(token)
-
-        if current_token_obj:
-            # 获取允许的token列表
-            allowed_tokens_str = await config_service.get("matchFallbackTokens", "[]")
-            allowed_token_ids = json.loads(allowed_tokens_str)
-
-            # 如果配置了允许的token列表且当前token不在列表中，跳过后备搜索
-            if allowed_token_ids and current_token_obj.id not in allowed_token_ids:
-                logger.info(
-                    f"Token '{current_token_obj.name}' (ID: {current_token_obj.id}) "
-                    f"未被授权使用后备搜索功能，跳过后备搜索。"
-                )
+        async with db.transaction():
+            current_token_obj = await db.api_token.get_by_token_str(token)
+            if current_token_obj is None:
                 return False
-            else:
-                logger.info(
-                    f"Token '{current_token_obj.name}' (ID: {current_token_obj.id}) "
-                    f"已被授权使用后备搜索功能。"
-                )
-    except (json.JSONDecodeError, Exception) as e:
-        logger.warning(f"检查后备搜索Token授权时发生错误: {e}，继续执行后备搜索")
+            token_id = current_token_obj.id
 
-    return True
+        # 事务内只取快照；配置异常不能扩大后备搜索权限。
+        allowed = json.loads(await config_service.get('matchFallbackTokens', '[]'))
+        return isinstance(allowed, list) and (not allowed or token_id in allowed)
+    except Exception as exc:
+        logger.warning('后备搜索授权检查失败，仅返回库内结果：%s', type(exc).__name__)
+        return False
 
 
 def _build_fallback_search_title(
@@ -297,7 +280,7 @@ async def _merge_parallel_search_results(
     search_key = f"search_{hash(search_title_for_fallback + token)}"
     bangumi_mapping = {}
     try:
-        cached_data = await get_db_cache(db._session, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
+        cached_data = await get_db_cache(None, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
         if cached_data and isinstance(cached_data, dict):
             bangumi_mapping = cached_data.get("bangumi_mapping", {})
     except Exception as e:
@@ -311,30 +294,23 @@ async def _merge_parallel_search_results(
     except Exception:
         pass
 
+    # 一次查询所有精确来源，避免在线结果越多，占用连接越久。
+    pairs = {}
+    for item in fallback_response.animes:
+        mapping = bangumi_mapping.get(item.bangumiId) or {}
+        if mapping.get('provider') and mapping.get('media_id') is not None:
+            pairs[item.bangumiId] = (mapping['provider'], str(mapping['media_id']))
+    indices = {}
+    if pairs:
+        try:
+            async with db.transaction():
+                indices = await db.episode.get_episode_indices_by_source_media_ids_batch(list(pairs.values()))
+        except Exception as exc:
+            logger.warning('批量读取库内集号失败，保留原始搜索结果：%s', exc)
+
     labeled_fallback = []
     for a in fallback_response.animes:
-        # 通过 bangumi_mapping 精确获取该结果的 provider 和 media_id
-        mapping = bangumi_mapping.get(a.bangumiId)
-        provider = None
-        media_id = None
-        if mapping:
-            provider = mapping.get("provider")
-            media_id = mapping.get("media_id")
-        else:
-            # 降级：从 animeTitle 中正则提取 provider
-            m = re.search(r'（来源：(\S+?)[\s）]', a.animeTitle)
-            if m:
-                provider = m.group(1)
-
-        # 用精确的 provider+mediaId 查库内已有集数
-        library_eps = []
-        if provider and media_id:
-            try:
-                library_eps = await db.episode.get_episode_indices_by_source_media_id(
-                    provider, media_id
-                )
-            except Exception:
-                library_eps = []
+        library_eps = indices.get(pairs.get(a.bangumiId), [])
 
         source_total = a.episodeCount or 0
 
@@ -370,7 +346,6 @@ async def _merge_parallel_search_results(
 
     # 补充自定义源条目：从 db_results 中找到有 custom 源的 anime，追加到最后
     if db_results:
-        db = get_database_service()
         async with db.transaction():
             custom_anime_ids = await db.anime.get_ids_with_custom_source(
                 [res['animeId'] for res in db_results]

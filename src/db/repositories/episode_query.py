@@ -421,6 +421,9 @@ class EpisodeQueryRepository:
         episode_number: Optional[int] = None,
         season_number: Optional[int] = None,
         anime_id: Optional[int] = None,
+        *,
+        candidate_ids: Optional[List[int]] = None,
+        first_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         按作品标题（含别名）、可选集数/季度检索库内分集，供弹弹 /search/episodes 使用。
@@ -470,6 +473,10 @@ class EpisodeQueryRepository:
         if anime_id is not None:
             stmt = stmt.where(Anime.id == anime_id)
 
+        # 作品搜索仅判定候选中是否有目标集，不逐作品取回全部匹配记录。
+        if candidate_ids is not None:
+            stmt = stmt.where(Anime.id.in_(candidate_ids))
+
         # 去掉空格并统一全角冒号后做包含匹配，兼容"进击的巨人：最终季"等写法
         normalized_like_title = f"%{clean_title.replace('：', ':').replace(' ', '')}%"
         stmt = stmt.where(or_(*[
@@ -479,7 +486,10 @@ class EpisodeQueryRepository:
                 AnimeAlias.aliasCn1, AnimeAlias.aliasCn2, AnimeAlias.aliasCn3,
             )
         ]))
-        stmt = stmt.order_by(func.length(Anime.title), Scraper.displayOrder, Episode.episodeIndex)
+        if first_only:
+            stmt = stmt.limit(1)
+        else:
+            stmt = stmt.order_by(func.length(Anime.title), Scraper.displayOrder, Episode.episodeIndex)
         result = await self._session.execute(stmt)
         return [dict(row) for row in result.mappings().all()]
 

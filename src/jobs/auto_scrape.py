@@ -409,8 +409,8 @@ class AutoScrapeJob(BaseJob):
         # 为元数据管理器调用创建一个虚拟用户对象
         user = User(id=0, username="scheduled_task")
 
-        # 【性能优化】AI初始化预热：如果AI已启用，提前开始初始化（不阻塞）
-        ai_matcher_warmup_task = None
+        # 仅缺少 TMDB ID 的作品需要匹配器，空任务和全跳过任务不启动后台预热。
+        initialize_matcher = False
         ai_matcher = None
         ai_available = False
         ai_match_enabled = False
@@ -437,10 +437,7 @@ class AutoScrapeJob(BaseJob):
                         "aiAliasValidationPrompt": (DEFAULT_AI_ALIAS_VALIDATION_PROMPT, "AI别名验证提示词")
                     })
 
-            # 配置提交后再预热，避免后台协程继承即将关闭的事务上下文。
-            if ai_available and (ai_match_enabled or ai_recognition_enabled or ai_alias_correction_enabled):
-                ai_matcher_warmup_task = asyncio.create_task(self.ai_service.get_matcher())
-                self.logger.debug("自动刮削 AI匹配器预热已启动（并行）")
+            initialize_matcher = ai_available and (ai_match_enabled or ai_recognition_enabled)
         except Exception as e:
             self.logger.warning(f"初始化AI matcher失败: {e}, 将使用传统搜索")
 
@@ -540,10 +537,13 @@ class AutoScrapeJob(BaseJob):
                         search_title = title
                         search_year = year
 
-                        # 【性能优化】第一次使用AI时，await预热task
-                        if ai_matcher_warmup_task and not ai_matcher:
-                            ai_matcher = await ai_matcher_warmup_task
-                            ai_matcher_warmup_task = None  # 清空task，避免重复await
+                        # 每轮最多初始化一次，失败时当前作品仍走普通搜索。
+                        if initialize_matcher:
+                            initialize_matcher = False
+                            try:
+                                ai_matcher = await self.ai_service.get_matcher()
+                            except Exception as exc:
+                                self.logger.debug("AI匹配器初始化异常: %s", exc)
                             if not ai_matcher:
                                 self.logger.warning("AI匹配器初始化失败,将使用传统搜索")
 

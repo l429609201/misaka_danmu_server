@@ -521,6 +521,16 @@
 }
 
 /* 标题栏头像：使用专门的 avatar 图，轻微放大填满圆形即可，避免过度裁切。 */
+.pet-picker-trigger {
+  border: 0; background: transparent; padding: 0; cursor: pointer; border-radius: 50%;
+}
+.pet-picker-trigger:hover { outline: 2px solid #6395ee; }
+.pet-choice, .pet-preview {
+  display: flex; align-items: center; gap: 14px; padding: 12px 0;
+  border-bottom: 1px solid rgba(128, 128, 128, .22);
+}
+.pet-preview { justify-content: center; flex-wrap: wrap; min-height: 158px; }
+.pet-choice > img { flex-shrink: 0; }
 .assistant-title-avatar img {
   object-fit: cover;
   object-position: center;

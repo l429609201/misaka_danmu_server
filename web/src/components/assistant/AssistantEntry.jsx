@@ -31,6 +31,7 @@ import { usePetDrag } from './pet/usePetDrag'
 const EDGE_SNAP = 60
 
 export function AssistantEntry({
+  pet,
   state = 'idle',
   onOpen,
   isMobile,
@@ -154,7 +155,10 @@ export function AssistantEntry({
     const timer = window.setTimeout(() => setWalkMotion(null), 560)
     return () => window.clearTimeout(timer)
   }, [walkMotion])
-  const walking = !!walkMotion
+  // 自定义角色绝不混入内置角色的步态或探头图。
+  const stage = pet?.mode === 'stage' ? pet.images : null
+  const walking = !!walkMotion && (!pet || !!stage?.walk)
+  const peek = hideClass === 'is-hide-left' ? 'peekLeft' : 'peekRight'
   const mirroredWalk = walkMotion && (
     (walkMotion.edge === 'is-hide-right' && walkMotion.direction === 'out') ||
     (walkMotion.edge === 'is-hide-left' && walkMotion.direction === 'in')
@@ -166,7 +170,7 @@ export function AssistantEntry({
         top: pos.y,
         right: 'auto',
         bottom: 'auto',
-        '--slide': `${slide}%`,
+        '--slide': `${pet ? 45 : slide}%`,
         '--tilt': `${tilt}deg`,
         '--peek-top': peekTop,
       }
@@ -218,20 +222,20 @@ export function AssistantEntry({
         </div>
       )}
       <div className="assistant-pet-dock-motion">
-        <PetStage state={dragging && state === 'idle' ? 'surprised' : state} size={size} floating />
+        <PetStage pet={pet} state={dragging && state === 'idle' ? 'surprised' : state} size={size} floating />
         {!walking && (hideClass === 'is-hide-left' || hideClass === 'is-hide-right') && (
           <img
             className="assistant-pet-peek"
-            src={hideClass === 'is-hide-left' ? peekLeft : peekRight}
+            src={pet ? stage?.[peek] || pet.images.idle : peek === 'peekLeft' ? peekLeft : peekRight}
             alt=""
             draggable={false}
-            style={{ width: size, height: Math.round(size * 617 / 512) }}
+            style={{ width: size, height: Math.round(size * 617 / 512), ...(pet && { left: 0, right: 0 }) }}
           />
         )}
         {walking && <span
           aria-hidden="true"
           className={`assistant-pet-walk-frames ${mirroredWalk ? 'is-mirrored' : ''}`}
-          style={{ width: size, height: Math.round(size * 617 / 512), backgroundImage: `url(${walkStrip})` }}
+          style={{ width: size, height: Math.round(size * 617 / 512), backgroundImage: `url(${stage?.walk || walkStrip})` }}
         />}
       </div>
     </div>

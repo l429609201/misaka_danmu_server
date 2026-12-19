@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zlib
+from contextvars import ContextVar
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from dataclasses import dataclass
@@ -58,6 +59,7 @@ from src.services.service_container import get_database_service, get_rate_limite
 from src.services.cache_service import get_cache_service
 from src.services.config_service import ConfigService
 from src.utils.danmaku.p_fields import normalize_p_attr
+from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
 from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
 from src.utils.parsing.episode_filter import COMMON_EPISODE_BLACKLIST_REGEX
@@ -93,6 +95,10 @@ __all__ = [
 ]
 
 
+# 只在本次源调用和它派生的 HTTP 请求里覆盖默认超时。
+search_timeout: ContextVar[tuple[int, float] | None] = ContextVar('search_timeout', default=None)
+
+
 class BaseScraper(ABC):
     """
     所有搜索源的抽象基类。
@@ -105,6 +111,27 @@ class BaseScraper(ABC):
     """
 
     scraper_api_version = SCRAPER_API_VERSION
+
+    @property
+    def _search_timeout(self) -> float:
+        active = search_timeout.get()
+        return active[1] if active and active[0] == id(self) else self._default_search_timeout
+
+    @_search_timeout.setter
+    def _search_timeout(self, value: float) -> None:
+        self._default_search_timeout = value
+
+    @property
+    def logger(self) -> logging.Logger:
+        """当前搜索及其子请求使用独立日志，其他操作沿用源日志。"""
+        active = search_logger.get()
+        if active and active[0] == id(self) and active[1].handlers:
+            return active[1]
+        return self._logger
+
+    @logger.setter
+    def logger(self, value: logging.Logger) -> None:
+        self._logger = value
 
     def __init__(self, config_service: ConfigService, transport_manager: TransportManager):
         self.config_service = config_service

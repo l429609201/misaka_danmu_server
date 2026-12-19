@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type
@@ -70,6 +71,24 @@ def _version_satisfies(current: str, minimum: str) -> bool:
 
 
 class ScraperManager:
+    @property
+    def last_search_timing(self) -> List[Tuple[str, float, int]]:
+        """只读取当前请求的计时，避免并发搜索相互覆盖。"""
+        return self._search_timing.get([])
+
+    @last_search_timing.setter
+    def last_search_timing(self, value: List[Tuple[str, float, int]]) -> None:
+        self._search_timing.set(value)
+
+    @property
+    def last_search_errors(self) -> List[str]:
+        """控制接口只返回本次搜索的异常。"""
+        return self._search_errors.get([])
+
+    @last_search_errors.setter
+    def last_search_errors(self, value: List[str]) -> None:
+        self._search_errors.set(value)
+
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
@@ -91,9 +110,8 @@ class ScraperManager:
         self._session_factory = session_factory
         self._domain_map: Dict[str, str] = {}
         self._search_locks: set[str] = set()
-        # 存储最后一次 search_all 的单源耗时信息: [(provider_name, duration_ms, result_count), ...]
-        self.last_search_timing: List[Tuple[str, float, int]] = []
-        self.last_search_errors: List[str] = []
+        self._search_timing: ContextVar[List[Tuple[str, float, int]]] = ContextVar('search_timing')
+        self._search_errors: ContextVar[List[str]] = ContextVar('search_errors')
         self._webhook_search_locks: set[str] = set()  # Webhook 搜索锁（基于 animeTitle-season）
         self._lock = asyncio.Lock()
         self.config_service = config_service
@@ -847,5 +865,4 @@ class ScraperManager:
             return self.get_scraper(provider_name) if provider_name else None
         except Exception:
             return None
-
 

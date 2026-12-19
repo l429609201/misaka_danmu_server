@@ -457,9 +457,13 @@ async def execute_fallback_search_task(
             timer, shared_cache_key_out
         )
 
-    except Exception:
+    finally:
+        # 预处理失败、无候选或调用方取消时，核心流程不一定等待了预热。
+        if ai_matcher_warmup_task is not None:
+            if not ai_matcher_warmup_task.done():
+                ai_matcher_warmup_task.cancel()
+            await asyncio.gather(ai_matcher_warmup_task, return_exceptions=True)
         timer.finish()
-        raise
 
 
 async def _execute_fallback_search_core(
@@ -747,7 +751,6 @@ async def _convert_and_cache_results(
 
     timer.step_end(details=f"{len(search_results)}个结果")
     await progress_callback(100, "搜索完成")
-    timer.finish()
 
 
 async def fallback_search_by_title(

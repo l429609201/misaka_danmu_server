@@ -11,14 +11,13 @@ import json
 import logging
 import re
 import sys
-import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from src.services.file_storage_service import get_file_storage_service
+from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
 
 from src._version import APP_VERSION
 from src.workflows.scraper_resources.resources import (
@@ -31,14 +30,15 @@ from src.workflows.scraper_resources.resources import (
     _get_scrapers_dir,
     _is_docker_environment,
     apply_deferred_overlay,
-    backup_scrapers,
     get_platform_info,
     get_platform_key,
     parse_gitee_url,
     parse_github_url,
-    restore_scrapers,
 )
 from src.services.cache_service import get_cache_service
+from src.services.service_container import get_task_manager
+from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
+from src.workflows.scraper_resources.state import _download_lock
 # why：src.services 顶层的 TaskStatus 是主任务管理器的中文枚举（失败/已完成/运行中，且无 CANCELLED），
 #      下载任务用的是 download_task_manager 里的英文枚举（failed/completed/cancelled）。
 #      从顶层导入会写入中文状态，导致 SSE 终态判断（比对英文值）永不命中而无限推送 progress。
@@ -127,6 +127,7 @@ class ScraperDownloadExecutor:
                 "task_id": self.task.task_id,
                 "status": status,
                 "need_restart": need_restart,
+                "manual_restart": self.task.manual_restart,
                 "downloaded_count": len(self.task.progress.downloaded),
                 "skipped_count": len(self.task.progress.skipped),
                 "failed_count": len(self.task.progress.failed),
@@ -300,14 +301,18 @@ class ScraperDownloadExecutor:
         except Exception as e:
             logger.warning(f"清理临时目录失败: {e}")
 
-    async def execute(self):
+    async def execute(self) -> None:
         """执行下载任务"""
+        if self.task.is_cancelled():
+            raise asyncio.CancelledError
+        self.task._asyncio_task = asyncio.current_task()
         self.task.status = TaskStatus.RUNNING
         self.task.started_at = datetime.now()
         self._task_manager.set_current_task(self.task.task_id)
 
         try:
-            await self._do_download()
+            async with _download_lock:
+                await self._do_download()
         except asyncio.CancelledError:
             self._log("任务被取消", "warning")
             self.task.status = TaskStatus.CANCELLED
@@ -318,7 +323,9 @@ class ScraperDownloadExecutor:
             self.task.error_message = str(e)
         finally:
             self.task.completed_at = datetime.now()
-            self._task_manager.clear_current_task()
+            self.task._asyncio_task = None
+            if self._task_manager.current_task is self.task:
+                self._task_manager.clear_current_task()
 
     async def _do_download(self):
         """执行实际的下载逻辑"""
@@ -416,7 +423,7 @@ class ScraperDownloadExecutor:
         #      下载整包+备份耗时可达数分钟，若版本不满足应在任何磁盘写入之前快速报错。
         #      与 _do_incremental_download 中第一步就校验 min_server_version 的做法对齐。
         # 额外用途：全量包（tar.gz）本身不内置 package.json，把这里拉到的内容保存为
-        # remote_pre_pkg，后续传给 _persist_new_version_to_backup 作兜底，确保生成的
+        # remote_pre_pkg，后续传给 _prepare_release_manifest 作兜底，确保生成的
         # scraper_manifest.json 即使在包内缺文件时也能正确写入版本信息，避免循环重启。
         self._log("正在预检弹幕源包服务器版本要求...")
         remote_pre_pkg = None  # 保存网络拉取的 package.json，供后续兜底
@@ -450,133 +457,77 @@ class ScraperDownloadExecutor:
         scrapers_dir = _get_scrapers_dir()
         self._log("正在下载压缩包...")
 
-        success = await _download_and_extract_release(
-            asset_info=asset_info,
-            scrapers_dir=scrapers_dir,
-            headers=headers,
-            proxy=proxy_to_use,
-            progress_callback=self._log_async,
-            # 只解压到临时目录 + 持久化到 backup，不覆盖运行中的 .so。
-            # why: 对齐逐文件更新路径的做法——覆盖 .so 之后进程随时可能 segfault，
-            # 必须等版本信息写完、SSE 终态发完，才在紧邻重启处执行覆盖。
-            defer_overlay=True,
-            # 预检阶段拉到的远端 package.json，作为生成权威文件时的兜底数据源。
-            # why: 全量包内只有 versions.json（无 resources/多平台哈希），缺 package.json
-            # 时各源的完整信息无从补齐，需要用远端内容填补。
-            remote_package_json=remote_pre_pkg,
-        )
-
-        if not success:
-            # 下载失败，直接返回（此时还未备份，无需还原）
-            self._log("全量替换失败", "error")
-            raise ValueError("全量替换失败")
-
-        # 下载成功（新版已解压到临时目录并持久化到 backup，运行目录尚未被覆盖）
         pending_dir = _get_deferred_overlay_dir(scrapers_dir)
+        try:
+            success = await _download_and_extract_release(
+                asset_info=asset_info,
+                scrapers_dir=scrapers_dir,
+                headers=headers,
+                proxy=proxy_to_use,
+                progress_callback=self._log_async,
+                # 仅暂存，最终版本判断通过后再发布。
+                defer_overlay=True,
+                # 预检阶段拉到的远端 package.json，作为生成权威文件时的兜底数据源。
+                # why: 全量包内只有 versions.json（无 resources/多平台哈希），缺 package.json
+                # 时各源的完整信息无从补齐，需要用远端内容填补。
+                remote_package_json=remote_pre_pkg,
+            )
 
-        # 从权威文件读取最低服务器版本要求
-        # why：原先此处调用 _update_versions_json 重新生成 package.json / versions.json 并
-        # 同步进备份目录，但 _persist_new_version_to_backup 早已生成 manifest 并删掉这两个
-        # legacy 文件。该后置步骤会（1）把 legacy 文件重新造回备份目录，推翻清理；
-        # （2）因 package.json 已被删而走远端兜底，写入远端最新版本号——与本次实际部署的
-        # .so 版本不一致，造成"备份里 manifest 版本号与二进制对不上"。
-        # 权威文件已在持久化阶段完成全部数据整合，这里只读取，不再写任何文件。
-        pending_manifest = await asyncio.to_thread(
-            ScraperVersionManager.load_manifest, pending_dir
-        )
-        full_replace_min_ver = (pending_manifest or {}).get("min_server_version")
+            if not success:
+                # 下载失败，直接返回（此时还未备份，无需还原）
+                self._log("全量替换失败", "error")
+                raise ValueError("全量替换失败")
 
-        # 全量替换后检查：解压出的弹幕源包是否要求更高的服务器版本
-        if full_replace_min_ver:
-            if not _version_satisfies(APP_VERSION, full_replace_min_ver):
-                msg = (
-                    f"远程弹幕源包要求服务器版本 >= {full_replace_min_ver}，"
-                    f"当前版本 {APP_VERSION}，已取消本次更新"
+            # 此时只完成暂存与兼容性校验，跳过更新不会改变备份。
+            # 最终版本验证：解压后的文件是否与本地不同
+            # why: 用户可能下载了相同版本的压缩包，在这里做最后检查，避免不必要的部署和重启
+            if remote_pre_pkg:
+
+                remote_branch = self.task.branch
+
+                # 传入待部署包自身的 manifest，使版本号相同时仍能按逐源哈希发现内容差异。
+                # why：测试通道包版本号固定不变，仅比版本号会把有实际变更的包判为"已是最新"。
+                pending_manifest = await asyncio.to_thread(ScraperVersionManager.load_manifest, pending_dir)
+                remote_version = ScraperVersionManager.get_version_from_manifest(pending_manifest)
+                should_update, reason = VersionComparator.should_update(
+                    local_dir=scrapers_dir,
+                    remote_version=remote_version,
+                    remote_branch=remote_branch,
+                    remote_manifest=pending_manifest,
                 )
-                self._log(f"⚠️ {msg}", "warning")
-                # 运行目录的 .so 还没被覆盖，只需丢弃临时目录并还原备份中的版本信息
-                await asyncio.to_thread(get_file_storage_service().resource_rmtree, pending_dir, True)
-                await restore_scrapers(self.current_user, self.scraper_manager)
-                self._log("已还原备份，请先升级服务器版本")
-                raise ValueError(msg)
 
-        # 清除版本缓存，让前端能获取到最新版本号
+                if not should_update:
+                    self._log(f"✓ 最终版本验证: {reason}，跳过部署")
+
+                    # 清除版本缓存
+                    self._clear_version_cache()
+
+                    # why: 版本相同不需要还原备份（备份的就是当前版本），直接标记完成即可
+                    # 避免触发无意义的文件复制和容器重启
+                    self.task.status = TaskStatus.COMPLETED
+                    self.task.need_restart = False
+                    self.task.success_message = f"当前弹幕源版本与所选加载版本（{remote_version}）相同，无需重载"
+                    return
+
+            # 判断是否是首次下载（本地没有任何弹幕源）
+            existing_scrapers = set(self.scraper_manager.scrapers.keys())
+            is_first_download = len(existing_scrapers) == 0
+
+            # 先原子换入并确认复制成功，再允许任一分支发布完成事件。
+            if self.task.is_cancelled():
+                raise asyncio.CancelledError
+            self._log("正在应用新版文件...")
+            overlay_count = await wait_for_settlement(asyncio.to_thread(apply_deferred_overlay, scrapers_dir))
+        finally:
+            # 跳过、异常及取消也释放本轮暂存文件。
+            await wait_for_settlement(asyncio.to_thread(get_file_storage_service().resource_rmtree, pending_dir, True))
+        if not overlay_count:
+            raise RuntimeError("没有可应用的弹幕源文件")
         self._clear_version_cache()
-
-        # 注：新版本已由解压流程持久化到 backup 目录，无需再次 backup_scrapers
-
-        # .so 版本兼容性预检（首次/非首次均需校验）
-        # why：package.json 的 min_fetchable_version / min_server_version 是全局字段，
-        #      而每个 .so 的类属性 min_server_version 才是真正的细粒度约束，两者可以不一致。
-        #      必须在覆盖运行目录（或重启）之前做后置校验，否则部署后重启才报错，
-        #      整次更新白费且弹幕源全部跳过。
-        self._log("正在校验临时目录中弹幕源的服务器版本要求...")
-        compat_errors = await self._check_scraper_compat_in_dir(pending_dir)
-        if compat_errors:
-            detail = "、".join(f"{n}(要求 >= {v})" for n, v in compat_errors.items())
-            msg = (
-                f"弹幕源版本不兼容，当前服务器 {APP_VERSION} 不满足：{detail}，"
-                "已取消部署，请先升级服务器"
-            )
-            self._log(f"⚠️ {msg}", "warning")
-            await asyncio.to_thread(get_file_storage_service().resource_rmtree, pending_dir, True)
-            await restore_scrapers(self.current_user, self.scraper_manager)
-            self._log("已还原备份")
-            raise ValueError(msg)
-
-        # 校验通过后才设进度为完成，避免校验失败时前端进度条误显示绿色满格
-        self.task.progress.current = 1
-        self.task.progress.total = 1
-        self.task.progress.downloaded.append("full_replace")
-        self._log("全量替换完成")
-
-        # 最终版本验证：解压后的文件是否与本地不同
-        # why: 用户可能下载了相同版本的压缩包，在这里做最后检查，避免不必要的部署和重启
-        if remote_pre_pkg:
-
-            remote_version = remote_pre_pkg.get("version", "unknown")
-            remote_branch = self.task.branch if hasattr(self.task, 'branch') else None
-
-            # 传入待部署包自身的 manifest，使版本号相同时仍能按逐源哈希发现内容差异。
-            # why：测试通道包版本号固定不变，仅比版本号会把有实际变更的包判为"已是最新"。
-            pending_manifest = ScraperVersionManager.load_manifest(pending_dir) or remote_pre_pkg
-            should_update, reason = VersionComparator.should_update(
-                local_dir=scrapers_dir,
-                remote_version=remote_version,
-                remote_branch=remote_branch,
-                remote_manifest=pending_manifest,
-            )
-
-            if not should_update:
-                self._log(f"✓ 最终版本验证: {reason}，跳过部署")
-                # 清理临时目录
-                await asyncio.to_thread(get_file_storage_service().resource_rmtree, pending_dir, True)
-                self._log("✓ 已清理临时目录")
-
-                # 清除版本缓存
-                self._clear_version_cache()
-
-                # why: 版本相同不需要还原备份（备份的就是当前版本），直接标记完成即可
-                # 避免触发无意义的文件复制和容器重启
-                self.task.status = TaskStatus.COMPLETED
-                self.task.need_restart = False
-                self.task.success_message = f"当前弹幕源版本与所选加载版本（{remote_version}）相同，无需重载"
-                return
-
-        # 版本不同，需要部署
-        # 注意：全量替换模式下，_download_and_extract_release 内部的 _persist_new_version_to_backup
-        # 已经将新版本写入备份目录，此处不再备份旧版本（否则会覆盖新版本的 manifest）
-        # 旧版本的 .so 文件会在覆盖时自然被替换，不需要单独备份
-
-        # 判断是否是首次下载（本地没有任何弹幕源）
-        existing_scrapers = set(self.scraper_manager.scrapers.keys())
-        is_first_download = len(existing_scrapers) == 0
-
+        self.task.progress.current = self.task.progress.total = 1
+        self.task.progress.downloaded.append('full_replace')
+        self._log(f"✓ 已应用 {overlay_count} 个文件")
         if is_first_download:
-            # 版本兼容，正式应用覆盖并热加载
-            self._log("检测到首次下载弹幕源，正在应用更新...")
-            overlay_count = await asyncio.to_thread(apply_deferred_overlay, scrapers_dir)
-            self._log(f"✓ 已应用 {overlay_count} 个文件")
             logger.info(f"用户 '{self.current_user.username}' 首次通过全量替换模式下载了弹幕源，正在热加载")
             # why：传 skip_backup_restore=True，避免 apply_deferred_overlay 将
             #      临时目录中没有 updated_at 的 versions.json 覆盖运行目录后，
@@ -635,26 +586,6 @@ class ScraperDownloadExecutor:
 
                 fallback_name = await self.config_service.get("containerName", "misaka_danmu_server")
 
-                # ========== 最后一步：覆盖运行目录里正在被加载的 .so，然后立即重启 ==========
-                # why: 覆盖后进程内存中是旧模块而磁盘已是新二进制，此后任何延迟 import 或
-                # 未加载符号的访问都可能 segfault（旧实现就是在覆盖后继续执行
-                # _update_versions_json / backup_scrapers 而崩溃，导致 SSE 心跳永久消失、
-                # 前端一直卡在中间状态）。这里对齐逐文件更新路径：SSE 终态消息已发送完毕，
-                # 覆盖完只做重启，中间不执行任何业务代码。
-                logger.info(f"[任务 {self.task.task_id}] 正在应用新版 .so 到运行目录...")
-                for handler in logging.getLogger().handlers:
-                    handler.flush()
-                try:
-                    overlay_count = apply_deferred_overlay(scrapers_dir)
-                    logger.info(f"[任务 {self.task.task_id}] 已应用 {overlay_count} 个文件，立即重启")
-                except Exception as overlay_err:
-                    # 覆盖失败不影响重启：backup 目录已是新版，重启后会从备份恢复
-                    logger.error(f"[任务 {self.task.task_id}] 应用新版文件失败: {overlay_err}")
-                for handler in logging.getLogger().handlers:
-                    handler.flush()
-                sys.stdout.flush()
-                sys.stderr.flush()
-
                 # 在重启前再次刷新所有日志
                 logger.info(f"[任务 {self.task.task_id}] 正在发送容器重启指令...")
                 for handler in logging.getLogger().handlers:
@@ -679,24 +610,18 @@ class ScraperDownloadExecutor:
                     self._log("⚠️ 请手动重启容器以加载新的弹幕源")
                     # 清除重启标记
                     self.task.restart_pending = False
+                    self.task.manual_restart = True
+                    await self._persist_task_status("completed", need_restart=True)
 
                 # 任务状态已在上面设置，直接返回
                 return
             else:
                 # 非首次下载且没有 Docker socket：应用更新后提示手动重启，不执行热加载
-                # 覆盖放在最后并紧跟返回，覆盖后不再执行业务代码（见上方 segfault 说明）
+                # 覆盖成功后再发布终态，避免 SSE 提前报成功。
                 self._log("⚠️ 未检测到 Docker 套接字，无法自动重启容器")
+                self.task.need_restart = self.task.manual_restart = True
                 self.task.status = TaskStatus.COMPLETED
                 await self._persist_task_status("completed", need_restart=True)
-                self._log("正在应用新版文件...")
-                self.task.need_restart = True
-                # 等 SSE 把上面的消息推送出去，再执行危险的覆盖操作
-                await asyncio.sleep(1.5)
-                try:
-                    overlay_count = apply_deferred_overlay(scrapers_dir)
-                    logger.info(f"已应用 {overlay_count} 个文件（等待手动重启生效）")
-                except Exception as overlay_err:
-                    logger.error(f"应用新版文件失败: {overlay_err}")
                 logger.info(f"用户 '{self.current_user.username}' 通过全量替换模式更新了弹幕源，需要手动重启容器")
                 logger.warning("⚠️ 请手动重启容器以加载新的弹幕源（.so 文件需要重启才能生效）")
                 self.task.restart_pending = True
@@ -730,7 +655,7 @@ class ScraperDownloadExecutor:
                 raise ValueError(msg)
 
         # 获取资源列表
-        resources = package_data.get('resources', {})
+        resources = package_data.get('resources') or package_data.get('sources') or {}
         if not resources:
             raise ValueError("资源包中未找到弹幕源文件")
 
@@ -749,9 +674,13 @@ class ScraperDownloadExecutor:
 
         self.task.progress.total = need_download_count
         self.task.progress.skipped = to_skip
+        self.task.progress.unsupported = unsupported
+        self.task.progress.filenames = {item[0]: item[3] for item in to_download}
 
         # 如果没有需要下载的文件
         if need_download_count == 0:
+            if not to_skip:
+                raise ValueError('资源包没有适用于当前平台的弹幕源')
             self._log("所有弹幕源都是最新的，无需下载")
             self.task.need_restart = False
             self.task.status = TaskStatus.COMPLETED
@@ -799,6 +728,9 @@ class ScraperDownloadExecutor:
                     failed_downloads.append(scraper_name)
                     self.task.progress.failed.append(scraper_name)
 
+            # 即使在最后一次下载期间取消，也不能把残缺的包送入部署。
+            if self.task.is_cancelled():
+                raise asyncio.CancelledError
             download_count = len(self.task.progress.downloaded)
             self._log(f"下载完成: 成功 {download_count}/{need_download_count} 个，跳过 {skip_count} 个，失败 {len(failed_downloads)} 个")
 
@@ -867,11 +799,6 @@ class ScraperDownloadExecutor:
                 self.task.success_message = f"当前弹幕源版本与所选加载版本（{remote_version}）相同，无需重载"
                 return
 
-            # 版本不同，需要部署，先备份当前版本
-            self._log("正在备份当前弹幕源...")
-            await backup_scrapers(self.current_user)
-            self._log("备份完成")
-
             # 判断是否是首次下载（本地没有任何弹幕源）
             existing_scrapers = set(self.scraper_manager.scrapers.keys())
             is_first_download = len(existing_scrapers) == 0
@@ -896,36 +823,19 @@ class ScraperDownloadExecutor:
                     "已取消部署，请先升级服务器"
                 )
                 self._log(f"⚠️ {msg}", "warning")
-                await restore_scrapers(self.current_user, self.scraper_manager)
-                self._log("已还原备份")
                 raise ValueError(msg)
 
+            if self.task.is_cancelled():
+                raise asyncio.CancelledError
+            # 文件和权威清单共同提交，取消时须等工作线程结束再回收临时目录。
+            await wait_for_settlement(asyncio.to_thread(
+                ScraperVersionManager.publish_incremental, temp_dir, scrapers_dir, BACKUP_DIR, package_data,
+                first=is_first_download, branch=remote_branch or 'main',
+            ))
+            deploy_count = download_count
+            self._clear_version_cache()
+            self._log(f"✓ 已部署 {deploy_count} 个更新，复用 {skip_count} 个源")
             if is_first_download:
-                # 首次下载（本地没有弹幕源）：部署到 scrapers 和 backup 目录，然后热加载
-                self._log("正在部署下载的文件...")
-                deployed, deploy_failed = await self._deploy_downloaded_files(
-                    temp_dir, scrapers_dir, BACKUP_DIR,
-                    self.task.progress.downloaded, hashes_data
-                )
-
-                if deploy_failed:
-                    self._log(f"部署失败: {', '.join(deploy_failed)}", "error")
-                    self._log("正在还原备份...")
-                    await restore_scrapers(self.current_user, self.scraper_manager)
-                    self._log("已还原备份")
-                    self.task.status = TaskStatus.FAILED
-                    self.task.error_message = f"部署失败: {', '.join(deploy_failed)}"
-                    return
-
-                deploy_count = len(deployed)
-                self._log(f"✓ 成功部署 {deploy_count} 个弹幕源")
-
-                # 更新版本信息
-                await self._update_version_files(scrapers_dir, BACKUP_DIR, package_data, versions_data, hashes_data, platform_info)
-
-                # 清除版本缓存
-                self._clear_version_cache()
-
                 # 执行热加载
                 self._log("检测到首次下载弹幕源，正在热加载...")
                 logger.info(f"用户 '{self.current_user.username}' 首次下载了 {deploy_count} 个弹幕源，正在热加载")
@@ -970,29 +880,6 @@ class ScraperDownloadExecutor:
                 logger.info(f"[任务 {self.task.task_id}] SSE done 消息应该已发送")
 
             else:
-                # 非首次下载（已有弹幕源）：只部署到 backup 目录，然后重启容器
-                # 这样可以避免在运行时替换 .so 文件导致的冲突
-                self._log("检测到已有弹幕源，只部署到备份目录...")
-                deployed, deploy_failed = await self._deploy_to_backup_only(
-                    temp_dir, BACKUP_DIR,
-                    self.task.progress.downloaded, hashes_data
-                )
-
-                if deploy_failed:
-                    self._log(f"部署到备份目录失败: {', '.join(deploy_failed)}", "error")
-                    self.task.status = TaskStatus.FAILED
-                    self.task.error_message = f"部署失败: {', '.join(deploy_failed)}"
-                    return
-
-                deploy_count = len(deployed)
-                self._log(f"✓ 成功部署 {deploy_count} 个弹幕源到备份目录")
-
-                # 更新版本信息到 backup 目录（不更新 scrapers 目录，重启后会从 backup 恢复）
-                await self._update_version_files_backup_only(BACKUP_DIR, package_data, versions_data, hashes_data, platform_info)
-
-                # 清除版本缓存
-                self._clear_version_cache()
-
                 if docker_available:
                     # 有 Docker socket，执行容器级别重启
                     detected_id = get_current_container_id()
@@ -1060,6 +947,8 @@ class ScraperDownloadExecutor:
                         logger.warning(f"重启容器失败: {result.get('message')}")
                         self._log("⚠️ 请手动重启容器以加载新的弹幕源")
                         self.task.restart_pending = False
+                        self.task.manual_restart = True
+                        await self._persist_task_status("completed", need_restart=True)
 
                     # 任务状态已在上面设置，直接返回
                     return
@@ -1068,6 +957,11 @@ class ScraperDownloadExecutor:
                     self._log("⚠️ 未检测到 Docker 套接字，无法自动重启容器")
                     self._log("⚠️ 请手动重启容器以加载新的弹幕源（.so 文件需要重启才能生效）")
                     logger.info(f"用户 '{self.current_user.username}' 更新了 {deploy_count} 个弹幕源，需要手动重启容器")
+                    self.task.need_restart = self.task.manual_restart = True
+                    self.task.status = TaskStatus.COMPLETED
+                    await self._persist_task_status('completed', need_restart=True)
+                    self.task.restart_pending = True
+                    return
 
             self.task.need_restart = False
             self.task.status = TaskStatus.COMPLETED
@@ -1133,59 +1027,7 @@ class ScraperDownloadExecutor:
         versions_data = {}
         hashes_data = {}
 
-        # 读取本地 versions.json
-        # 优先从 backup 目录读取（因为非首次下载时只更新 backup 目录）
-        # 如果 backup 目录没有，再从 scrapers 目录读取
-        local_hashes = {}
-        backup_versions_file = BACKUP_DIR / "versions.json"
-        scrapers_versions_file = scrapers_dir / "versions.json"
-
-        # 获取当前任务的分支信息
-        current_branch = self.task.branch if hasattr(self.task, 'branch') else 'main'
-
-        # 选择更新的 versions.json 文件
-        versions_file = None
-        if get_file_storage_service().resource_exists(backup_versions_file) and get_file_storage_service().resource_exists(scrapers_versions_file):
-            # 两个都存在，比较 updated_at 时间戳，选择更新的
-            try:
-                backup_data = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(backup_versions_file, *args, **kwargs)))
-                scrapers_data = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(scrapers_versions_file, *args, **kwargs)))
-                backup_time = backup_data.get('updated_at', '')
-                scrapers_time = scrapers_data.get('updated_at', '')
-                if backup_time >= scrapers_time:
-                    versions_file = backup_versions_file
-                    self._log("使用备份目录的版本信息（更新）")
-                else:
-                    versions_file = scrapers_versions_file
-                    self._log("使用 scrapers 目录的版本信息")
-            except Exception:
-                versions_file = backup_versions_file if get_file_storage_service().resource_exists(backup_versions_file) else scrapers_versions_file
-        elif get_file_storage_service().resource_exists(backup_versions_file):
-            versions_file = backup_versions_file
-            self._log("使用备份目录的版本信息")
-        elif get_file_storage_service().resource_exists(scrapers_versions_file):
-            versions_file = scrapers_versions_file
-
-        # 检查分支是否匹配
-        branch_mismatch = False
-        if versions_file and get_file_storage_service().resource_exists(versions_file):
-            try:
-                local_versions = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(versions_file, *args, **kwargs)))
-                local_branch = local_versions.get('branch', 'main')
-
-                # 检查分支是否一致
-                if local_branch != current_branch:
-                    branch_mismatch = True
-                    self._log(f"⚠ 分支不匹配: 本地版本来自分支 '{local_branch}'，当前下载分支 '{current_branch}'，将忽略本地哈希值", "warning")
-                else:
-                    local_hashes = local_versions.get('hashes', {})
-                    self._log(f"已读取本地版本信息，包含 {len(local_hashes)} 个哈希值（分支: {local_branch}）")
-                    # 调试：显示本地哈希值的 key
-                    if local_hashes:
-                        self._log(f"本地哈希值 keys: {list(local_hashes.keys())[:5]}...", "debug")
-            except Exception as e:
-                self._log(f"读取本地版本文件失败: {e}", "warning")
-
+        # 以运行中的实际文件为准，避免旧版本记录导致漏下或反复全量下载。
         for scraper_name, scraper_info in resources.items():
             files = scraper_info.get('files', {})
             file_path = files.get(platform_key)
@@ -1197,7 +1039,10 @@ class ScraperDownloadExecutor:
             filename = Path(file_path).name
             remote_hashes = scraper_info.get('hashes', {})
             remote_hash = remote_hashes.get(platform_key)
-            local_hash = local_hashes.get(scraper_name)
+            local_path = scrapers_dir / filename
+            local_hash = None
+            if remote_hash and get_file_storage_service().resource_is_file(local_path):
+                local_hash = await asyncio.to_thread(get_file_storage_service().calculate_file_hash, local_path)
             version = scraper_info.get('version', 'unknown')
 
             if remote_hash and local_hash and local_hash == remote_hash:
@@ -1270,392 +1115,9 @@ class ScraperDownloadExecutor:
         self._log(f"✗ 下载失败: {scraper_name} (已重试 {max_retries} 次)", "error")
         return False
 
-    async def _verify_file_hash(self, file_path: Path, expected_hash: str) -> bool:
-        """校验文件哈希值"""
-        if not get_file_storage_service().resource_exists(file_path):
-            return False
-        try:
-            content = await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_bytes(file_path, *args, **kwargs))
-            actual_hash = hashlib.sha256(content).hexdigest()
-            return actual_hash == expected_hash
-        except Exception as e:
-            logger.warning(f"校验文件哈希失败 {file_path}: {e}")
-            return False
-
     async def _check_scraper_compat_in_dir(self, check_dir: Path) -> dict:
         """薄封装，实际实现见模块级 check_scraper_compat_in_dir（与自动更新链路共用）。"""
         return await check_scraper_compat_in_dir(check_dir)
-
-    async def _copy_and_verify(self, src_path: Path, dst_path: Path, expected_hash: str, scraper_name: str) -> bool:
-        """复制文件并校验哈希值"""
-        try:
-            # 复制文件
-            await asyncio.to_thread(get_file_storage_service().resource_copy2, src_path, dst_path)
-
-            # 校验哈希
-            if not await self._verify_file_hash(dst_path, expected_hash):
-                self._log(f"复制后校验失败: {scraper_name} -> {dst_path}", "error")
-                # 删除损坏的文件
-                if get_file_storage_service().resource_exists(dst_path):
-                    get_file_storage_service().resource_unlink(dst_path)
-                return False
-            return True
-        except Exception as e:
-            self._log(f"复制文件失败 {scraper_name}: {e}", "error")
-            return False
-
-    async def _deploy_downloaded_files(
-        self,
-        temp_dir: Path,
-        scrapers_dir: Path,
-        backup_dir: Path,
-        downloaded_scrapers: list,
-        hashes_data: dict
-    ) -> tuple[list, list]:
-        """
-        将临时目录中的文件部署到 scrapers 和 backup 目录
-
-        Returns:
-            (成功部署的列表, 部署失败的列表)
-        """
-
-        deployed = []
-        failed = []
-
-        # 确保目录存在
-        get_file_storage_service().resource_mkdir(scrapers_dir, parents=True, exist_ok=True)
-        get_file_storage_service().resource_mkdir(backup_dir, parents=True, exist_ok=True)
-
-        for scraper_name in downloaded_scrapers:
-            # 查找临时目录中的文件
-            temp_files = list(get_file_storage_service().resource_glob(temp_dir, f"{scraper_name}.*"))
-            if not temp_files:
-                self._log(f"临时目录中未找到 {scraper_name} 的文件", "warning")
-                failed.append(scraper_name)
-                continue
-
-            temp_file = temp_files[0]
-            filename = temp_file.name
-            expected_hash = hashes_data.get(scraper_name)
-
-            if not expected_hash:
-                self._log(f"{scraper_name} 没有哈希值，跳过校验", "warning")
-                failed.append(scraper_name)
-                continue
-
-            # 1. 校验临时文件哈希
-            if not await self._verify_file_hash(temp_file, expected_hash):
-                self._log(f"临时文件校验失败: {scraper_name}", "error")
-                failed.append(scraper_name)
-                continue
-
-            # 2. 复制到 scrapers 目录并校验
-            scrapers_target = scrapers_dir / filename
-            if not await self._copy_and_verify(temp_file, scrapers_target, expected_hash, scraper_name):
-                failed.append(scraper_name)
-                continue
-
-            # 3. 复制到 backup 目录并校验
-            backup_target = backup_dir / filename
-            if not await self._copy_and_verify(temp_file, backup_target, expected_hash, scraper_name):
-                # 回滚 scrapers 目录的文件
-                if get_file_storage_service().resource_exists(scrapers_target):
-                    get_file_storage_service().resource_unlink(scrapers_target)
-                failed.append(scraper_name)
-                continue
-
-            deployed.append(scraper_name)
-            self._log(f"✓ 已部署: {scraper_name}")
-
-        # 刷新日志缓冲区，确保部署日志输出
-        for handler in logging.getLogger().handlers:
-            handler.flush()
-        sys.stdout.flush()
-        sys.stderr.flush()
-
-        return deployed, failed
-
-    async def _deploy_to_backup_only(
-        self,
-        temp_dir: Path,
-        backup_dir: Path,
-        downloaded_scrapers: list,
-        hashes_data: dict
-    ) -> tuple[list, list]:
-        """
-        只将临时目录中的文件部署到 backup 目录（不部署到 scrapers 目录）
-        用于非首次下载时，避免在运行时替换 .so 文件导致的冲突
-
-        Returns:
-            (成功部署的列表, 部署失败的列表)
-        """
-        deployed = []
-        failed = []
-
-        # 确保目录存在
-        get_file_storage_service().resource_mkdir(backup_dir, parents=True, exist_ok=True)
-
-        for scraper_name in downloaded_scrapers:
-            # 查找临时目录中的文件
-            temp_files = list(get_file_storage_service().resource_glob(temp_dir, f"{scraper_name}.*"))
-            if not temp_files:
-                self._log(f"临时目录中未找到 {scraper_name} 的文件", "warning")
-                failed.append(scraper_name)
-                continue
-
-            temp_file = temp_files[0]
-            filename = temp_file.name
-            expected_hash = hashes_data.get(scraper_name)
-
-            if not expected_hash:
-                self._log(f"{scraper_name} 没有哈希值，跳过校验", "warning")
-                failed.append(scraper_name)
-                continue
-
-            # 1. 校验临时文件哈希
-            if not await self._verify_file_hash(temp_file, expected_hash):
-                self._log(f"临时文件校验失败: {scraper_name}", "error")
-                failed.append(scraper_name)
-                continue
-
-            # 2. 只复制到 backup 目录并校验
-            backup_target = backup_dir / filename
-            if not await self._copy_and_verify(temp_file, backup_target, expected_hash, scraper_name):
-                failed.append(scraper_name)
-                continue
-
-            deployed.append(scraper_name)
-            self._log(f"✓ 已部署到备份目录: {scraper_name}")
-
-        # 刷新日志缓冲区
-        for handler in logging.getLogger().handlers:
-            handler.flush()
-        sys.stdout.flush()
-        sys.stderr.flush()
-
-        return deployed, failed
-
-    async def _update_version_files(
-        self,
-        scrapers_dir: Path,
-        backup_dir: Path,
-        package_data: dict,
-        versions_data: dict,
-        hashes_data: dict,
-        platform_info: dict
-    ):
-        """更新版本信息文件（只生成 scraper_manifest.json，不再保存 package.json 和 versions.json 到 scrapers）"""
-
-        self._log("正在更新版本信息...")
-
-        # 1. 在 backup 目录保存 package.json 和 versions.json（作为中间文件）
-        backup_package_file = backup_dir / "package.json"
-        backup_versions_file = backup_dir / "versions.json"
-
-        package_json_str = json.dumps(package_data, indent=2, ensure_ascii=False)
-        await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_write_text(backup_package_file, *args, **kwargs), package_json_str)
-
-        # 保存 versions.json 到 backup
-        await self._save_versions(versions_data, hashes_data, platform_info, package_data, [])
-
-        # 2. 从 backup 目录的两个文件提取信息，生成完整的 scraper_manifest.json
-        try:
-            candidate = await asyncio.to_thread(
-                ScraperVersionManager.extract_manifest_from_legacy,
-                backup_package_file,
-                backup_versions_file,
-                scrapers_dir
-            )
-            # 列表内文件校验通过（至少一个）才生成权威文件；一个都没有则不生成
-            manifest, rejected = await asyncio.to_thread(
-                ScraperVersionManager.finalize_verified_manifest, candidate, scrapers_dir
-            )
-            for name, reason in rejected.items():
-                self._log(f"✗ 弹幕源 {name} 校验未通过：{reason}", "error")
-            if manifest is None:
-                self._log("✗ 没有任何通过校验的弹幕源，未生成权威文件 scraper_manifest.json", "error")
-                return
-
-            # 保存到 scrapers 目录（权威文件）
-            await asyncio.to_thread(ScraperVersionManager.save_manifest, manifest, scrapers_dir)
-            self._log(f"✓ 已生成权威文件 scraper_manifest.json: {len(manifest.get('sources', {}))} 个源")
-
-            # 同时保存到 backup 目录
-            await asyncio.to_thread(ScraperVersionManager.save_manifest, manifest, backup_dir)
-
-        except Exception as e:
-            self._log(f"生成 scraper_manifest.json 失败: {e}", "warning")
-
-        self._log("✓ 版本信息已更新（scrapers 目录仅保留 scraper_manifest.json）")
-
-    async def _update_version_files_backup_only(
-        self,
-        backup_dir: Path,
-        package_data: dict,
-        versions_data: dict,
-        hashes_data: dict,
-        platform_info: dict
-    ):
-        """只更新版本信息文件到 backup 目录（不更新 scrapers 目录）"""
-        self._log("正在更新备份目录的版本信息...")
-
-        # 确保目录存在
-        get_file_storage_service().resource_mkdir(backup_dir, parents=True, exist_ok=True)
-
-        # 1. 保存 package.json 到 backup 目录
-        backup_package_file = backup_dir / "package.json"
-        package_json_str = json.dumps(package_data, indent=2, ensure_ascii=False)
-        await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_write_text(backup_package_file, *args, **kwargs), package_json_str)
-
-        # 2. 构建并保存 versions.json 到 backup 目录
-        backup_versions_file = backup_dir / "versions.json"
-
-        # 读取现有的 versions.json（如果存在）
-        existing_scrapers = {}
-        existing_hashes = {}
-        if get_file_storage_service().resource_exists(backup_versions_file):
-            try:
-                existing_data = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(backup_versions_file, *args, **kwargs)))
-                existing_scrapers = existing_data.get("scrapers", {})
-                existing_hashes = existing_data.get("hashes", {})
-            except Exception:
-                pass
-
-        # 合并版本信息
-        existing_scrapers.update(versions_data)
-        existing_hashes.update(hashes_data)
-
-        # 从 package_data 读取全局版本限制字段
-        min_server_version = package_data.get('min_server_version')
-
-        # 构建完整的 versions.json
-        versions_json = {
-            "platform": platform_info.get('platform', 'unknown'),
-            "type": platform_info.get('arch', 'unknown'),
-            "scrapers": existing_scrapers,
-            "hashes": existing_hashes,
-            "branch": self.task.branch if hasattr(self.task, 'branch') else 'main',  # 记录分支信息
-            "updated_at": datetime.now().isoformat()
-        }
-        if min_server_version:
-            versions_json['min_server_version'] = min_server_version
-
-        versions_json_str = json.dumps(versions_json, indent=2, ensure_ascii=False)
-        await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_write_text(backup_versions_file, *args, **kwargs), versions_json_str)
-
-        self._log("✓ 备份目录版本信息已更新")
-
-        # 同时生成/更新 backup 目录的 scraper_manifest.json
-        # why: 重启后恢复逻辑依赖 manifest 的 updated_at 比较，必须同步更新
-        try:
-
-            # 直接使用已有数据构造 manifest，避免重新读取文件
-            manifest = {
-                "version": package_data.get("version", versions_json.get("version", "unknown")),
-                "updated_at": versions_json["updated_at"],
-                "platform": versions_json["platform"],
-                "branch": versions_json.get("branch", "main"),
-                "sources": {}
-            }
-
-            # 添加 min_server_version（如果存在）
-            min_server_version = package_data.get("min_server_version") or package_data.get("min_fetchable_version")
-            if min_server_version:
-                manifest["min_server_version"] = min_server_version
-
-            # 构造 sources
-            # why：哈希必须以统一平台键（如 linux-x86）登记。此前用 versions 的 platform
-            # 字段（如 linux）作键，verify_sources 查不到本平台哈希 → 重启时备份全部被判
-            # 不合格、拒绝恢复，新版永远装不上，自动更新又反复下载。
-            platform_key = ScraperVersionManager.get_platform_key()
-            # why：以备份目录现有（已校验）权威文件为底，只覆盖本次更新的源。
-            # 否则未更新的源若在 versions.json 里没留哈希，会被校验剔除，
-            # 重启恢复后运行目录只剩本次更新的几个源，其余源（如 bilibili）全部消失。
-            base_manifest = await asyncio.to_thread(ScraperVersionManager.load_manifest, BACKUP_DIR)
-            for scraper_name, entry in ((base_manifest or {}).get("sources") or {}).items():
-                if isinstance(entry, dict):
-                    manifest["sources"][scraper_name] = dict(entry)
-            for scraper_name, version in existing_scrapers.items():
-                source_entry = dict(manifest["sources"].get(scraper_name) or {})
-                source_entry["version"] = version
-
-                # 添加哈希值（如果存在）
-                if scraper_name in existing_hashes:
-                    source_entry["hashes"] = {
-                        **(source_entry.get("hashes") or {}),
-                        platform_key: existing_hashes[scraper_name],
-                    }
-                    source_entry.pop("hash", None)
-
-                manifest["sources"][scraper_name] = source_entry
-
-            # 与其他生成入口一致：列表内文件校验通过（至少一个）才写备份权威文件
-            manifest, rejected = await asyncio.to_thread(
-                ScraperVersionManager.finalize_verified_manifest, manifest, BACKUP_DIR
-            )
-            for name, reason in rejected.items():
-                self._log(f"✗ 备份中的弹幕源 {name} 校验未通过：{reason}", "error")
-            if manifest is None:
-                self._log("✗ 备份目录没有任何通过校验的弹幕源，未生成 scraper_manifest.json", "error")
-                return
-
-            # 保存到 backup 目录
-            await asyncio.to_thread(
-                ScraperVersionManager.save_manifest,
-                manifest,
-                BACKUP_DIR
-            )
-
-            self._log(f"✓ 已更新 backup 目录的 scraper_manifest.json: {len(manifest.get('sources', {}))} 个源")
-        except Exception as e:
-            self._log(f"更新 backup manifest 失败: {e}", "warning")
-            logger.warning(f"更新 backup manifest 详细错误: {traceback.format_exc()}")
-
-    async def _save_versions(self, versions_data, hashes_data, platform_info, package_data, failed_downloads):
-        """保存版本信息到 backup 目录（不再保存到 scrapers 目录）"""
-        if not versions_data:
-            return
-
-        try:
-            versions_file = BACKUP_DIR / "versions.json"
-
-            # 合并旧版本信息
-            existing_scrapers = {}
-            existing_hashes = {}
-            if failed_downloads and get_file_storage_service().resource_exists(versions_file):
-                try:
-                    existing_versions = json.loads(await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_read_text(versions_file, *args, **kwargs)))
-                    existing_scrapers = existing_versions.get('scrapers', {})
-                    existing_hashes = existing_versions.get('hashes', {})
-                except Exception:
-                    pass
-
-            merged_scrapers = {**existing_scrapers, **versions_data}
-            merged_hashes = {**existing_hashes, **hashes_data}
-
-            # 从 package_data 读取全局版本限制字段
-            min_server_version = package_data.get('min_server_version')
-
-            # versions.json 只作为中间文件，保存到 backup 目录
-            full_versions_data = {
-                "platform": platform_info['platform'],
-                "type": platform_info['arch'],
-                "scrapers": merged_scrapers,
-                "branch": self.task.branch if hasattr(self.task, 'branch') else 'main',
-                "updated_at": datetime.now().isoformat()
-            }
-
-            if merged_hashes:
-                full_versions_data["hashes"] = merged_hashes
-            if min_server_version:
-                full_versions_data['min_server_version'] = min_server_version
-
-            versions_json_str = json.dumps(full_versions_data, indent=2, ensure_ascii=False)
-            await asyncio.to_thread(lambda *args, **kwargs: get_file_storage_service().resource_write_text(versions_file, *args, **kwargs), versions_json_str)
-            self._log(f"已保存 {len(merged_scrapers)} 个弹幕源的版本信息到 backup 目录")
-
-        except Exception as e:
-            self._log(f"保存版本信息失败: {e}", "warning")
 
     def _clear_version_cache(self):
         """清除版本缓存，让前端能获取到最新版本号"""
@@ -1678,7 +1140,7 @@ async def start_download_task(
     task_manager = get_download_task_manager()
 
     # 检查是否有任务正在运行
-    if task_manager.is_running():
+    if task_manager.is_running() or _download_lock.locked():
         raise ValueError("已有下载任务正在进行，请稍后再试")
 
     # 创建任务
@@ -1692,17 +1154,31 @@ async def start_download_task(
         current_user=current_user,
     )
 
-    # 启动后台任务
-    async def run_task():
-        try:
-            await executor.execute()
-        except asyncio.CancelledError:
-            logger.info(f"任务 {task.task_id} 被取消")
-        except Exception as e:
-            logger.error(f"任务 {task.task_id} 执行失败: {e}", exc_info=True)
+    # 第一次让出事件循环前登记，防止连续请求同时创建两个下载任务。
+    task_manager.set_current_task(task.task_id)
 
-    task._asyncio_task = asyncio.create_task(run_task())
+    def finish() -> None:
+        if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
+            task.status = TaskStatus.FAILED
+            task.error_message = '下载任务未正常启动或退出'
+            task.completed_at = datetime.now()
+        if task_manager.current_task is task:
+            task_manager.clear_current_task()
+
+    async def run_task(session: Any, callback: Any) -> None:
+        await executor.execute()
+        if task.status != TaskStatus.COMPLETED:
+            raise TaskFailed(task.error_message or '弹幕源下载失败')
+        raise TaskSuccess(task.success_message or '弹幕源下载完成')
+
+    try:
+        await get_task_manager().submit_task(
+            run_task, '弹幕源下载', queue_type='management', run_immediately=True,
+            on_immediate_done=finish,
+        )
+    except BaseException:
+        finish()
+        raise
     logger.info(f"已启动下载任务: {task.task_id} (分支: {branch})")
 
     return task
-

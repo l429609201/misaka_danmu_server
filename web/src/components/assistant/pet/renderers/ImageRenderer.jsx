@@ -9,20 +9,19 @@
  *   props.size    渲染尺寸（px）
  *   props.className 额外类名
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { getPetImage } from '../petActions'
 
-export function ImageRenderer({ state = 'idle', size = 120, className = '' }) {
-  const nextSrc = getPetImage(state)
+export function ImageRenderer({ state = 'idle', size = 120, className = '', images }) {
+  const alias = { queued: 'thinking', working: 'thinking', tool: 'thinking', greeting: 'talking' }[state]
+  const nextSrc = images ? images[state] || images[alias] || images.idle : getPetImage(state)
   // 用于淡入：切图时先降透明度再升起
   const [visible, setVisible] = useState(true)
   const [src, setSrc] = useState(nextSrc)
-  const prevState = useRef(state)
 
   useEffect(() => {
-    if (prevState.current === state) return
-    prevState.current = state
-    if (src === nextSrc) return
+    // 淡出期间快速切回原图时也要恢复可见性。
+    if (src === nextSrc) { setVisible(true); return }
     // 触发一次淡出 -> 换图 -> 淡入
     setVisible(false)
     const t = setTimeout(() => {
@@ -30,7 +29,7 @@ export function ImageRenderer({ state = 'idle', size = 120, className = '' }) {
       setVisible(true)
     }, 120)
     return () => clearTimeout(t)
-  }, [state, nextSrc, src])
+  }, [nextSrc, src])
 
   return (
     <img
@@ -38,10 +37,10 @@ export function ImageRenderer({ state = 'idle', size = 120, className = '' }) {
       alt="assistant"
       draggable={false}
       className={`assistant-pet-img ${visible ? 'is-visible' : 'is-hidden'} ${className}`}
-      style={{ width: size, height: 'auto' }}
-      // 单张图加载失败时不至于破图，隐藏 alt 文本
-      onError={e => {
-        e.currentTarget.style.visibility = 'hidden'
+      style={{ width: size, height: images ? Math.round(size * 617 / 512) : 'auto', objectFit: 'contain' }}
+      onError={event => {
+        const fallback = images?.idle || getPetImage('idle')
+        if (event.currentTarget.getAttribute('src') !== fallback) event.currentTarget.src = fallback
       }}
     />
   )

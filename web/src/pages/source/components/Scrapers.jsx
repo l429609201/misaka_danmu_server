@@ -571,6 +571,11 @@ export const Scrapers = () => {
 
     // 标记任务是否已完成（用于忽略连接断开错误）
     let taskCompleted = false
+    const showManualRestart = () => {
+      messageApi.warning(t('scrapers.manualRestartRequired'), 10)
+      setDownloadProgress(prev => ({ ...prev, visible: false, isRestarting: false }))
+      setLoadingResources(false)
+    }
 
     fetchEventSource(`/api/ui/scrapers/download/progress/${taskId}`, {
       method: 'GET',
@@ -617,7 +622,9 @@ export const Scrapers = () => {
               const failedCount = data.failed_count || 0
 
               // 只更新进度显示，完成逻辑统一在 done 消息中处理
-              if (data.need_restart) {
+              if (data.manual_restart) {
+                setDownloadProgress(prev => ({ ...prev, progress: 100, message: t('scrapers.manualRestartRequired') }))
+              } else if (data.need_restart) {
                 setDownloadProgress(prev => ({
                   ...prev,
                   progress: 100,
@@ -704,6 +711,11 @@ export const Scrapers = () => {
               throw new Error('任务完成，停止 SSE')
             }
 
+            // 手动重启不会自动离线，不进入两分钟轮询。
+            if (data.manual_restart) {
+              showManualRestart()
+              throw new Error('任务完成，停止 SSE')
+            }
             // 检查是否需要重启
             if (data.need_restart) {
               messageApi.info(t('scrapers.scraperUpdateDoneRestart'))
@@ -756,9 +768,17 @@ export const Scrapers = () => {
                   await new Promise(resolve => setTimeout(resolve, 1000))
                 }
 
-                // 如果服务一直没停止，可能重启很快，继续等待恢复
+                // SSE 完成后 Docker 仍可能拒绝重启，不能把一直在线误判成恢复成功。
                 if (!serviceWentDown) {
-                  // 服务似乎没有停止，可能重启非常快，继续检测
+                  try {
+                    const status = await fetch(`/api/ui/scrapers/download/cached-status/${taskId}`, {
+                      headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(3000),
+                    })
+                    if (status.ok && (await status.json()).data?.manual_restart) {
+                      showManualRestart()
+                      return
+                    }
+                  } catch { /* 重启过程中查询失败，继续检测恢复。 */ }
                 }
 
                 // 第二阶段：等待服务恢复
@@ -916,7 +936,10 @@ export const Scrapers = () => {
                   const skippedCount = data.skipped_count || 0
 
 
-                  if (data.need_restart) {
+                  if (data.manual_restart) {
+                    showManualRestart()
+                    return
+                  } else if (data.need_restart) {
                     // 容器正在重启，不在这里刷新，让 checkServiceReady() 处理
                     setDownloadProgress(prev => ({
                       ...prev,

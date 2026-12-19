@@ -186,6 +186,8 @@ async def search_supplemental_sources(metadata_manager: Any, keyword: str, user:
 
     别名来源映射格式：{"TMDB": ["别名1", "别名2"], "Bangumi": ["别名3"], ...}
     """
+    # 无可用源时也必须清掉本上下文上次调用的计时。
+    metadata_manager.last_aux_search_timing = []
     # 并行读取所有 provider 的 force_aux_search 配置（避免串行 await 阻塞）
     enabled_providers = [
         (provider, settings) for provider, settings in metadata_manager.source_settings.items()
@@ -296,7 +298,6 @@ async def search_supplemental_sources(metadata_manager: Any, keyword: str, user:
             title_type_map[title] = "ambiguous"
         else:
             title_type_map[title] = media_type
-    metadata_manager.last_aux_search_timing = []
 
     for provider_name, res, search_dur, detail_info, error in pipeline_results:
         if error:
@@ -404,7 +405,7 @@ async def search_supplemental_sources(metadata_manager: Any, keyword: str, user:
 async def supplement_empty_search_results(
     metadata_manager: Any,
     keyword: str,
-    empty_providers: Set[str]
+    empty_providers: Set[str], *, timings: Optional[List[Tuple[str, float, int]]] = None,
 ) -> List[ProviderSearchInfo]:
     """调用所有启用的搜索补充源，并行请求后统一汇总结果。
 
@@ -467,9 +468,8 @@ async def supplement_empty_search_results(
     timed_list = await asyncio.gather(*[_call_source(s) for s in supplement_sources])
 
     # 记录各补充源耗时
-    metadata_manager.last_supplement_timing = [
-        (name, dur, len(results)) for name, results, dur in timed_list
-    ]
+    if timings is not None:
+        timings.extend((name, dur, len(results)) for name, results, dur in timed_list)
 
     # 汇总去重
     all_supplements: List[ProviderSearchInfo] = []

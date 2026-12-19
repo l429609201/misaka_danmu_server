@@ -463,9 +463,10 @@ async def get_match_for_item(
                         logger.warning(f"TMDB预获取搜索失败: {e}")
                         return None, set()
 
-                # 定义弹幕源搜索协程
-                async def _do_unified_search():
-                    return await unified_search(
+                # 主搜索留在当前上下文，保证下方计时报告只读取本次请求。
+                tmdb_task = asyncio.create_task(_do_tmdb_prefetch())
+                try:
+                    search_result = await unified_search(
                         search_term=base_title,
                         session=session_inner,
                         scraper_manager=scraper_manager,
@@ -480,15 +481,11 @@ async def get_match_for_item(
                         progress_callback=progress_callback
                     )
 
-                # 并行启动：先 TMDB，再弹幕源
-                tmdb_task = asyncio.create_task(_do_tmdb_prefetch())
-                await asyncio.sleep(0)
-                search_task = asyncio.create_task(_do_unified_search())
-
-                # 等待完成
-                (tmdb_id_result, tmdb_aliases), search_result = await asyncio.gather(
-                    tmdb_task, search_task
-                )
+                    tmdb_id_result, tmdb_aliases = await tmdb_task
+                finally:
+                    if not tmdb_task.done():
+                        tmdb_task.cancel()
+                    await asyncio.gather(tmdb_task, return_exceptions=True)
 
                 _prefetch_tmdb_id = tmdb_id_result
                 pre_fetched_aliases = tmdb_aliases

@@ -99,6 +99,8 @@ class TaskManager:
         self._resuming_tasks: set[str] = set()
         # run_immediately=True 的任务不经过队列 worker，单独注册以支持暂停/终止
         self._immediate_tasks: Dict[str, Task] = {}  # {task_id: Task}
+        # 立即任务没有队列 worker 代管，关闭时必须等待其实际退出。
+        self._immediate_runners: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
         self.config_service = config_service
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -259,6 +261,7 @@ class TaskManager:
         注意：任务恢复逻辑改为异步方法，需在外部 await start_async()
         """
         if not self._download_workers:
+            self._is_shutting_down = False
             # 启动多个下载队列worker，支持并发执行
             for worker_id in range(self._max_concurrent_tasks):
                 worker_task = asyncio.create_task(self._download_worker(worker_id))
@@ -285,6 +288,7 @@ class TaskManager:
         先执行任务恢复（阻塞等待完成），再启动后台 worker。
         这样可以避免恢复过程中与新任务提交产生竞态条件。
         """
+        self._is_shutting_down = False
         # 先恢复中断的任务（阻塞等待完成）
         await self._handle_interrupted_tasks()
 
@@ -490,6 +494,11 @@ class TaskManager:
         # 标记正在关闭，使运行中任务因 CancelledError 中断时不覆盖数据库状态
         # 这样重启后 _handle_interrupted_tasks 能找到这些任务并恢复
         self._is_shutting_down = True
+        runners = tuple(self._immediate_runners)
+        for runner in runners:
+            runner.cancel()
+        if runners:
+            await asyncio.gather(*runners, return_exceptions=True)
         if self._paused_tasks_monitor_task:
             self._paused_tasks_monitor_task.cancel()
             try:
@@ -775,7 +784,8 @@ class TaskManager:
         task_type: Optional[str] = None,
         task_parameters: Optional[Dict] = None,
         queue_type: str = "download",
-        parent_task_id: Optional[str] = None
+        parent_task_id: Optional[str] = None,
+        on_immediate_done: Optional[Callable[[], None]] = None,
     ) -> Tuple[str, asyncio.Event]:
         """提交一个新任务到队列，并在数据库中创建记录。返回任务ID和完成事件。
 
@@ -790,6 +800,10 @@ class TaskManager:
             "fallback": self._fallback_queue,
             "search": self._search_queue,
         }
+        if self._is_shutting_down:
+            raise RuntimeError('任务管理器正在关闭')
+        if on_immediate_done and not run_immediately:
+            raise ValueError('立即任务结束回调不能用于排队任务')
         if queue_type not in queue_map:
             raise ValueError(f"无效的队列类型: {queue_type}")
 
@@ -865,19 +879,30 @@ class TaskManager:
                 self.logger.info(f"立即执行任务 '{title}' (ID: {task_id})，绕过队列 [{queue_type}]。")
                 # 注册到 _immediate_tasks，使 pause/abort/resume 能找到该任务
                 async with self._lock:
+                    if self._is_shutting_down:
+                        raise RuntimeError('任务管理器正在关闭')
                     self._immediate_tasks[task_id] = task
 
                 # 管理任务可能逐项刮削整个媒体库，不设置总时限；其他队列保留超时保护。
                 immediate_timeout = None if queue_type == "management" else _IMMEDIATE_TIMEOUT_SECONDS
 
-                async def _run_and_cleanup() -> None:
-                    try:
-                        await self._run_task_wrapper(task, queue_type=queue_type, timeout=immediate_timeout)
-                    finally:
-                        async with self._lock:
-                            self._immediate_tasks.pop(task_id, None)
+                def _finished(runner: asyncio.Task) -> None:
+                    # 即使在协程首次执行前取消，事件循环也会执行完成回调。
+                    self._immediate_runners.discard(runner)
+                    self._immediate_tasks.pop(task_id, None)
+                    if not task.done_event.is_set() and task_id not in self._paused_tasks:
+                        self._pending_titles.discard(title)
+                        if unique_key:
+                            self._active_unique_keys.discard(unique_key)
+                        task.done_event.set()
+                    if not runner.cancelled() and (error := runner.exception()):
+                        self.logger.error('立即任务异常退出：%s', error, exc_info=error)
+                    if on_immediate_done:
+                        on_immediate_done()
 
-                asyncio.create_task(_run_and_cleanup())
+                runner = asyncio.create_task(self._run_task_wrapper(task, queue_type=queue_type, timeout=immediate_timeout))
+                self._immediate_runners.add(runner)
+                runner.add_done_callback(_finished)
                 accepted = True
             else:
                 # why: 三个任务队列均为无界 asyncio.Queue；同步入队可消除取消发生在

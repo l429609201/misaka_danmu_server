@@ -84,7 +84,10 @@ class AssistantAgent:
         config_service: ConfigService,
         session_factory=None,
         on_metric_record: Optional[Callable[[AICallMetrics], Awaitable[None]]] = None,
+        custom_style: Optional[str] = None,
     ) -> None:
+        # 仅当前对话请求持有风格，不能写入全局人设注册表。
+        self.custom_style = custom_style
         self.config_service = config_service
         self.session_factory = session_factory
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -147,6 +150,7 @@ class AssistantAgent:
                 "role": "system",
                 "content": get_persona_prompt(
                     persona_key or DEFAULT_PERSONA,
+                    custom_style=self.custom_style,
                     rich_text=rich_text,
                     is_channel=is_channel,
                     supports_table=supports_table,

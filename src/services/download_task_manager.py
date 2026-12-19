@@ -39,6 +39,9 @@ class DownloadProgress:
     skipped: List[str] = field(default_factory=list)      # 跳过的文件列表
     failed: List[str] = field(default_factory=list)       # 失败的文件列表
     messages: List[str] = field(default_factory=list)     # 日志消息列表（最近50条）
+    message_count: int = 0  # 累计序号不会随日志窗口滑动而停在 50
+    unsupported: List[str] = field(default_factory=list)
+    filenames: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -56,6 +59,7 @@ class DownloadTask:
     use_full_replace: bool = False
     branch: str = "main"  # 添加分支字段
     need_restart: bool = False  # 是否需要重启容器
+    manual_restart: bool = False  # 需要人工操作时，前端不能轮询服务重启
     restart_pending: bool = False  # 是否正在等待重启（用于 SSE 发送终止消息）
     # 内部使用
     _cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -84,6 +88,7 @@ class DownloadTask:
             "repo_url": self.repo_url,
             "use_full_replace": self.use_full_replace,
             "need_restart": self.need_restart,
+            "manual_restart": self.manual_restart,
             "restart_pending": self.restart_pending,
         }
 
@@ -91,6 +96,7 @@ class DownloadTask:
         """添加日志消息"""
         timestamp = datetime.now().strftime("%H:%M:%S")
         self.progress.messages.append(f"[{timestamp}] {message}")
+        self.progress.message_count += 1
         # 只保留最近50条
         if len(self.progress.messages) > 50:
             self.progress.messages = self.progress.messages[-50:]
@@ -137,7 +143,7 @@ class DownloadTaskManager:
     def is_running(self) -> bool:
         """检查是否有任务正在运行"""
         task = self.current_task
-        return task is not None and task.status == TaskStatus.RUNNING
+        return task is not None and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING)
 
     def create_task(self, repo_url: str, use_full_replace: bool = False, branch: str = "main") -> DownloadTask:
         """创建新的下载任务"""
@@ -172,7 +178,7 @@ class DownloadTaskManager:
     def cancel_task(self, task_id: str) -> bool:
         """取消任务"""
         task = self._tasks.get(task_id)
-        if task and task.status == TaskStatus.RUNNING:
+        if task and task.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
             task.cancel()
             task.status = TaskStatus.CANCELLED
             task.completed_at = datetime.now()
@@ -206,4 +212,3 @@ def get_download_task_manager() -> DownloadTaskManager:
     if _task_manager is None:
         _task_manager = DownloadTaskManager()
     return _task_manager
-
