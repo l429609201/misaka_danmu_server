@@ -228,6 +228,7 @@ async def update_episode_mappings(
     episode_indices: Dict[int, int], provider: str, media_id: str,
     original_title: str, season: int = 1,
     extra_entries: Optional[Dict[str, tuple[Any, int]]] = None,
+    *, update_legacy: bool = True,
 ) -> None:
     """一次更新全部分集映射，旧搜索缓存只扫描一次，每个缓存只写一次。"""
     if not episode_indices:
@@ -248,7 +249,10 @@ async def update_episode_mappings(
     service = get_cache_service()
     db = get_database_service()
     # 仅兼容旧下划线命名的搜索会话；新版候选源身份不得被全局覆盖。
-    if service is not None:
+    if not update_legacy:
+        # 冒号前缀的搜索详情已经更新自己的会话，不能改写其他用户的旧会话。
+        caches = {}
+    elif service is not None:
         caches = await service.get_by_prefix(FALLBACK_SEARCH_CACHE_PREFIX, region="default")
     else:
         async with db.transaction():
@@ -331,4 +335,3 @@ async def get_next_real_anime_id(session: AsyncSession) -> int:
     db = get_database_service()
     async with db.transaction():
         return await db.fallback.get_next_real_anime_id()
-

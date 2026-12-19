@@ -6,6 +6,7 @@ from typing import Optional
 from src.schemas.dandan import BangumiDetailsResponse, BangumiDetails, BangumiEpisode
 from src.services.service_container import get_database_service, get_scraper_manager
 from src.schemas.dandan.constants import (
+    FALLBACK_BANGUMI_INDEX_PREFIX,
     FALLBACK_SEARCH_SESSION_PREFIX as FALLBACK_SEARCH_CACHE_PREFIX,
     FALLBACK_SEARCH_SESSION_TTL as FALLBACK_SEARCH_CACHE_TTL,
     DANDAN_TYPE_MAPPING, DANDAN_TYPE_DESC_MAPPING,
@@ -14,7 +15,7 @@ from src.utils.parsing.filename_parser import parse_search_keyword
 from src.workflows.dandan.helpers import update_episode_mappings
 from src.workflows.bangumi.helpers import generate_episode_id
 
-from src.workflows.supplement_episodes import get_episodes_routed
+from src.workflows.fallback_episodes import get_fallback_episodes, reserve_fallback_anime
 
 logger = logging.getLogger(__name__)
 
@@ -25,9 +26,15 @@ async def get_fallback_bangumi_details(bangumi_id: str) -> BangumiDetailsRespons
     mapping: Optional[dict] = None
     search_info: Optional[dict] = None
     matched_key: Optional[str] = None
-    # 一次读取全部有效搜索映射，在内存中定位，避免切源时逐键查询。
+    # 新版先精确定位；只有旧会话没有索引，需要扫描并保留重复编号保护。
+    prefix = f'{FALLBACK_SEARCH_CACHE_PREFIX}:search_'
+    index_key = f'{FALLBACK_BANGUMI_INDEX_PREFIX}{bangumi_id}'
     async with db.transaction():
-        search_caches = await db.cache.get_json_by_prefix(f"{FALLBACK_SEARCH_CACHE_PREFIX}:search_")
+        indexed = await db.cache.get_json(index_key)
+        if isinstance(indexed, str) and indexed.startswith(prefix):
+            search_caches = {indexed: await db.cache.get_json(indexed)}
+        else:
+            search_caches = await db.cache.get_json_by_prefix(prefix)
         for key, info in search_caches.items():
             if not isinstance(info, dict):
                 continue
@@ -60,7 +67,7 @@ async def get_fallback_bangumi_details(bangumi_id: str) -> BangumiDetailsRespons
     scraper_manager = get_scraper_manager()
     logger.info("后备详情命中搜索映射: bangumiId=%s, provider=%s, mediaId=%s", bangumi_id, provider, media_id)
     try:
-        actual_episodes = await get_episodes_routed(scraper_manager,
+        actual_episodes = await get_fallback_episodes(scraper_manager,
             provider, media_id, db_media_type=media_type
         )
     except Exception:
@@ -70,26 +77,26 @@ async def get_fallback_bangumi_details(bangumi_id: str) -> BangumiDetailsRespons
     if not actual_episodes:
         return BangumiDetailsResponse(success=False, bangumi=None, errorMessage="源站未返回分集")
 
-    # 用同一个持久化计数器锁串行化编号租约，重读映射以避免并发详情分配不同编号。
+    # 按会话加锁重读，避免并发详情互相覆盖；已有编号不再消耗新的计数器值。
     async with db.transaction():
-        reserved_id = await db.fallback.get_next_real_anime_id()
-        latest_info = await db.cache.get_json(matched_key)
+        latest_info = await db.cache.locked_json(matched_key)
         latest_mapping = (latest_info or {}).get("bangumi_mapping", {}).get(bangumi_id)
-        if not latest_mapping:
+        if (not latest_mapping or latest_mapping.get('provider') != provider
+                or latest_mapping.get('media_id') != media_id or latest_info.get('run_id') != search_info.get('run_id')):
             return BangumiDetailsResponse(success=False, bangumi=None, errorMessage="搜索结果已过期，请重新搜索")
         real_id = latest_mapping.get("real_anime_id")
         if not real_id:
-            existing_id = await db.source.get_anime_id_by_source_media_id(provider, media_id, season, media_type=media_type)
-            if existing_id is None:
-                # 季度标注不一致时，先按同源坐标复用；只放宽季度，不放宽类型。
-                existing_id = await db.source.get_anime_id_by_source_media_id(provider, media_id, media_type=media_type)
-            real_id = existing_id or await db.fallback.find_anime_by_title_season(
-                title, parsed.get("title") or title, season, media_type=media_type
+            real_id = await reserve_fallback_anime(
+                db, provider, media_id, media_type, season, title, parsed.get('title') or title
             )
-        real_id = real_id or reserved_id
         source_order = await db.fallback.get_or_predict_source_order(real_id, provider, media_id)
         latest_mapping["real_anime_id"] = real_id
         await db.cache.set_json(matched_key, latest_info, FALLBACK_SEARCH_CACHE_TTL)
+        # 续期整个搜索会话时同步续期其索引；旧会话只能补已排除歧义的当前项。
+        ids = latest_info['bangumi_mapping'] if latest_info.get('run_id') else [bangumi_id]
+        await db.cache.set_json_many({
+            f'{FALLBACK_BANGUMI_INDEX_PREFIX}{bid}': (matched_key, FALLBACK_SEARCH_CACHE_TTL) for bid in ids
+        })
 
     # 编号租约提交后再发布整批映射，避免缓存先可见而数据库事务尚未提交。
     series_base = 25000000000000 + real_id * 1000000 + source_order * 10000
@@ -97,6 +104,7 @@ async def get_fallback_bangumi_details(bangumi_id: str) -> BangumiDetailsRespons
         {generate_episode_id(real_id, source_order, ep.episodeIndex): ep.episodeIndex
          for ep in actual_episodes},
         provider, media_id, title, season=season,
+        update_legacy=False,
         extra_entries={f"fallback_episode_{series_base}": ({
             "real_anime_id": real_id, "provider": provider, "mediaId": media_id,
             "final_title": parsed.get("title") or title, "original_title": title,

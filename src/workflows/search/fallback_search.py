@@ -5,8 +5,10 @@
 """
 
 import asyncio
+import hashlib
 import json
 import logging
+import secrets
 import time
 from typing import Optional, List, Dict, Any, Tuple
 
@@ -41,7 +43,7 @@ from src.workflows.search.ai_correction import correct_search_results
 from src.workflows.search.filtering import is_series_candidate
 # 外链配置与图片缓存分别复用对应编排流程。
 from src.workflows.image_public_url import get_custom_domain
-from src.workflows.image_resources import save_public_thumbnail
+from src.workflows.image_resources import cached_posters, remember_posters, save_public_thumbnail
 from src.utils.diagnostics.search_timer import SubStepTiming
 from src.rate_limiter import RateLimiter
 from src.services.ai_service import AIService
@@ -55,22 +57,27 @@ logger = logging.getLogger(__name__)
 from src.schemas.dandan.constants import (
     DANDAN_TYPE_MAPPING,
     DANDAN_TYPE_DESC_MAPPING,
+    FALLBACK_BANGUMI_INDEX_PREFIX,
     FALLBACK_SEARCH_SESSION_PREFIX as FALLBACK_SEARCH_CACHE_PREFIX,
     FALLBACK_SEARCH_SESSION_TTL as FALLBACK_SEARCH_CACHE_TTL,
 )
 
-FALLBACK_SEARCH_BANGUMI_ID = 999999998
-TOKEN_SEARCH_TASKS_PREFIX = "token_search_tasks"
-TOKEN_SEARCH_TASKS_TTL = 1800
+def fallback_session_key(search_term: str, token: str) -> str:
+    """固定编码边界，避免进程重启后缓存失效或不同词与令牌拼接碰撞。"""
+    encoded = json.dumps([search_term, token], ensure_ascii=False).encode()
+    return 'search_' + hashlib.sha256(encoded).hexdigest()
 
 # ============ 辅助函数（从 api/dandan/helpers.py 复制核心逻辑） ============
 
 async def _cache_result_posters(urls: list[str], *, concurrency: int = 4, budget: float = 6.0) -> dict[str, str]:
     """并行生成本批外联海报；超出整批等待预算后，未完成项沿用源地址。"""
     unique = dict.fromkeys(url for url in urls if url)
-    pending = iter(unique)
-    saved: dict[str, str] = {}
     started = time.monotonic()
+    # 先取齐命中项，避免慢源占满并发槽，导致队尾已有的本地图也被跳过。
+    hits = await cached_posters(list(unique))
+    pending = iter(url for url in unique if url not in hits)
+    saved: dict[str, str] = {}
+    lookup_done = time.monotonic()
 
     async def worker() -> None:
         for url in pending:
@@ -83,12 +90,16 @@ async def _cache_result_posters(urls: list[str], *, concurrency: int = 4, budget
 
     try:
         async with asyncio.timeout(budget), asyncio.TaskGroup() as group:
-            for _ in range(min(len(unique), concurrency)):
+            for _ in range(min(len(unique) - len(hits), concurrency)):
                 group.create_task(worker())
     except TimeoutError:
         logger.debug("后备海报批处理达到等待上限，未完成项保留原地址")
-    logger.info("后备外联海报：去重后 %d 张，本地化 %d 张，耗时 %.2f 秒", len(unique), len(saved), time.monotonic() - started)
-    return saved
+    # 即使整批超时也保留已完成项，下一次只下载尚未成功的图片。
+    await remember_posters(saved)
+    logger.info('后备外联海报：去重 %d 张，缓存命中 %d 张，新生成 %d 张，沿用源图 %d 张，索引读取 %.0fms，总耗时 %.2f 秒',
+                len(unique), len(hits), len(saved), len(unique) - len(hits) - len(saved),
+                (lookup_done - started) * 1000, time.monotonic() - started)
+    return {**hits, **saved}
 
 
 async def get_db_cache(session: AsyncSession, prefix: str, key: str) -> Optional[Any]:
@@ -130,9 +141,21 @@ async def get_raw_cache(session: AsyncSession, key: str) -> Optional[Dict[str, A
     return await get_db_cache(session, "", key)
 
 
-async def check_related_match_fallback_task(session: AsyncSession, search_term: str) -> Optional[Dict[str, Any]]:
-    """检查是否有相关的匹配后备任务正在运行。"""
-    return None
+async def _write_session(search_key: str, info: dict) -> None:
+    """只允许本轮任务更新运行中的会话，防止迟到的取消覆盖新一轮结果。"""
+    db = get_database_service()
+    key = f'{FALLBACK_SEARCH_CACHE_PREFIX}:{search_key}'
+    async with db.transaction():
+        current = await db.cache.locked_json(key)
+        if current.get('run_id') != info['run_id'] or current.get('status') != 'running':
+            raise RuntimeError('后备搜索会话已过期或已结束')
+        await db.cache.set_json(key, info, FALLBACK_SEARCH_CACHE_TTL)
+        # 结果与索引同一事务发布，详情只需按编号读取对应会话。
+        if info.get('status') == 'completed' and info.get('bangumi_mapping'):
+            await db.cache.set_json_many({
+                f'{FALLBACK_BANGUMI_INDEX_PREFIX}{bid}': (key, FALLBACK_SEARCH_CACHE_TTL)
+                for bid in info['bangumi_mapping']
+            })
 
 
 async def handle_fallback_search(
@@ -152,11 +175,7 @@ async def handle_fallback_search(
 
     从 api/dandan/fallback_search.py 迁移的完整业务逻辑
     """
-    shared_cache_key_out: Dict[str, str] = {}
-
-    search_key = f"search_{hash(search_term + token)}"
-    _logo_domain = await get_custom_domain(config_service)
-    image_url = f"{_logo_domain}/static/logo.png" if _logo_domain else "/static/logo.png"
+    search_key = fallback_session_key(search_term, token)
 
     # 最大等待时间由配置控制，默认60秒；-1 表示无限等待。
     timeout_str = await config_service.get("searchFallbackTimeout", "60")
@@ -177,6 +196,8 @@ async def handle_fallback_search(
             task_finished = completion_event is not None and completion_event.is_set()
             info = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, wait_key)
             status = info.get("status") if isinstance(info, dict) else None
+            if info and info.get('run_id') != run_id:
+                return DandanSearchAnimeResponse(animes=[])
             if status == "failed":
                 return DandanSearchAnimeResponse(animes=[])
             if status == "completed" and (completion_event is None or task_finished):
@@ -184,58 +205,39 @@ async def handle_fallback_search(
                 return DandanSearchAnimeResponse(animes=info.get("results") or [])
             if task_finished and status == "running":
                 logger.warning("后备搜索任务已结束，但未写入完成状态，任务可能被取消")
+                await mark_failed()
                 return DandanSearchAnimeResponse(animes=[])
             # 即使任务已结束，缓存暂时不可读也继续重试，不能立即返回空结果。
             elapsed = time.monotonic() - start
-            if max_wait_time >= 0 and elapsed >= max_wait_time:
+            if elapsed >= FALLBACK_SEARCH_CACHE_TTL or (max_wait_time >= 0 and elapsed >= max_wait_time):
                 logger.info(f"搜索等待超过 {max_wait_time}s，返回空结果，后台任务继续")
                 return DandanSearchAnimeResponse(animes=[])
             delay = 0.5 if max_wait_time == -1 else min(0.5, max_wait_time - elapsed)
             await asyncio.sleep(delay)
 
-    # 检查该 token 是否已有正在进行的搜索任务
-    existing_search_key = await get_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token)
-    if existing_search_key:
-        existing_search = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, existing_search_key)
-        if existing_search and existing_search["status"] == "running":
-            logger.info(f"Token 已有搜索任务运行中，等待结果: {existing_search_key}")
-            return await _wait_for_search_result(existing_search_key)
+    # 只合并相同搜索，匹配任务的进度不是搜索结果。失败允许下一次立即重试。
+    db = get_database_service()
+    key = f'{FALLBACK_SEARCH_CACHE_PREFIX}:{search_key}'
+    async with db.transaction():
+        search_info = await db.cache.locked_json(key, initialize=True)
+        if search_info.get('status') == 'completed' and isinstance(search_info.get('results'), list):
+            return DandanSearchAnimeResponse(animes=search_info['results'])
+        joining = search_info.get('status') == 'running' and search_info.get('run_id')
+        if not joining:
+            search_info = dict(status='running', run_id=secrets.token_hex(12), start_time=time.time(),
+                               search_term=search_term, parsed_info=parse_search_keyword(search_term), results=[])
+            await db.cache.set_json(key, search_info, FALLBACK_SEARCH_CACHE_TTL)
+    run_id = search_info['run_id']
+    if joining:
+        return await _wait_for_search_result(search_key)
 
-    # 检查是否有相关的后备匹配任务正在进行
-    match_fallback_task = await check_related_match_fallback_task(session, search_term)
-    if match_fallback_task:
-        progress = match_fallback_task['progress']
-        return DandanSearchAnimeResponse(animes=[
-            DandanSearchAnimeItem(
-                animeId=999999999, bangumiId=str(FALLBACK_SEARCH_BANGUMI_ID),
-                animeTitle=f"{search_term} 匹配后备正在运行",
-                type="tvseries", typeDescription=f"{progress}%",
-                imageUrl=image_url, startDate="2025-01-01T00:00:00+08:00",
-                year=2025, episodeCount=1, rating=0.0, isFavorited=False
-            )
-        ])
+    async def mark_failed() -> None:
+        try:
+            await _write_session(search_key, {**search_info, 'status': 'failed'})
+        except Exception:
+            logger.warning('未更新后备搜索失败状态', exc_info=True)
 
-    # 检查是否已有正在进行的搜索
-    search_info = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
-    if search_info:
-        if search_info["status"] == "completed":
-            return DandanSearchAnimeResponse(animes=search_info["results"])
-        if search_info["status"] == "failed":
-            return DandanSearchAnimeResponse(animes=[])
-        if search_info["status"] == "running":
-            logger.info(f"相同搜索任务正在运行中，等待结果: {search_key}")
-            return await _wait_for_search_result(search_key)
-
-    # 解析搜索词，提取季度和集数信息
-    parsed_info = parse_search_keyword(search_term)
-
-    # 启动新的搜索任务
-    search_info = {
-        "status": "running", "start_time": time.time(),
-        "search_term": search_term, "parsed_info": parsed_info, "results": []
-    }
-    await set_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info, FALLBACK_SEARCH_CACHE_TTL)
-    await set_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token, search_key, TOKEN_SEARCH_TASKS_TTL)
+    shared_cache_key_out = {'run_id': run_id}
 
     # 通过任务管理器提交后备搜索任务
     # task_id_ref：submit_task 返回后才有 task_id，用可变容器在闭包里回填，
@@ -254,16 +256,10 @@ async def handle_fallback_search(
             # 供完成通知（FallbackSearchMessage）聚合九宫格海报。
             # why：海报聚合放在通知链路异步执行，不阻塞搜索返回；此处仅做轻量URL提取。
             await _attach_poster_urls_to_task(session_inner, search_key, task_id_ref.get("id"))
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             # 播放器从缓存读取空结果，调度器从原异常记录失败，两种契约互不替代。
-            search_info_failed = await get_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key) or search_info
-            await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, search_key,
-                               {**search_info_failed, "status": "failed"}, FALLBACK_SEARCH_CACHE_TTL)
+            await mark_failed()
             raise
-        finally:
-            existing_token_key = await get_db_cache(session_inner, TOKEN_SEARCH_TASKS_PREFIX, token)
-            if existing_token_key == search_key:
-                await delete_db_cache(session_inner, TOKEN_SEARCH_TASKS_PREFIX, token)
 
     # 海报URL提取器：从后备搜索缓存结果取前 9 个非空 imageUrl，写进 task_parameters
     async def _attach_poster_urls_to_task(session_inner: AsyncSession, s_key: str, t_id):
@@ -293,20 +289,22 @@ async def handle_fallback_search(
             db = get_database_service()
             async with db.transaction(session=session):
                 token_obj = await db.api_token.get_by_token_str(token)
-                token_name = token_obj.name if token_obj else token[:8]
+                token_name = token_obj.name if token_obj else '未知令牌'
         except Exception:
-            token_name = token[:8]
+            token_name = '未知令牌'
         task_id, done_event = await task_manager.submit_task(
             fallback_search_coro_factory, task_title, run_immediately=True, queue_type="fallback",
+            unique_key=f'fallback-search:{search_key}:{run_id}',
             task_parameters={"notification_event": "fallback_search", "token_name": token_name, "search_term": search_term}
         )
         task_id_ref["id"] = task_id  # 回填，供 coro_factory 完成后写海报URL
         logger.info(f"后备搜索任务已提交: {task_id}")
+    except asyncio.CancelledError:
+        await mark_failed()
+        raise
     except Exception as e:
         logger.error(f"提交后备搜索任务失败: {e}", exc_info=True)
-        search_info["status"] = "failed"
-        await set_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info, FALLBACK_SEARCH_CACHE_TTL)
-        await delete_db_cache(session, TOKEN_SEARCH_TASKS_PREFIX, token)
+        await mark_failed()
         return DandanSearchAnimeResponse(animes=[])
 
     # 等待任务收尾及结果可见；接口超时不会取消后台任务。
@@ -424,13 +422,15 @@ async def execute_fallback_search_task(
 
         # 4. 同步更新缓存中的 parsed_info
         search_info = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
+        if not search_info or search_info.get('run_id') != (shared_cache_key_out or {}).get('run_id'):
+            raise RuntimeError('后备搜索任务已失效')
         if search_info:
             cached_parsed = search_info.get("parsed_info") or {}
             cached_parsed["season"] = season_to_filter
             cached_parsed["episode"] = episode_to_filter
             cached_parsed["title"] = search_title
             search_info["parsed_info"] = cached_parsed
-            await set_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info, FALLBACK_SEARCH_CACHE_TTL)
+            await _write_session(search_key, search_info)
 
         # 5. 构造 episode_info
         episode_info = (
@@ -592,6 +592,7 @@ async def _execute_fallback_search_core(
         sorted_results, search_title,
         recognition_title, recognition_source_restriction, recognition_rule_source,
         timer, shared_cache_key_out.get("key") if shared_cache_key_out else None,
+        run_id=(shared_cache_key_out or {}).get('run_id'),
     )
 
 
@@ -610,10 +611,11 @@ async def _convert_and_cache_results(
     recognition_rule_source: Optional[str],
     timer: SearchTimer,
     shared_cache_key: Optional[str] = None,
+    run_id: Optional[str] = None,
 ):
     """结果转换与缓存（后备搜索最后阶段）"""
 
-    timer.step_start("结果转换与缓存")
+    timer.step_start("结果准备（编号、授权与库内分集）")
     await progress_callback(80, "转换搜索结果...")
     search_results = []
 
@@ -623,13 +625,16 @@ async def _convert_and_cache_results(
     async with db.transaction():
         # 首次切换计数器时也跳过尚未过期的旧缓存编号，避免新旧结果碰撞。
         virtual_floor = 900000000
-        cached_keys = await db.cache.get_keys_by_prefix(f"{FALLBACK_SEARCH_CACHE_PREFIX}:search_")
-        for cached_key in cached_keys:
-            cached_info = await db.cache.get_json(cached_key)
-            if isinstance(cached_info, dict):
-                for cached_id in (cached_info.get("bangumi_mapping") or {}):
-                    if cached_id.startswith("A") and cached_id[1:].isdigit():
-                        virtual_floor = max(virtual_floor, int(cached_id[1:]))
+        # 计数器建立后由加锁分配保证上界，不再为每次搜索遍历全部会话。
+        counter = await db.config.get_value('lastAllocatedVirtualAnimeId', '')
+        if not counter or int(counter) <= virtual_floor:
+            sessions = await db.cache.get_json_by_prefix(f"{FALLBACK_SEARCH_CACHE_PREFIX}:search_")
+            for cached_info in sessions.values():
+                if isinstance(cached_info, dict):
+                    for cached_id in (cached_info.get("bangumi_mapping") or {}):
+                        if cached_id.startswith("A") and cached_id[1:].isdigit():
+                            virtual_floor = max(virtual_floor, int(cached_id[1:]))
+            del sessions
         next_virtual_anime_id = await db.config.allocate_next_counter_value(
             "lastAllocatedVirtualAnimeId", floor=virtual_floor,
             description="后备搜索虚拟编号上界，避免不同搜索缓存串台",
@@ -661,6 +666,8 @@ async def _convert_and_cache_results(
 
     # 【性能优化①】循环前一次性读取缓存，循环中只修改内存，循环后一次性写回
     search_info_mapping = await get_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
+    if not search_info_mapping or search_info_mapping.get('run_id') != run_id:
+        raise RuntimeError('后备搜索会话不存在或已被替换')
     if search_info_mapping and "bangumi_mapping" not in search_info_mapping:
         search_info_mapping["bangumi_mapping"] = {}
     if search_info_mapping is not None and shared_cache_key:
@@ -674,8 +681,14 @@ async def _convert_and_cache_results(
             provider_media_pairs
         )
 
-    # 下载不占用数据库事务；结果仍按原始排序和编号生成。
-    poster_paths = await _cache_result_posters([r.imageUrl for r in sorted_results if r.imageUrl]) if poster_proxy_enabled else {}
+    timer.step_end()
+    # 下载不占用数据库事务；单独计时，避免将等待网络归为结果转换。
+    poster_paths = {}
+    if poster_proxy_enabled:
+        timer.step_start('外联海报处理')
+        poster_paths = await _cache_result_posters([r.imageUrl for r in sorted_results if r.imageUrl])
+        timer.step_end(details=f'{len(poster_paths)}张本地海报')
+    timer.step_start('组装结果与写入会话缓存')
     for i, result in enumerate(sorted_results):
         current_virtual_anime_id = next_virtual_anime_id + i
         unique_bangumi_id = f"A{current_virtual_anime_id}"
@@ -747,7 +760,7 @@ async def _convert_and_cache_results(
     if search_info_mapping:
         search_info_mapping["status"] = "completed"
         search_info_mapping["results"] = [result.model_dump() for result in search_results]
-        await set_db_cache(session, FALLBACK_SEARCH_CACHE_PREFIX, search_key, search_info_mapping, FALLBACK_SEARCH_CACHE_TTL)
+        await _write_session(search_key, search_info_mapping)
 
     timer.step_end(details=f"{len(search_results)}个结果")
     await progress_callback(100, "搜索完成")

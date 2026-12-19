@@ -24,9 +24,10 @@ from src.schemas.dandan import (
 from src.schemas.dandan.constants import (
     DANDAN_TYPE_MAPPING,
     DANDAN_TYPE_DESC_MAPPING,
-    FALLBACK_SEARCH_CACHE_PREFIX,
+    FALLBACK_SEARCH_SESSION_PREFIX,
 )
 from src.workflows.search.fallback_search import (
+    fallback_session_key,
     get_db_cache,
     handle_fallback_search,
 )
@@ -277,10 +278,10 @@ async def _merge_parallel_search_results(
         合并后的 DandanSearchAnimeResponse
     """
     # 从缓存获取 bangumi_mapping，用于精确匹配 provider+mediaId
-    search_key = f"search_{hash(search_title_for_fallback + token)}"
+    search_key = fallback_session_key(search_title_for_fallback, token)
     bangumi_mapping = {}
     try:
-        cached_data = await get_db_cache(None, FALLBACK_SEARCH_CACHE_PREFIX, search_key)
+        cached_data = await get_db_cache(None, FALLBACK_SEARCH_SESSION_PREFIX, search_key)
         if cached_data and isinstance(cached_data, dict):
             bangumi_mapping = cached_data.get("bangumi_mapping", {})
     except Exception as e:

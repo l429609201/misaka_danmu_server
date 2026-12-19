@@ -187,6 +187,31 @@ class CacheRepository(BaseRepository[CacheData]):
 
     # ═══════════ JSON 值读写（crud.get_cache / set_cache 的等价替代） ═══════════
 
+    async def locked_json(self, key: str, *, initialize: bool = False) -> dict:
+        """短事务锁定单个缓存键；首次竞争由唯一索引仲裁，不锁住网络请求。"""
+        if initialize:
+            table = CacheData.__table__
+            dialect = self._session.get_bind().dialect.name
+            data = dict(cache_key=key, cache_value='{}', expires_at=get_now())
+            if dialect in ('mysql', 'mariadb'):
+                insert = mysql_insert(table).values(**data)
+                stmt = insert.on_duplicate_key_update(cache_key=insert.inserted.cache_key)
+            elif dialect in ('postgresql', 'sqlite'):
+                insert = pg_insert if dialect == 'postgresql' else sqlite_insert
+                stmt = insert(table).values(**data).on_conflict_do_nothing(index_elements=[table.c.cache_key])
+            else:
+                raise ValueError('不支持的缓存数据库类型')
+            await self._session.execute(stmt)
+        query = select(CacheData).where(CacheData.cacheKey == key).with_for_update().execution_options(populate_existing=True)
+        row = (await self._session.execute(query)).scalar_one_or_none()
+        if row is None or (row.expiresAt and row.expiresAt <= get_now()):
+            return {}
+        try:
+            value = json.loads(row.cacheValue)
+        except (ValueError, TypeError):
+            return {}
+        return value if isinstance(value, dict) else {}
+
     async def get_json(self, cache_key: str) -> Optional[Any]:
         """读取并反序列化 JSON 缓存值。
 
@@ -208,6 +233,22 @@ class CacheRepository(BaseRepository[CacheData]):
         except (json.JSONDecodeError, TypeError):
             logger.warning(f"解析 JSON 缓存失败: {cache_key}")
             return None
+
+    async def get_json_many(self, keys: List[str]) -> Dict[str, Any]:
+        """按精确键分批读取未过期的映射，避免逐张海报查询。"""
+        values = {}
+        now = get_now()
+        for offset in range(0, len(keys), 500):
+            stmt = select(CacheData.cacheKey, CacheData.cacheValue).where(
+                CacheData.cacheKey.in_(keys[offset:offset + 500]),
+                CacheData.expiresAt.is_(None) | (CacheData.expiresAt > now),
+            )
+            for key, value in (await self._session.execute(stmt)).all():
+                try:
+                    values[key] = json.loads(value)
+                except (ValueError, TypeError):
+                    logger.debug('跳过损坏的缓存项：%s', key)
+        return values
 
     async def get_json_by_prefix(self, prefix: str) -> Dict[str, Any]:
         """一次查询读取前缀下未过期的 JSON 缓存，避免逐键查询。"""

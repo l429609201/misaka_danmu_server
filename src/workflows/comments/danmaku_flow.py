@@ -42,7 +42,7 @@ from src.utils.misc.play_history import record_play_history
 from src import tasks
 
 # 导入后备流程
-from src.workflows.match.fallback_flow import handle_match_fallback_comments
+from src.workflows.match.fallback_flow import handle_match_fallback_comments, pending_download_response
 from src.workflows.search.fallback_flow import handle_search_fallback_comments
 
 logger = logging.getLogger(__name__)
@@ -85,34 +85,37 @@ async def get_comments_for_dandan(
                 comments_data, episodeId, token, chConvert, session, config_service
             )
 
-        am_i_owner, event = await coalesce_or_own(episodeId)
-        if not am_i_owner:
-            try:
-                await asyncio.wait_for(event.wait(), timeout=30.0)
-            except asyncio.TimeoutError:
-                return DandanCommentsResponse(count=0, comments=[])
+    # 等下载时不要占用数据库连接；唤醒后另开事务才能看到其他任务的提交。
+    am_i_owner, event = await coalesce_or_own(episodeId)
+    if not am_i_owner:
+        try:
+            await asyncio.wait_for(event.wait(), timeout=30.0)
+        except asyncio.TimeoutError:
+            # 继续检查已提交的数据，避免恰好在超时边界丢失结果。
+            pass
+        async with database_service.transaction():
             comments_data = await danmaku_service.fetch_comments(episodeId)
             if comments_data:
                 return await process_output(
-                    comments_data, episodeId, token, chConvert, session, config_service
+                    comments_data, episodeId, token, chConvert, database_service._session, config_service
                 )
-            return DandanCommentsResponse(count=0, comments=[])
+        # 虚拟编号与实际分集不同时，使用下载成功后发布的原始缓存。
+        result = await handle_search_fallback_comments(episodeId, token, None, async_mode, chConvert=chConvert)
+        if not result and async_mode:
+            result = await pending_download_response(episodeId)
+        return result or DandanCommentsResponse(count=0, comments=[])
 
-        try:
-            # request 必须按独立参数传递，不能让 async_mode 占据其位置。
-            result = await handle_match_fallback_comments(
-                episodeId, token, session, request, async_mode, chConvert=chConvert
-            )
-            if result:
-                return result
-            result = await handle_search_fallback_comments(
-                episodeId, token, session, async_mode, chConvert=chConvert
-            )
-            if result:
-                return result
-            return DandanCommentsResponse(count=0, comments=[])
-        finally:
-            await release_coalesce(episodeId)
+    try:
+        # 后备流程按需自持短事务，不传递已关闭的请求会话。
+        result = await handle_match_fallback_comments(
+            episodeId, token, None, request, async_mode, chConvert=chConvert
+        )
+        if result:
+            return result
+        result = await handle_search_fallback_comments(episodeId, token, None, async_mode, chConvert=chConvert)
+        return result or DandanCommentsResponse(count=0, comments=[])
+    finally:
+        await release_coalesce(episodeId)
 
 
 def scale_playback_response(result: DandanCommentsResponse, source: float, target: float) -> DandanCommentsResponse:

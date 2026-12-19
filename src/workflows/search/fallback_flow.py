@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 async def handle_search_fallback_comments(
     episodeId: int,
     token: str,
-    session: AsyncSession,
+    session: Optional[AsyncSession],
     async_mode: bool = False,
     chConvert: int = 0,
 ) -> Optional[DandanCommentsResponse]:

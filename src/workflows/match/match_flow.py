@@ -8,6 +8,7 @@
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -55,9 +56,36 @@ from src.workflows.search.engine import unified_search
 
 from src.workflows.dandan.helpers import get_next_virtual_anime_id
 
-from src.workflows.supplement_episodes import get_episodes_routed
+from src.workflows.fallback_episodes import get_fallback_episodes, reserve_fallback_anime
 
 logger = logging.getLogger(__name__)
+_pending_matches: dict[str, asyncio.Future] = {}
+
+
+async def _join_match(key: str, manager: Any, factory: Callable, title: str, parameters: dict,
+                      result: dict, task_ref: dict, timeout: float) -> DandanMatchResponse:
+    """同一匹配共享一次任务；请求超时或取消不修改其他等待者的结果。"""
+    future = _pending_matches.get(key)
+    if future is None:
+        future = asyncio.get_running_loop().create_future()
+        _pending_matches[key] = future
+
+        def finish() -> None:
+            if _pending_matches.get(key) is future:
+                _pending_matches.pop(key)
+            if not future.done():
+                future.set_result(result.get('response') or DandanMatchResponse(isMatched=False, matches=[]))
+
+        try:
+            task_ref['id'], _ = await manager.submit_task(
+                factory, title, unique_key=key, run_immediately=True, queue_type='search',
+                task_parameters=parameters, on_immediate_done=finish,
+            )
+        except BaseException:
+            finish()
+            raise
+    response = await asyncio.wait_for(asyncio.shield(future), None if timeout < 0 else timeout)
+    return response.model_copy(deep=True)
 
 
 # ═══════════ 缓存读写薄壳（已收口至 CacheService） ═══════════
@@ -300,8 +328,9 @@ async def get_match_for_item(
 
         # 方案C: 防重复机制 - 检查5分钟内是否已完成过相同的后备任务
         # 旧缓存可能把剧集包装成 tvseries 实际却指向电影；不复用旧版本。
-        cache_identity = json.dumps([parsed_info['title'], parsed_info.get('year'), parsed_info.get('season'),
-                                     episodic_intent], ensure_ascii=False, separators=(',', ':'))
+        # 授权后的匹配结果仍按用户隔离，摘要同时避免长标题超出缓存键长度。
+        cache_identity = hashlib.sha256(json.dumps([token, parsed_info['title'], parsed_info.get('year'),
+                                                     parsed_info.get('season'), episodic_intent]).encode()).hexdigest()
         recent_fallback_key = f"recent_fallback_v2_{cache_identity}_{parsed_info.get('episode')}"
         season_cache_key = f"match_season_v2_{cache_identity}"
         recent_fallback_data = await get_db_cache(None, FALLBACK_SEARCH_CACHE_PREFIX, recent_fallback_key)
@@ -928,7 +957,7 @@ async def get_match_for_item(
                     # 并行获取分集列表
                     async def _fetch_episodes(candidate):
                         try:
-                            eps = await get_episodes_routed(scraper_manager,
+                            eps = await get_fallback_episodes(scraper_manager,
                                 candidate.provider, candidate.mediaId, db_media_type=candidate.type
                             )
                             return candidate, eps
@@ -940,14 +969,14 @@ async def get_match_for_item(
                         *[_fetch_episodes(c) for c in prefetch_candidates]
                     )
 
-                    # 构建缓存：provider:mediaId -> episodes
+                    # 同源编号可能同时对应电影与剧集，必须区分类型。
                     episodes_cache = {}
                     for candidate, eps in prefetch_results:
-                        episodes_cache[f"{candidate.provider}:{candidate.mediaId}"] = eps
+                        episodes_cache[(candidate.provider, candidate.mediaId, candidate.type)] = eps
 
                     # 在内存中验证（包括预取的和剩余的）
                     for attempt, candidate in enumerate(candidates, 1):
-                        cache_key = f"{candidate.provider}:{candidate.mediaId}"
+                        cache_key = (candidate.provider, candidate.mediaId, candidate.type)
                         logger.info(f"    {attempt}. 正在验证: {candidate.provider} - {candidate.title} (ID: {candidate.mediaId}, 类型: {candidate.type})")
 
                         # 优先从缓存取，没有则实时获取（超出预取范围的候选源）
@@ -955,7 +984,7 @@ async def get_match_for_item(
                             episodes = episodes_cache[cache_key]
                         else:
                             try:
-                                episodes = await get_episodes_routed(scraper_manager,
+                                episodes = await get_fallback_episodes(scraper_manager,
                                     candidate.provider, candidate.mediaId, db_media_type=candidate.type
                                 )
                                 episodes_cache[cache_key] = episodes
@@ -1017,10 +1046,10 @@ async def get_match_for_item(
                 # 复用预取缓存，避免重复HTTP请求
                 if matched_episode_title is None and not is_movie and source_episode_number is not None:
                     try:
-                        cache_key = f"{best_match.provider}:{best_match.mediaId}"
+                        cache_key = (best_match.provider, best_match.mediaId, best_match.type)
                         episodes = episodes_cache.get(cache_key) if episodes_cache else None
                         if episodes is None:
-                            episodes = await get_episodes_routed(scraper_manager, best_match.provider, best_match.mediaId, db_media_type=best_match.type)
+                            episodes = await get_fallback_episodes(scraper_manager, best_match.provider, best_match.mediaId, db_media_type=best_match.type)
                         if episodes:
                             for ep in episodes:
                                 if ep.episodeIndex == source_episode_number:
@@ -1065,11 +1094,10 @@ async def get_match_for_item(
                 # 复用六位虚拟 ID 编排；真实 ID 计数器必须先提交再发布缓存映射。
                 virtual_anime_id = await get_next_virtual_anime_id(session_inner)
                 async with db.transaction():
-                    real_anime_id = await db.fallback.find_anime_by_title_season(
-                        best_match.title, final_title, final_season, media_type=best_match.type
+                    real_anime_id = await reserve_fallback_anime(
+                        db, best_match.provider, best_match.mediaId, best_match.type, final_season,
+                        best_match.title, final_title,
                     )
-                    if real_anime_id is None:
-                        real_anime_id = await db.fallback.get_next_real_anime_id()
                     source_order = await db.fallback.get_or_predict_source_order(
                         real_anime_id, best_match.provider, best_match.mediaId
                     )
@@ -1151,7 +1179,7 @@ async def get_match_for_item(
                 await set_db_cache(session_inner, FALLBACK_SEARCH_CACHE_PREFIX, recent_fallback_key, recent_fallback_data, 300)  # 5分钟TTL
 
                 # 存储整季缓存（TV系列专用，1小时TTL）
-                validated_episodes = episodes_cache.get(f"{best_match.provider}:{best_match.mediaId}")
+                validated_episodes = episodes_cache.get((best_match.provider, best_match.mediaId, best_match.type))
                 if allow_season_cache and validated_episodes:
                     season_cache_data = {
                         "available_episode_numbers": [ep.episodeIndex for ep in validated_episodes],
@@ -1207,20 +1235,9 @@ async def get_match_for_item(
                 # 不能吞掉异常后正常返回，否则任务管理器会把匹配异常记为成功。
                 raise TaskFailed(f"匹配后备失败: {e}") from e
 
-        # 提交匹配后备任务
-        # why: 移除 run_immediately=True，让任务正常进入search队列，不绕过队列隔离
-        # why: 改为search队列，因为这是搜索+匹配任务，不占用下载配额
+        # 与已完成缓存共用隔离键，任务终态回调负责释放正在执行的记录。
         try:
             task_title = f"匹配后备: {item.fileName}"
-            task_id, done_event = await task_manager.submit_task(
-                match_fallback_coro_factory,
-                task_title,
-                run_immediately=True,
-                queue_type="search",  # 搜索匹配任务入search队列
-                task_parameters={"file_name": item.fileName, "notification_event": "match_fallback", "animeTitle": parsed_info['title'], "season": parsed_info.get('season'), "episode": parsed_info.get('episode')}
-            )
-            task_id_ref["id"] = task_id  # 赋值后 coro_factory 内部才能用来更新标题
-            logger.info(f"匹配后备任务已提交: {task_id}")
 
             # 等待任务完成。超时时长由配置 matchFallbackTimeout 控制（秒）：
             # -1 表示无限等待直到匹配完成；其余正数为最大等待秒数，超时返回未匹配，任务继续在后台跑。
@@ -1232,21 +1249,14 @@ async def get_match_for_item(
                 match_wait_timeout = 30.0
 
             try:
-                if match_wait_timeout < 0:
-                    # 无限等待：不设超时，直到后备匹配任务完成
-                    await done_event.wait()
-                    logger.info(f"匹配后备任务完成: {task_id}")
-                else:
-                    await asyncio.wait_for(done_event.wait(), timeout=match_wait_timeout)
-                    logger.info(f"匹配后备任务完成: {task_id}")
+                return await _join_match(
+                    recent_fallback_key, task_manager, match_fallback_coro_factory, task_title,
+                    {'file_name': item.fileName, 'notification_event': 'match_fallback', 'animeTitle': parsed_info['title'],
+                     'season': parsed_info.get('season'), 'episode': parsed_info.get('episode')},
+                    match_fallback_result, task_id_ref, match_wait_timeout,
+                )
             except asyncio.TimeoutError:
-                logger.warning(f"匹配后备任务超时（{match_wait_timeout:.0f}秒）: {task_id}")
-                match_fallback_result["response"] = DandanMatchResponse(isMatched=False, matches=[])
-
-            # 返回结果
-            if match_fallback_result["response"]:
-                return match_fallback_result["response"]
-            else:
+                logger.warning('匹配后备等待超时（%.0f秒）: %s', match_wait_timeout, task_title)
                 return DandanMatchResponse(isMatched=False, matches=[])
         except Exception as e:
             logger.error(f"提交匹配后备任务失败: {e}", exc_info=True)
