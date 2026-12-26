@@ -44,6 +44,9 @@ docs/*
 web/scripts/*
 # 嵌套git仓库
 misaka-relay/
+# 原生计算组件独立维护，主仓只保留 Python 适配与回归。
+/rust/
+!tests/test_native_acceleration.py
 FEATURE_IDEAS.md
 AGENTS.md
 .sanshu-memory/memories.json

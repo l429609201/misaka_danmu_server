@@ -238,6 +238,8 @@ export default {
 
   // Version modal
   versionModal: {
+    nativeTitle: 'Rust acceleration', nativeMissing: 'Extension missing or incompatible', nativeFeatures: 'Available operations',
+    nativeError: 'Could not save acceleration settings', nativeRetry: 'Could not load extension status. Retry',
     title: 'Version Info',
     currentVersion: 'Current Version',
     latestVersion: 'Latest Version',

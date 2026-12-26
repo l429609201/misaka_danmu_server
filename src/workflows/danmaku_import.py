@@ -8,7 +8,6 @@
 - 调用 Utils 进行数据处理
 """
 
-import asyncio
 import logging
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -21,7 +20,7 @@ from src.services.file_storage_service import get_file_storage_service, wait_for
 from src.services.service_container import get_database_service
 from src.services.cache_service import get_cache_service
 from src.utils.misc.common import handle_danmaku_likes
-from src.utils.danmaku.xml_generator import generate_xml_from_comments
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.storage.path_template import generate_danmaku_path
 from src.workflows.danmaku_paths import select_write_path
 
@@ -239,8 +238,8 @@ async def save_danmaku_for_episode(
                 # 空串仅为缺来源的弹幕补 provider；显式别名才替换已有标签。
                 effective_source_tag = source_tag_alias if source_tag_enabled else ""
                 effective_chat_server = chat_server or "danmaku.misaka.org"
-                xml_content = await asyncio.to_thread(
-                    generate_xml_from_comments,
+                xml_content = await get_rust_acceleration_service().execute_async(
+                    'danmaku.generate_xml',
                     comments, episode_id, provider_name,
                     effective_chat_server, effective_source_tag,
                 )

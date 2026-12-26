@@ -204,13 +204,19 @@ def apply_repeat_highlight(
     comments: Iterable[Dict[str, Any]],
     min_count: int = DEFAULT_REPEAT_HIGHLIGHT_MIN_COUNT,
     palette_list: Optional[List[int]] = None,
+    *, indices: set[int] | None = None,
 ) -> List[Dict[str, Any]]:
     """按历史输出规则为达到阈值的 X次数后缀弹幕染色。"""
     palette = palette_list or DEFAULT_RANDOM_COLOR_PALETTE
     processed = []
-    for item in comments:
-        match = _REPEAT_SUFFIX_RE.match(item.get('m', ''))
-        if match and int(match.group(2)) >= min_count and item.get('p'):
+    # 允许调用者提供预先筛选的下标，颜色仍按原顺序随机选择。
+    for i, item in enumerate(comments):
+        if indices is None:
+            match = _REPEAT_SUFFIX_RE.match(item.get('m', ''))
+            highlight = match and int(match.group(2)) >= min_count
+        else:
+            highlight = i in indices
+        if highlight and item.get('p'):
             parts = item['p'].split(',')
             _set_color_in_p(parts, random.choice(palette))
             processed.append({**item, 'p': ','.join(parts)})

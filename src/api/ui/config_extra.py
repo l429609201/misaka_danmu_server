@@ -19,6 +19,7 @@ from src.api.auth import get_current_user
 from src.services.database_service import DatabaseService
 from src.services.service_container import get_database_service
 from src.services.config_service import ConfigService
+from src.services.rust_acceleration_service import RUST_ACCEL_KEY, get_rust_acceleration_service
 from src.api.dependencies import get_config_service
 from src.schemas.auth import User
 from src.schemas.control.settings import ProxySettingsResponse, ProxySettingsUpdate
@@ -653,6 +654,13 @@ async def save_tmdb_reverse_lookup_config(
 
 
 
+@router.get('/config/native/status', summary='原生计算组件状态')
+async def native_status(current_user: User = Depends(get_current_user)) -> dict[str, Any]:
+    """仅公开运行信息，不透传组件加载异常中的本机路径。"""
+    state = get_rust_acceleration_service().get_status()
+    return {key: state[key] for key in ('configured', 'enabled', 'available', 'version', 'api_version', 'capabilities')}
+
+
 @router.get("/config/{config_key}", response_model=Dict[str, str], summary="获取指定配置项的值")
 async def get_config_item(
     config_key: str,
@@ -687,6 +695,8 @@ async def update_config_item(
         if not 1 <= expire_minutes <= 30 * 24 * 60:
             raise HTTPException(status_code=400, detail="JWT 有效期必须在 1～43200 分钟之间")
 
+    if config_key == RUST_ACCEL_KEY and str(value).lower() not in ('true', 'false'):
+        raise HTTPException(status_code=400, detail='Rust 加速开关必须为 true 或 false')
     await config_service.set(config_key, str(value))
 
     logger.info(f"用户 '{current_user.username}' 更新了配置项 '{config_key}'。")

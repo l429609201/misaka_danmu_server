@@ -12,7 +12,7 @@ from typing import Optional, Dict, Any, List
 
 from src.services.service_container import get_database_service
 from src.services.file_storage_service import get_file_storage_service
-from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.timing import scale_timestamp
 # 编辑业务状态归入现有编排模块，不再保留独立文件管理辅助入口。
 from src.workflows.danmaku_edit_operations import (
@@ -51,7 +51,7 @@ class DanmakuEditWorkflow:
             xml_content = await self.fs.read_text(absolute_path)
             if not xml_content:
                 return None
-            comments = parse_dandan_xml_to_comments(xml_content)
+            comments = await get_rust_acceleration_service().execute_async('danmaku.parse_xml', xml_content)
         except Exception as e:
             logger.error(f"读取弹幕文件失败: {e}")
             return None
@@ -144,7 +144,7 @@ class DanmakuEditWorkflow:
             xml_content = await self.fs.read_text(absolute_path)
             if not xml_content:
                 return None
-            comments = parse_dandan_xml_to_comments(xml_content)
+            comments = await get_rust_acceleration_service().execute_async('danmaku.parse_xml', xml_content)
         except Exception as e:
             logger.error(f"读取弹幕文件失败: {e}")
             return None

@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Modal, Button, Tag, Spin, Badge, Typography, Divider, Alert, Card, Progress, Row, Col, Statistic, Switch } from 'antd'
 import { SyncOutlined, RocketOutlined, CheckCircleOutlined, CloseCircleOutlined, HistoryOutlined, CloudServerOutlined, GithubOutlined } from '@ant-design/icons'
-import { checkAppUpdate, getDockerStatus, restartService } from '../apis'
+import { checkAppUpdate, getDockerStatus, getNativeStatus, restartService, setConfig } from '../apis'
 import { useMessage } from '../MessageContext'
 import { fetchEventSource } from '@microsoft/fetch-event-source'
 import Cookies from 'js-cookie'
@@ -65,6 +65,35 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
   })
   const statsAbortController = useRef(null)
   const messageApi = useMessage()
+
+  // 独立于版本和 Docker 请求，避免外部检查失败阻塞开关。
+  const [native, setNative] = useState(null)
+  const [savingNative, setSavingNative] = useState(false)
+  const nativeRequest = useRef(0)
+  const refreshNative = useCallback(async () => {
+    const id = ++nativeRequest.current
+    try {
+      const { data } = await getNativeStatus()
+      if (id === nativeRequest.current) setNative(data)
+    } catch {
+      if (id === nativeRequest.current) setNative(false)
+    }
+  }, [])
+  useEffect(() => {
+    if (open) refreshNative()
+    return () => { nativeRequest.current++ }
+  }, [open, refreshNative])
+  const toggleNative = async checked => {
+    setSavingNative(true)
+    try {
+      await setConfig('rustAccelerationEnabled', String(checked))
+    } catch {
+      messageApi.error(t('versionModal.nativeError'))
+    } finally {
+      await refreshNative()
+      setSavingNative(false)
+    }
+  }
 
   // 启动 Docker Stats SSE 连接
   const startStatsSSE = useCallback(() => {
@@ -335,6 +364,21 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
             </div>
           )}
 
+          <Divider />
+          <div className="flex items-center justify-between">
+            <Text>{t('versionModal.nativeTitle')}</Text>
+            <Switch aria-label={t('versionModal.nativeTitle')} checked={!!native?.configured}
+              loading={savingNative} disabled={!native || (!native.available && !native.configured)} onChange={toggleNative} />
+          </div>
+          {native === false ? <Button type="link" onClick={refreshNative}>{t('versionModal.nativeRetry')}</Button> : native && (
+            <div className="mt-2 break-words">
+              <Tag color={native.enabled ? 'green' : 'default'}>{native.enabled ? 'Rust' : 'Python'}</Tag>
+              <Text type="secondary">{native.available ? `v${native.version} · API ${native.api_version}` : t('versionModal.nativeMissing')}</Text>
+              {native.capabilities.length > 0 && <details><summary>{t('versionModal.nativeFeatures')} ({native.capabilities.length})</summary>
+                {native.capabilities.map(name => <Tag key={name}>{name}</Tag>)}
+              </details>}
+            </div>
+          )}
           {/* Docker 状态 */}
           <Divider />
           <div className="flex items-center justify-between">
@@ -590,4 +634,3 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
 }
 
 export default VersionModal
-

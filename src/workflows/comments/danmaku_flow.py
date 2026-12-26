@@ -27,6 +27,7 @@ from src.services.service_container import (
 )
 from src.services.config_service import get_config_service
 from src.services.danmaku_service import DanmakuService
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.workflows.comments.helpers import (
     coalesce_or_own,
     release_coalesce,
@@ -37,7 +38,6 @@ from src.workflows.danmaku.predownload_flow import (
     wait_for_refresh_task as wait_for_episode_refresh,
 )
 from src.workflows.comments.output_flow import apply_output_config
-from src.utils.danmaku.timing import scale_timestamp
 from src.utils.misc.play_history import record_play_history
 from src import tasks
 
@@ -122,9 +122,10 @@ def scale_playback_response(result: DandanCommentsResponse, source: float, targe
     """仅调整播放器响应副本；不改缓存、文件或异步任务的状态字段。"""
     response = DandanCommentsResponse.model_validate(result, from_attributes=True)
     comments = []
-    for comment in response.comments:
-        timestamp, sep, suffix = comment.p.partition(',')
-        adjusted = scale_timestamp(float(timestamp), source, target)
+    times = [float(c.p.partition(',')[0]) for c in response.comments]
+    shifted = get_rust_acceleration_service().adjust_times(times, scale=(source, target))
+    for comment, adjusted in zip(response.comments, shifted, strict=True):
+        _, sep, suffix = comment.p.partition(',')
         comments.append(comment.model_copy(update={'p': f'{adjusted:.3f}{sep}{suffix}'}))
     return response.model_copy(update={'comments': comments})
 

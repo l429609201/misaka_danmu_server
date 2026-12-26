@@ -32,6 +32,8 @@ from src.schemas.ui.search import ProviderSearchInfo
 from src.workflows.search.filtering import correct_movie_type_by_title, filter_by_season, is_series_candidate
 from src.workflows.search.result_cache import read_search_results, write_search_results
 from src.services.config_service import get_config_service
+from src.services.rust_acceleration_service import get_rust_acceleration_service
+from src.utils.parsing.search_features import is_cjk_dominant as _is_cjk_dominant
 from src.services.cache_service import get_cache_service
 from src.utils import parse_search_keyword
 from src.utils.misc.converter import convert_title_t2s
@@ -114,20 +116,6 @@ def _set_if_has(item: Any, field: str, value: Any) -> None:
     """
     if hasattr(item, field):
         setattr(item, field, value)
-
-
-def _is_cjk_dominant(text: str) -> bool:
-    """检查文本是否主要由 CJK（中日韩）字符组成"""
-    if not text:
-        return False
-    cjk_count = sum(
-        1 for c in text
-        if '\u4e00' <= c <= '\u9fff'    # CJK统一汉字
-        or '\u3040' <= c <= '\u309f'    # 平假名
-        or '\u30a0' <= c <= '\u30ff'    # 片假名
-        or '\uac00' <= c <= '\ud7af'    # 韩文音节
-    )
-    return cjk_count > len(text) * 0.3
 
 
 def _is_cross_language(text1: str, text2: str) -> bool:
@@ -539,25 +527,27 @@ async def unified_search(
         #          或 similarity >= 主阈值且标题长度差在 strict_length_ratio 约束内
         _strict = title_similarity_strict_threshold is not None
 
-        for item in all_results:
-            normalized_item_title = normalize_for_filtering(item.title)
+        # 固定别名顺序以对齐位图；匹配阈值及相似度仍由原算法决定。
+        aliases_in_order = list(normalized_filter_aliases)
+        titles = [normalize_for_filtering(item.title) for item in all_results]
+        masks = get_rust_acceleration_service().candidate_masks(titles, aliases_in_order)
+        for row, item in enumerate(all_results):
+            normalized_item_title = titles[row]
             if not normalized_item_title:
                 continue
 
             is_relevant = False
-            for alias in normalized_filter_aliases:
+            for column, alias in enumerate(aliases_in_order):
                 # 优化1: 快速预过滤 - 长度差异过大直接跳过
                 length_diff = abs(len(normalized_item_title) - len(alias))
-                max_allowed_diff = max(len(alias), 20)
-                if length_diff > max_allowed_diff:
+                if masks[row][0] & (1 << column):
                     skipped_by_length += 1
                     continue
 
                 # 优化2: 快速预过滤 - 没有共同字符直接跳过（跨语言时免检）
-                if not _is_cross_language(normalized_item_title, alias):
-                    if not set(normalized_item_title) & set(alias):
-                        skipped_by_chars += 1
-                        continue
+                if masks[row][1] & (1 << column):
+                    skipped_by_chars += 1
+                    continue
 
                 # 优化3: 使用缓存避免重复计算
                 cache_key = (normalized_item_title, alias)

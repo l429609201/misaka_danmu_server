@@ -1,5 +1,7 @@
-import re
 import logging
+import math
+import random
+import re
 from typing import Any, Dict, List
 
 # parse_search_keyword 已迁移至 src.utils.filename_parser，此处保留 re-export 以兼容旧导入路径
@@ -184,8 +186,6 @@ def sample_comments_evenly(comments: List[Dict[str, Any]], target_count: int) ->
     Returns:
         采样后的弹幕列表
     """
-    import random
-    import math
     logger = logging.getLogger(__name__)
 
     if len(comments) <= target_count:

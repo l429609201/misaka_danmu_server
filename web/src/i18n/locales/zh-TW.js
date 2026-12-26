@@ -238,6 +238,8 @@ export default {
 
   // 版本資訊彈窗
   versionModal: {
+    nativeTitle: 'Rust 原生加速', nativeMissing: '元件未安裝或不相容', nativeFeatures: '可用運算功能',
+    nativeError: '加速設定儲存失敗', nativeRetry: '元件狀態讀取失敗，點擊重試',
     title: '版本資訊',
     currentVersion: '目前版本',
     latestVersion: '最新版本',

@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # ✅ 添加 DatabaseService 导入
 from src.services.database_service import DatabaseService
+from src.services.rust_acceleration_service import RUST_ACCEL_KEY, get_rust_acceleration_service
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,8 @@ class ConfigService:
 
         # 失效缓存
         self.invalidate(key)
+        if key == RUST_ACCEL_KEY:
+            get_rust_acceleration_service().configure(value)
         logger.debug(f"配置已更新: {key}")
 
     async def register_defaults(self, defaults: Dict[str, Tuple[Any, str]]) -> None:

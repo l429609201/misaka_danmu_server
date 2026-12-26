@@ -1,13 +1,12 @@
 """管理接口的弹幕读取与全量覆盖编排，不应用播放器输出限制。"""
 
-import asyncio
 from math import isfinite
 from typing import Any, Dict, List, Optional
 
 from src.services.config_service import ConfigService
 from src.services.database_service import DatabaseService
 from src.services.file_storage_service import get_file_storage_service
-from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.workflows.danmaku_edit_operations import DanmakuEditWriteContext
 
 
@@ -31,7 +30,7 @@ async def read_episode_comments(
         content = await fs.read_text(path)
     if not content:
         return []
-    return await asyncio.to_thread(parse_dandan_xml_to_comments, content)
+    return await get_rust_acceleration_service().execute_async('danmaku.parse_xml', content)
 
 
 async def overwrite_episode_comments(

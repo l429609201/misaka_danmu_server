@@ -20,6 +20,7 @@ from src.core.default_configs import get_default_configs
 from src.services.cache_service import init_cache_service, close_cache_service
 # C5/C6：配置层统一为 ConfigService，旧配置管理器命名已完全移除
 from src.services.config_service import init_config_service
+from src.services.rust_acceleration_service import RUST_ACCEL_KEY, get_rust_acceleration_service
 # C7：数据访问层统一为 DatabaseService（Repository 模式）
 from src.services.service_container import (
     init_database_service, close_database_service,
@@ -232,6 +233,9 @@ async def run_startup(app: FastAPI):
 
     # 使用 ConfigService 注册默认配置
     await config_service.register_defaults(default_configs)
+    # 只在启动及配置提交时刷新，纯计算工具不反向访问服务层。
+    app.state.rust_service = get_rust_acceleration_service()
+    app.state.rust_service.configure(await config_service.get(RUST_ACCEL_KEY, 'false'))
     logger.info("配置服务层（ConfigService）已初始化")
 
     # 初始化 TransportManager

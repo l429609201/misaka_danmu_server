@@ -2,17 +2,16 @@
 
 from typing import Any, Dict, List
 
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.schemas.comments import Comment
-from src.utils.danmaku.p_fields import normalize_p_attr
 from src.utils.misc.common import (
-    handle_danmaku_likes, restyle_danmaku_likes, sample_comments_evenly,
+    handle_danmaku_likes, restyle_danmaku_likes,
     strip_danmaku_likes,
 )
 from src.utils.misc.converter import convert_comments
 from src.utils.parsing.danmaku_color import (
-    apply_random_color, apply_repeat_highlight, parse_color_palette,
+    apply_random_color, parse_color_palette,
 )
-from src.utils.parsing.danmaku_filter import apply_blacklist_filter
 from src.utils.parsing.danmaku_mode import convert_danmaku_position
 from src.workflows.comments.helpers import process_comments_for_dandanplay
 
@@ -25,12 +24,14 @@ async def apply_output_config(
 ) -> List[Comment]:
     """每次请求应用显示配置并生成 API 弹幕；配置读取错误向调用方传播。"""
     # 点赞和简繁工具会原地修改，必须隔离缓存及调用方持有的数据。
-    comments = [dict(item, p=normalize_p_attr(item.get('p', ''))) for item in comments_data]
+    service = get_rust_acceleration_service()
+    attrs = service.normalize_batch(comments_data)
+    comments = [dict(item, p=p) for item, p in zip(comments_data, attrs, strict=True)]
     limit = int(await config_service.get('danmakuOutputLimitPerSource', '-1'))
     if limit > 0:
-        comments = sample_comments_evenly(comments, limit)
+        comments = service.sample(comments, limit)
     if str(await config_service.get('danmakuBlacklistEnabled', 'false')).lower() == 'true':
-        comments = apply_blacklist_filter(
+        comments = service.filter_comments(
             comments, await config_service.get('danmakuBlacklistPatterns', ''),
         )
     likes_enabled = str(await config_service.get('danmakuLikesOutputEnabled', 'true')).lower() == 'true'
@@ -45,7 +46,7 @@ async def apply_output_config(
     comments = apply_random_color(
         comments, await config_service.get('danmakuRandomColorMode', 'off'), palette,
     )
-    comments = apply_repeat_highlight(comments, palette_list=palette)
+    comments = service.highlight(comments, palette_list=palette)
     # 输出配置不可由转换辅助器捕获后静默回退，读取失败必须传播。
     server_convert = int(await config_service.get('danmakuChConvert', '0'))
     priority = await config_service.get('danmakuChConvertPriority', 'player')

@@ -80,7 +80,7 @@ RUN set -ex \
        else \
          SO_BRANCH="$SO_TAG"; \
        fi \
-    && GITHUB_RAW_BASE="https://raw.githubusercontent.com/l429609201/Misaka-Scraper-Resources/${SO_BRANCH}/src" \
+    && GITHUB_RAW_BASE="https://raw.githubusercontent.com/l429609201/Misaka-Scraper-Resources/${SO_BRANCH}" \
     && if [ "$TARGETARCH" = "amd64" ]; then \
          PLATFORM_DIR="linux-x86"; \
        elif [ "$TARGETARCH" = "arm64" ]; then \
@@ -91,8 +91,10 @@ RUN set -ex \
        fi \
     && echo "Downloading .so files: SO_TAG=${SO_TAG}, branch=${SO_BRANCH}, platform=$PLATFORM_DIR (arch: $TARGETARCH)" \
     && mkdir -p ./src \
-    && curl -fsSL "${GITHUB_RAW_BASE}/${PLATFORM_DIR}/rate_limiter.so" -o ./src/rate_limiter.so \
-    && curl -fsSL "${GITHUB_RAW_BASE}/${PLATFORM_DIR}/security_core.so" -o ./src/security_core.so \
+    && curl -fsSL "${GITHUB_RAW_BASE}/src/${PLATFORM_DIR}/rate_limiter.so" -o ./src/rate_limiter.so \
+    && curl -fsSL "${GITHUB_RAW_BASE}/src/${PLATFORM_DIR}/security_core.so" -o ./src/security_core.so \
+    && curl -fsSL "${GITHUB_RAW_BASE}/rust/${PLATFORM_DIR}/misaka_danmu_rust.so" -o ./src/misaka_danmu_rust.so \
+    && python -c 'import src.misaka_danmu_rust as m; assert m.API_VERSION == 1 and callable(m.generate_xml)' \
     && apt-get purge -y curl && apt-get autoremove -y \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*

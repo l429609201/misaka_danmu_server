@@ -88,11 +88,8 @@ async def update_config_item(
         value_str = str(ttl)
 
 
-    db = get_database_service()
-    async with db.transaction():
-        await db.config.upsert(config_key, value_str)
-
-    config_service.invalidate(config_key)
+    # 统一经配置服务写入，保证缓存失效和原生开关刷新一致。
+    await config_service.set(config_key, value_str)
     logger.info(f"用户 '{current_user.username}' 更新了配置项 '{config_key}'。")
 
 
@@ -130,6 +127,3 @@ async def regenerate_external_api_key(
     config_service.invalidate("externalApiKey")
     logger.info(f"用户 '{current_user.username}' 重新生成了外部 API Key。")
     return {"key": "externalApiKey", "value": new_key}
-
-
-

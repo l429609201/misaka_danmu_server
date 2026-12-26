@@ -1,6 +1,5 @@
 """弹幕只读服务：通过统一数据库入口定位文件并读取缓存。"""
 
-import asyncio
 import logging
 from typing import List, Dict, Any, Optional
 
@@ -8,7 +7,7 @@ from src.services.database_service import DatabaseService
 from src.services.service_container import get_database_service
 from src.services.cache_service import get_cache_service
 from src.services.file_storage_service import get_file_storage_service
-from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +43,7 @@ class DanmakuService:
             xml_content = await fs.read_text(absolute_path)
             if xml_content is None:
                 return []
-            result = await asyncio.to_thread(parse_dandan_xml_to_comments, xml_content)
+            result = await get_rust_acceleration_service().execute_async('danmaku.parse_xml', xml_content)
             if cache is not None:
                 try:
                     await cache.set(key=cache_key, value=result, ttl=300, region="default")

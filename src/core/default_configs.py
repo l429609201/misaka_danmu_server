@@ -92,6 +92,7 @@ def get_default_configs(settings=None, ai_prompts=None):
         'imdbEnableFallback': ('true', 'IMDb是否启用兜底机制。当主方式失败时,自动尝试另一种方式。'),
 
         # 弹幕源
+        'rustAccelerationEnabled': ('false', '启用可选 Rust 弹幕加速，不支持的输入使用 Python。'),
         'danmakuOutputLimitPerSource': ('-1', '弹幕输出上限。-1为无限制。超出限制时按时间段均匀采样。'),
         'danmakuMergeOutputEnabled': ('false', '是否启用合并输出。启用后，将所有源的弹幕合并后再进行均衡采样输出。'),
         'danmakuChConvert': ('0', '弹幕简繁转换。0-不转换，1-转换为简体，2-转换为繁体。'),

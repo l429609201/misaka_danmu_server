@@ -5,6 +5,10 @@ __pycache__/
 .Python
 env/
 venv/
+# 原生组件单独构建，不发送本地编译目录。
+/rust/
+# 避免复制源码时用本地构建覆盖目标架构的动态库。
+/src/misaka_danmu_rust*.so
 .env
 .git
 .gitignore

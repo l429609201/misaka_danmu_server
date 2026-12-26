@@ -238,6 +238,8 @@ export default {
 
   // 版本信息弹窗
   versionModal: {
+    nativeTitle: 'Rust 原生加速', nativeMissing: '组件未安装或不兼容', nativeFeatures: '可用计算能力',
+    nativeError: '加速设置保存失败', nativeRetry: '组件状态读取失败，点击重试',
     title: '版本信息',
     currentVersion: '当前版本',
     latestVersion: '最新版本',
