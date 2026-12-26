@@ -676,9 +676,9 @@ class TaskQueryRepository:
             return (None, "失败")
 
         # 尝试从描述中解析执行任务ID
-        # 描述格式示例: "已触发执行任务: abc-123-def"
+        # 兼容调度任务和自动导入（库内源、最佳匹配源）的成功描述
         if description:
-            match = re.search(r"已触发执行任务:\s*([a-f0-9\-]+)", description)
+            match = re.search(r"(?:已触发执行任务|执行任务ID):\s*([a-f0-9\-]+)", description)
             if match:
                 execution_task_id = match.group(1)
                 # 查询执行任务的状态
