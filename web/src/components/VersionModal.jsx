@@ -68,30 +68,47 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
 
   // 独立于版本和 Docker 请求，避免外部检查失败阻塞开关。
   const [native, setNative] = useState(null)
-  const [savingNative, setSavingNative] = useState(false)
+  const [savingNative, setSavingNative] = useState(null)
+  const [refreshingNative, setRefreshingNative] = useState(false)
   const nativeRequest = useRef(0)
   const refreshNative = useCallback(async () => {
     const id = ++nativeRequest.current
+    setRefreshingNative(true)
     try {
       const { data } = await getNativeStatus()
       if (id === nativeRequest.current) setNative(data)
     } catch {
       if (id === nativeRequest.current) setNative(false)
+    } finally {
+      if (id === nativeRequest.current) setRefreshingNative(false)
     }
   }, [])
   useEffect(() => {
     if (open) refreshNative()
-    return () => { nativeRequest.current++ }
+    else nativeRequest.current++
   }, [open, refreshNative])
-  const toggleNative = async checked => {
-    setSavingNative(true)
+  const capabilities = native?.capabilities ?? []
+  // 未安装的能力也可能有回退统计；旧版服务没有 disabled 字段，只展示能力名称。
+  const operations = [...new Set([...capabilities, ...Object.keys(native?.statistics ?? {})])]
+  const nativeBusy = refreshingNative || savingNative !== null
+  const toggleNative = async (checked, operation = null) => {
+    if (nativeBusy) return
+    setSavingNative(operation ?? true)
     try {
-      await setConfig('rustAccelerationEnabled', String(checked))
+      if (operation === null) {
+        await setConfig('rustAccelerationEnabled', String(checked))
+      } else {
+        // 全量写回禁用列表，保留当前扩展未提供的其他配置。
+        const disabled = new Set(native.disabled)
+        if (checked) disabled.delete(operation)
+        else disabled.add(operation)
+        await setConfig('rustDisabledOperations', JSON.stringify([...disabled]))
+      }
     } catch {
       messageApi.error(t('versionModal.nativeError'))
     } finally {
       await refreshNative()
-      setSavingNative(false)
+      setSavingNative(null)
     }
   }
 
@@ -342,7 +359,7 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
       styles={{ body: { maxHeight: isMobile ? 'calc(100vh - 120px)' : 'none', overflow: isMobile ? 'hidden' : 'visible', display: 'flex', flexDirection: 'column' } }}
     >
       <Spin spinning={loading}>
-        <div className={isMobile ? 'flex flex-col' : 'space-y-4'} style={isMobile ? { maxHeight: 'calc(100vh - 160px)' } : {}}>
+        <div className={isMobile ? 'space-y-2 overflow-y-auto' : 'space-y-4'} style={isMobile ? { maxHeight: 'calc(100vh - 160px)' } : {}}>
           {/* 当前版本 */}
           <div className="flex items-center justify-between">
             <Text>{t('versionModal.currentVersion')}</Text>
@@ -367,16 +384,53 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
           <Divider />
           <div className="flex items-center justify-between">
             <Text>{t('versionModal.nativeTitle')}</Text>
-            <Switch aria-label={t('versionModal.nativeTitle')} checked={!!native?.configured}
-              loading={savingNative} disabled={!native || (!native.available && !native.configured)} onChange={toggleNative} />
+            <div className="flex items-center gap-2">
+              <Button type="text" size="small" icon={<SyncOutlined />} aria-label={t('versionModal.nativeRefresh')}
+                loading={refreshingNative} disabled={nativeBusy} onClick={refreshNative} />
+              <Switch aria-label={t('versionModal.nativeTitle')} checked={!!native?.configured}
+                loading={savingNative === true} disabled={nativeBusy || !native || (!native.available && !native.configured)}
+                onChange={checked => toggleNative(checked)} />
+            </div>
           </div>
-          {native === false ? <Button type="link" onClick={refreshNative}>{t('versionModal.nativeRetry')}</Button> : native && (
+          {native === false ? <Button type="link" disabled={nativeBusy} onClick={refreshNative}>{t('versionModal.nativeRetry')}</Button> : native && (
             <div className="mt-2 break-words">
               <Tag color={native.enabled ? 'green' : 'default'}>{native.enabled ? 'Rust' : 'Python'}</Tag>
               <Text type="secondary">{native.available ? `v${native.version} · API ${native.api_version}` : t('versionModal.nativeMissing')}</Text>
-              {native.capabilities.length > 0 && <details><summary>{t('versionModal.nativeFeatures')} ({native.capabilities.length})</summary>
-                {native.capabilities.map(name => <Tag key={name}>{name}</Tag>)}
-              </details>}
+              {native.architecture && <Text type="secondary"> · {native.architecture}</Text>}
+              {operations.length > 0 && (
+                <details className="mt-2">
+                  <summary className="cursor-pointer">{t('versionModal.nativeFeatures')} ({capabilities.length}/{operations.length})</summary>
+                  {native.statistics && <Text type="secondary" className="!text-xs">{t('versionModal.nativeStatsHint')}</Text>}
+                  <div className="max-h-72 overflow-y-auto pr-1">
+                    {operations.map(name => {
+                      const stats = native.statistics?.[name]
+                      return (
+                        <div key={name} className="py-2 border-b" style={{ borderColor: 'var(--color-border)' }}>
+                          <div className="flex items-center justify-between gap-2">
+                            <code className="break-all">{name}</code>
+                            {!capabilities.includes(name) ? <Tag>{t('versionModal.nativeUnavailable')}</Tag> : Array.isArray(native.disabled) && (
+                              <Switch size="small" aria-label={name} checked={!native.disabled.includes(name)}
+                                loading={savingNative === name} disabled={nativeBusy || !native.configured}
+                                onChange={checked => toggleNative(checked, name)} />
+                            )}
+                          </div>
+                          {stats && (
+                            <div className="flex flex-wrap gap-x-3 text-xs tabular-nums mt-1" style={{ color: 'var(--color-text-secondary)' }}>
+                              <span>{t('versionModal.nativeCalls')} {stats.calls}</span>
+                              <span>{t('versionModal.nativeHits')} {stats.hits}</span>
+                              <span>{t('versionModal.nativeFallbacks')} {stats.fallbacks}</span>
+                              <span>{t('versionModal.nativeErrors')} {stats.errors}</span>
+                              <span>{t('versionModal.nativeSkipped')} {stats.skipped}</span>
+                              <span>{t('versionModal.nativeTime')} {stats.totalMs} ms</span>
+                              <span>{t(name === 'parse_xml' ? 'versionModal.nativeMinChars' : 'versionModal.nativeMinSize')} {stats.minSize}</span>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </details>
+              )}
             </div>
           )}
           {/* Docker 状态 */}
@@ -536,7 +590,7 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
                 >
                   {t('versionModal.changelog')}
                 </Button>
-                <Button onClick={() => loadData()} icon={<SyncOutlined />} size="small">
+                <Button onClick={() => { loadData(); refreshNative() }} disabled={nativeBusy} icon={<SyncOutlined />} size="small">
                   {t('common.refresh')}
                 </Button>
                 {updateInfo?.releaseUrl && (
@@ -596,7 +650,7 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
                 )}
               </div>
               <div className="flex gap-2">
-                <Button onClick={() => loadData()} icon={<SyncOutlined />}>
+                <Button onClick={() => { loadData(); refreshNative() }} disabled={nativeBusy} icon={<SyncOutlined />}>
                   {t('common.refresh')}
                 </Button>
                 {dockerStatus?.canUpdate && (

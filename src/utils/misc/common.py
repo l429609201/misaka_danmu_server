@@ -231,8 +231,9 @@ def sample_comments_evenly(comments: List[Dict[str, Any]], target_count: int) ->
 
     logger.debug(f"弹幕采样详情: 时间范围 {min_time:.1f}s - {max_time:.1f}s (总时长 {time_duration:.1f}s), 分成 {total_segments} 段 (每段 {SEGMENT_DURATION}s)")
 
-    # 为每个时间段分配弹幕
-    segments = [[] for _ in range(total_segments)]
+    # 只为有弹幕的区间分配内存，异常时间轴也不能按时长创建空列表。
+    # 输入已排序，字典插入顺序与原时间桶顺序一致；空桶不参与余数分配。
+    occupied: dict[int, list] = {}
 
     for time_seconds, comment in timed_comments:
         # 计算当前弹幕属于哪个时间段
@@ -242,7 +243,10 @@ def sample_comments_evenly(comments: List[Dict[str, Any]], target_count: int) ->
         if segment_index >= total_segments:
             segment_index = total_segments - 1
 
-        segments[segment_index].append(comment)
+        occupied.setdefault(segment_index, []).append(comment)
+
+    segments = list(occupied.values())
+    bucket_ids = list(occupied)
 
     # === 按密度比例分配配额 ===
     # 计算每段的弹幕密度权重
@@ -316,7 +320,7 @@ def sample_comments_evenly(comments: List[Dict[str, Any]], target_count: int) ->
                 'sampled': quota,
                 'remaining': len(segment) - quota
             })
-            logger.debug(f"时间段 {i} ({i*SEGMENT_DURATION:.0f}s-{(i+1)*SEGMENT_DURATION:.0f}s): 从 {len(segment)} 条中等间隔采样 {quota} 条")
+            logger.debug('时间段 %s: 从 %s 条中等间隔采样 %s 条', bucket_ids[i], len(segment), quota)
         else:
             # 弹幕不足,全部采样
             sampled_comments.extend(segment)
@@ -327,7 +331,7 @@ def sample_comments_evenly(comments: List[Dict[str, Any]], target_count: int) ->
                 'remaining': 0,
                 'deficit': quota - len(segment)
             })
-            logger.debug(f"时间段 {i} ({i*SEGMENT_DURATION:.0f}s-{(i+1)*SEGMENT_DURATION:.0f}s): 弹幕不足,全部采样 {len(segment)} 条 (缺口 {quota - len(segment)} 条)")
+            logger.debug('时间段 %s: 弹幕不足，全部采样 %s 条', bucket_ids[i], len(segment))
 
     # === 补充缺口 ===
     total_deficit = sum(stat.get('deficit', 0) for stat in segment_stats)

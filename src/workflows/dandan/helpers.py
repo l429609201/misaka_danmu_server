@@ -11,11 +11,6 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.services.service_container import get_database_service
-# 缓存统一经服务协调，数据库回退仍复用调用方事务。
-from src.services.cache_service import get_cache_service
-
-# 常量已迁移到纯工具层，避免依赖不存在的同包模块。
 from src.schemas.dandan.constants import (
     EPISODE_MAPPING_CACHE_PREFIX,
     FALLBACK_SEARCH_CACHE_PREFIX,
@@ -23,6 +18,10 @@ from src.schemas.dandan.constants import (
     USER_LAST_BANGUMI_CHOICE_PREFIX,
     USER_LAST_BANGUMI_CHOICE_TTL,
 )
+from src.services.cache_service import get_cache_service
+from src.services.rust_acceleration_service import get_rust_acceleration_service
+from src.services.service_container import get_database_service
+from src.utils.parsing.filename_parser import format_episode_ranges as _fmt
 
 logger = logging.getLogger(__name__)
 
@@ -203,7 +202,6 @@ async def get_episode_mapping(session: AsyncSession, episode_id: int) -> Optiona
 
 def format_episode_ranges(episodes: List[int]) -> str:
     """将分集列表格式化为简洁的范围表示 — 委托给统一模块"""
-    from src.utils.filename_parser import format_episode_ranges as _fmt
     return _fmt(episodes, separator=",")
 
 
@@ -233,19 +231,10 @@ async def update_episode_mappings(
     """一次更新全部分集映射，旧搜索缓存只扫描一次，每个缓存只写一次。"""
     if not episode_indices:
         return
-    real_ids = {int(str(episode_id)[2:8]) for episode_id in episode_indices}
-    if len(real_ids) != 1:
-        raise ValueError("一次切源只能更新同一作品的分集映射")
-    real_anime_id = real_ids.pop()
-    timestamp = time.time()
-    entries = {
-        f"{EPISODE_MAPPING_CACHE_PREFIX}{episode_id}": ({
-            "provider": provider, "media_id": media_id,
-            "episode_index": index, "original_title": original_title,
-            "season": season, "timestamp": timestamp,
-        }, 10800)
-        for episode_id, index in episode_indices.items()
-    }
+    # 只委托纯计算；旧会话修复、覆盖顺序与一次性发布仍由工作流负责。
+    real_anime_id, entries = get_rust_acceleration_service().episode_mappings(
+        episode_indices, provider, media_id, original_title, season, time.time()
+    )
     service = get_cache_service()
     db = get_database_service()
     # 仅兼容旧下划线命名的搜索会话；新版候选源身份不得被全局覆盖。

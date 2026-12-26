@@ -240,6 +240,10 @@ export default {
   versionModal: {
     nativeTitle: 'Rust acceleration', nativeMissing: 'Extension missing or incompatible', nativeFeatures: 'Available operations',
     nativeError: 'Could not save acceleration settings', nativeRetry: 'Could not load extension status. Retry',
+    nativeRefresh: 'Refresh acceleration status and statistics', nativeUnavailable: 'Unavailable',
+    nativeStatsHint: 'Totals since this process started. Fallbacks include errors. Calls are skipped when acceleration is off or policy conditions are not met.',
+    nativeCalls: 'Calls', nativeHits: 'Hits', nativeFallbacks: 'Fallbacks', nativeErrors: 'Errors',
+    nativeSkipped: 'Skipped', nativeTime: 'Total native time', nativeMinSize: 'Min. input size', nativeMinChars: 'Min. characters',
     title: 'Version Info',
     currentVersion: 'Current Version',
     latestVersion: 'Latest Version',

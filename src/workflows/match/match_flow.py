@@ -38,7 +38,9 @@ from src.services.service_container import (
 )
 from src.services.config_service import get_config_service
 from src.workflows.match.helpers import library_match_response, parse_filename_for_match
-from src.workflows.match.online_selection import filter_online_series_candidates, mapped_source_episode, online_type_matches
+from src.workflows.match.online_selection import (
+    filter_online_series_candidates, mapped_source_episode, online_type_matches, score_online_candidates,
+)
 from src.schemas.dandan.constants import (
     FALLBACK_SEARCH_CACHE_PREFIX,
     FALLBACK_SEARCH_CACHE_TTL,
@@ -672,47 +674,10 @@ async def get_match_for_item(
                     source_settings = await db.scraper.get_all_scraper_settings()
                 source_order_map = {s['providerName']: s['displayOrder'] for s in source_settings}
 
-                def calculate_match_score(result):
-                    """计算匹配分数，分数越高越优先"""
-                    score = 0
-
-                    # 1. 类型匹配 (最高优先级，+1000分)
-                    if online_type_matches(result.type, is_movie):
-                        score += 1000
-                        logger.debug(f"  - {result.provider} - {result.title}: 类型匹配 +1000")
-
-                    # 2. 标题相似度 (0-100分，使用严格字符串相似度，避免 token_set_ratio 忽略额外 token)
-                    similarity = fuzz.ratio(base_title, result.title)
-                    score += similarity
-                    logger.debug(f"  - {result.provider} - {result.title}: 相似度{similarity} +{similarity}")
-
-                    # 3. 年份匹配 (如果有年份信息，匹配+50分，不匹配-200分)
-                    parsed_year = parsed_info.get("year")
-                    if parsed_year and result.year:
-                        if str(result.year) == str(parsed_year):
-                            score += 50
-                            logger.debug(f"  - {result.provider} - {result.title}: 年份匹配({parsed_year}) +50")
-                        else:
-                            score -= 200
-                            logger.debug(f"  - {result.provider} - {result.title}: 年份不匹配({parsed_year}≠{result.year}) -200")
-
-                    # 4. 季度匹配 (电视剧才判；同名不同季必须靠季度区分，权重高于标题/年份)
-                    #    修复：此前打分不含季度，导致搜"爱情公寓 S01"时第1季与第2季标题相似度均为100、
-                    #    源优先级相同 → 两季得分完全一样。季度匹配 +500 / 不匹配 -500 以拉开差距。
-                    if not is_movie and season is not None and getattr(result, "season", None) is not None:
-                        if result.season == season:
-                            score += 500
-                            logger.debug(f"  - {result.provider} - {result.title}: 季度匹配(S{season}) +500")
-                        else:
-                            score -= 500
-                            logger.debug(f"  - {result.provider} - {result.title}: 季度不匹配(S{season}≠S{result.season}) -500")
-
-                    return score
-
-                # 【性能优化】按分数排序 + 缓存分数（避免日志打印时重复计算）
-                score_cache = {}  # 缓存每个结果的分数
-                for result in all_results:
-                    score_cache[id(result)] = calculate_match_score(result)
+                # 同名不同季按季度拉开分差；排序、日志和后续选择共享一次批量计算。
+                score_cache = score_online_candidates(
+                    all_results, title=base_title, is_movie=is_movie, year=parsed_info.get('year'), season=season,
+                )
 
                 sorted_results = sorted(
                     all_results,
@@ -863,7 +828,7 @@ async def get_match_for_item(
                             first_result = sorted_results[0]
                             type_matched = online_type_matches(first_result.type, is_movie)
                             similarity = fuzz.token_set_ratio(base_title, first_result.title)
-                            score = score_cache.get(id(first_result), calculate_match_score(first_result))
+                            score = score_cache[id(first_result)]
 
                             # 必须满足：类型匹配 AND 相似度 >= 70%
                             if type_matched and similarity >= 70:
@@ -908,7 +873,7 @@ async def get_match_for_item(
                             first_result = sorted_results[0]
                             type_matched = online_type_matches(first_result.type, is_movie)
                             similarity = fuzz.token_set_ratio(base_title, first_result.title)
-                            score = score_cache.get(id(first_result), calculate_match_score(first_result))
+                            score = score_cache[id(first_result)]
 
                             # 必须满足：类型匹配 AND 相似度 >= 70%
                             if type_matched and similarity >= 70:

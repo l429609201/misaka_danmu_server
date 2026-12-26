@@ -259,14 +259,17 @@ async def merge_episodes_danmaku(
             if len(episodes) != len(ids):
                 raise ValueError("部分源分集不存在")
             source_id = episodes[ids[0]].sourceId
-            comments = []
+            batches = []
             for item in source_episodes:
                 source = episodes[item['episodeId']]
-                comments.extend(shift_comments(await ctx.read(source), item.get('offsetSeconds', 0)))
+                batches.append((await ctx.read(source), item.get('offsetSeconds', 0)))
+            # 只合并用户选定的分集，各自偏移后再按请求顺序决定去重优先级。
+            comments = await get_rust_acceleration_service().execute_async(
+                'danmaku.merge_sources', batches, deduplicate,
+            )
+            del batches
             if not comments:
                 raise ValueError("没有收集到任何弹幕")
-            # 计算层只返回排序结果，建集及文件补偿继续留在事务中。
-            comments = await get_rust_acceleration_service().execute_async('danmaku.merge', comments, deduplicate)
             target = await ctx.db.episode.get_by_source_and_index(source_id, target_episode_index)
             if target and not (delete_sources and target.id in episodes):
                 raise ValueError(f"目标集数 {target_episode_index} 已存在")

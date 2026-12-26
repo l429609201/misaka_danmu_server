@@ -5,8 +5,9 @@
 import logging
 from typing import Any, Dict
 
-from src.services.file_storage_service import get_file_storage_service
 from src.services.database_service import DatabaseService
+from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.storage.local_danmaku_scanner import LocalDanmakuScanner
 
 logger = logging.getLogger(__name__)
@@ -20,8 +21,9 @@ async def scan_local_danmaku_flow(
     # 同一变更锁覆盖解析至引用提交，避免扫描期间文件被合作删除入口移除。
     fs = get_file_storage_service()
     async with fs.danmaku_mutation():
-        scanner = LocalDanmakuScanner()
-        result = await scanner.scan_directory(scan_path)
+        scanner = LocalDanmakuScanner(fs, get_rust_acceleration_service().extract_season_episode_batch)
+        # 取消时等扫描线程收尾再释放文件变更锁。
+        result = await wait_for_settlement(scanner.scan_directory(scan_path))
         records = result.pop("records")
         async with db.transaction():
             # 扫描只替换索引，不删除用户源文件；提交失败保留原索引。

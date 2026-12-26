@@ -1,4 +1,10 @@
-"""只保留进程内开关，工具调用不查询配置服务。"""
+"""进程内原生能力、执行策略和固定大小的累计统计，不保存参数或返回对象。"""
+import platform
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
+from time import perf_counter_ns
 from typing import Any, Callable
 
 try:
@@ -18,7 +24,42 @@ else:
 _enabled = False
 _operations = ('generate_xml', 'parse_xml', 'normalize_batch', 'sample_indices',
                'format_output', 'repeat_indices', 'filter_literals', 'candidate_masks',
-               'merge_order', 'adjust_times')
+               'merge_order', 'adjust_times', 'playback_pipeline', 'filter_regex',
+               'normalize_search_titles', 'fallback_match_scores', 'episode_mappings',
+               'density', 'merge_sources', 'playback_timing', 'extract_season_episode_batch')
+_disabled: frozenset[str] = frozenset()
+# 离线基准按批量行数分流；单独排序在 8192 行仍落后，32768 行才有收益。
+_thresholds = {
+    'candidate_masks': 64, 'filter_regex': 1024, 'merge_order': 32768,
+    'filter_literals': 64, 'repeat_indices': 64, 'sample_indices': 64,
+    'playback_pipeline': 64, 'density': 64, 'merge_sources': 64, 'playback_timing': 64,
+    'episode_mappings': 32, 'extract_season_episode_batch': 32,
+    'normalize_search_titles': 8192, 'fallback_match_scores': 1024,
+}
+_override: ContextVar[dict[str, int]] = ContextVar('native_thresholds', default={})
+_lock = Lock()
+_stats = {name: dict(hits=0, fallbacks=0, skipped=0, errors=0, ns=0) for name in _operations}
+
+
+@contextmanager
+def override_thresholds(values: dict[str, int]) -> Iterator[None]:
+    """基准测试仅覆盖当前上下文，退出时恢复正常策略。"""
+    token = _override.set(dict(values))
+    try:
+        yield
+    finally:
+        _override.reset(token)
+
+
+def set_disabled(names: frozenset[str]) -> None:
+    """整批替换分项配置，避免读取到更新一半的集合。"""
+    global _disabled
+    _disabled = names
+
+
+def is_disabled(name: str) -> bool:
+    """组合计算也需要尊重单项开关。"""
+    return name in _disabled
 
 
 def configure(enabled: bool) -> None:
@@ -27,18 +68,53 @@ def configure(enabled: bool) -> None:
     _enabled = enabled
 
 
-def resolve(name: str) -> Callable[..., Any] | None:
-    """仅分发接口版本兼容且已实现的已知函数。"""
-    if not _enabled or name not in _operations or getattr(_extension, 'API_VERSION', None) != 1:
+def resolve(name: str, size: int | None = None) -> Callable[..., Any] | None:
+    """决策跳过、调用回退与有效空结果分开统计，锁不跨越原生计算。"""
+    if name not in _stats:
         return None
+    counts = _stats[name]
+    minimum = _override.get().get(name, _thresholds.get(name, 0))
     func = getattr(_extension, name, None)
-    return func if callable(func) else None
+    if not _enabled or is_disabled(name) or (size is not None and size < minimum):
+        with _lock:
+            counts['skipped'] += 1
+        return None
+    if getattr(_extension, 'API_VERSION', None) != 1 or not callable(func):
+        with _lock:
+            counts['fallbacks'] += 1
+        return None
+
+    def measured(*args: Any, **kwargs: Any) -> Any:
+        start = perf_counter_ns()
+        error = False
+        try:
+            result = func(*args, **kwargs)
+        except (TypeError, ValueError, OverflowError, RuntimeError, OSError):
+            # 不捕获进程退出、取消和内存耗尽等不可恢复错误。
+            error = True
+            result = None
+        elapsed = perf_counter_ns() - start
+        with _lock:
+            counts['hits' if result is not None else 'fallbacks'] += 1
+            counts['errors'] += int(error)
+            counts['ns'] += elapsed
+        return result
+
+    return measured
 
 
 def status() -> dict[str, Any]:
     """区分配置意图、二进制可用性和实际生效状态。"""
     supported = [key for key in _operations if getattr(_extension, 'API_VERSION', None) == 1
                  and callable(getattr(_extension, key, None))]
-    return dict(configured=_enabled, available=bool(supported), enabled=_enabled and bool(supported),
+    with _lock:
+        snapshot = {name: row.copy() for name, row in _stats.items()}
+    for name, row in snapshot.items():
+        row['calls'] = row['hits'] + row['fallbacks'] + row['skipped']
+        row['totalMs'] = round(row.pop('ns') / 1_000_000, 6)
+        row['minSize'] = _thresholds.get(name, 0)
+    disabled = _disabled
+    return dict(configured=_enabled, available=bool(supported), enabled=_enabled and bool(set(supported) - disabled),
+                architecture=platform.machine(), disabled=sorted(disabled), statistics=snapshot,
                 api_version=getattr(_extension, 'API_VERSION', None),
                 version=getattr(_extension, 'VERSION', None), capabilities=supported, import_error=_error)

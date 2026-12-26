@@ -6,7 +6,6 @@
 """
 
 import logging
-from collections import defaultdict
 from math import isfinite
 from typing import Optional, Dict, Any, List
 
@@ -56,67 +55,10 @@ class DanmakuEditWorkflow:
             logger.error(f"读取弹幕文件失败: {e}")
             return None
         
-        if not comments:
-            return {
-                "episodeId": episode_id,
-                "totalCount": 0,
-                "timeRange": {"start": 0, "end": 0},
-                "sources": [],
-                "distribution": [],
-                "comments": []
-            }
-        
-        # 统计工具统一顶部导入，避免业务方法内延迟导入。
+        # 整批统计与预览排序移出事件循环；分集身份仍由编排层提供。
+        detail = await get_rust_acceleration_service().execute_async('danmaku.density', comments)
+        return {'episodeId': episode_id, **detail}
 
-        # 统计来源分布
-        source_counts = defaultdict(int)
-        for comment in comments:
-            p_attr = comment.get('p', '')
-            if '[' in p_attr and ']' in p_attr:
-                source_tag = p_attr[p_attr.rfind('[') + 1:p_attr.rfind(']')]
-                source_counts[source_tag] += 1
-            else:
-                source_counts['unknown'] += 1
-        
-        sources = [{"name": name, "count": count} for name, count in source_counts.items()]
-        
-        # 计算时间范围
-        times = [comment.get('t', 0) for comment in comments]
-        time_start = min(times) if times else 0
-        time_end = max(times) if times else 0
-        
-        # 计算每分钟弹幕分布
-        distribution = defaultdict(int)
-        for comment in comments:
-            minute = int(comment.get('t', 0) // 60)
-            distribution[minute] += 1
-        
-        max_minute = int(time_end // 60) + 1
-        distribution_list = [{"minute": m, "count": distribution.get(m, 0)} for m in range(max_minute)]
-        
-        # 弹幕预览（前100条，按时间排序）
-        sorted_comments = sorted(comments, key=lambda x: x.get('t', 0))
-        preview_comments = []
-        for comment in sorted_comments[:100]:
-            p_attr = comment.get('p', '')
-            source = 'unknown'
-            if '[' in p_attr and ']' in p_attr:
-                source = p_attr[p_attr.rfind('[') + 1:p_attr.rfind(']')]
-            preview_comments.append({
-                "time": comment.get('t', 0),
-                "content": comment.get('m', ''),
-                "source": source
-            })
-        
-        return {
-            "episodeId": episode_id,
-            "totalCount": len(comments),
-            "timeRange": {"start": time_start, "end": time_end},
-            "sources": sources,
-            "distribution": distribution_list,
-            "comments": preview_comments
-        }
-    
     async def get_danmaku_comments_page(
         self,
         episode_id: int,

@@ -19,8 +19,8 @@ class DanmakuService:
         """注入数据库服务，不接收 Session 或自行实例化仓储。"""
         self._database_service = database_service
 
-    async def fetch_comments(self, episode_id: int) -> List[Dict[str, Any]]:
-        """在调用方事务中读取弹幕，缓存与文件错误不影响后备流程。"""
+    async def fetch_comments(self, episode_id: int, *, file_path: str | None = None) -> List[Dict[str, Any]]:
+        """批量查询过路径时在事务外读取；未传路径时仍使用调用方事务。"""
         cache_key = f"fetch_comments_{episode_id}"
         cache = None
         try:
@@ -31,13 +31,15 @@ class DanmakuService:
         except Exception:
             pass
 
-        db = self._database_service or get_database_service()
-        episode = await db.episode.get_by_id(episode_id)
-        if not episode or not episode.danmakuFilePath:
+        if file_path is None:
+            db = self._database_service or get_database_service()
+            episode = await db.episode.get_by_id(episode_id)
+            file_path = episode.danmakuFilePath if episode else None
+        if not file_path:
             return []
         try:
             fs = get_file_storage_service()
-            absolute_path = fs.resolve_fs_path(episode.danmakuFilePath)
+            absolute_path = fs.resolve_fs_path(file_path)
             if not absolute_path:
                 return []
             xml_content = await fs.read_text(absolute_path)
@@ -51,5 +53,5 @@ class DanmakuService:
                     pass
             return result
         except Exception as exc:
-            logger.error("读取或解析弹幕文件失败: %s。错误: %s", episode.danmakuFilePath, exc, exc_info=True)
+            logger.error("读取或解析弹幕文件失败: %s。错误: %s", file_path, exc, exc_info=True)
             return []

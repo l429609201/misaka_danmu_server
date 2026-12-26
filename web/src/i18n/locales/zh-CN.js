@@ -240,6 +240,10 @@ export default {
   versionModal: {
     nativeTitle: 'Rust 原生加速', nativeMissing: '组件未安装或不兼容', nativeFeatures: '可用计算能力',
     nativeError: '加速设置保存失败', nativeRetry: '组件状态读取失败，点击重试',
+    nativeRefresh: '刷新加速状态与统计', nativeUnavailable: '不可用',
+    nativeStatsHint: '统计自当前进程启动后累计。回退包含错误；跳过表示开关关闭或未满足加速条件。',
+    nativeCalls: '调用', nativeHits: '命中', nativeFallbacks: '回退', nativeErrors: '错误',
+    nativeSkipped: '跳过', nativeTime: '原生总耗时', nativeMinSize: '最小输入规模', nativeMinChars: '最少字符数',
     title: '版本信息',
     currentVersion: '当前版本',
     latestVersion: '最新版本',

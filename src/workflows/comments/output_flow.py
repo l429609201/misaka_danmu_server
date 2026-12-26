@@ -25,15 +25,12 @@ async def apply_output_config(
     """每次请求应用显示配置并生成 API 弹幕；配置读取错误向调用方传播。"""
     # 点赞和简繁工具会原地修改，必须隔离缓存及调用方持有的数据。
     service = get_rust_acceleration_service()
-    attrs = service.normalize_batch(comments_data)
-    comments = [dict(item, p=p) for item, p in zip(comments_data, attrs, strict=True)]
     limit = int(await config_service.get('danmakuOutputLimitPerSource', '-1'))
-    if limit > 0:
-        comments = service.sample(comments, limit)
+    patterns = ''
     if str(await config_service.get('danmakuBlacklistEnabled', 'false')).lower() == 'true':
-        comments = service.filter_comments(
-            comments, await config_service.get('danmakuBlacklistPatterns', ''),
-        )
+        patterns = await config_service.get('danmakuBlacklistPatterns', '')
+    # 跨语言转换和不兼容规则的 Python 回退也不占用事件循环。
+    comments = await service.execute_async('danmaku.prepare_playback', comments_data, limit, patterns)
     likes_enabled = str(await config_service.get('danmakuLikesOutputEnabled', 'true')).lower() == 'true'
     likes_style = await config_service.get('danmakuLikesStyle', 'heart_white')
     if not likes_enabled or likes_style == 'off':

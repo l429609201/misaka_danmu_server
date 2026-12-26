@@ -41,7 +41,7 @@ from threading import RLock
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
-from typing import AsyncIterator, Awaitable, BinaryIO, List, Optional, Set, TypeVar
+from typing import AsyncIterator, Awaitable, BinaryIO, Iterator, List, Optional, Set, TypeVar
 
 from src.core.env import is_docker_environment as _is_docker_environment
 
@@ -159,6 +159,11 @@ class FileStorageService:
     def resource_is_dir(path: Path) -> bool:
         """检查目录。"""
         return path.is_dir()
+
+    @staticmethod
+    def resource_walk(path: str) -> Iterator[tuple[str, list[str], list[str]]]:
+        """供工作线程按原目录顺序遍历资源，不跟随目录符号链接。"""
+        return os.walk(path)
 
     @staticmethod
     def resource_iterdir(path: Path) -> List[Path]:

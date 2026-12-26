@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # ✅ 添加 DatabaseService 导入
 from src.services.database_service import DatabaseService
-from src.services.rust_acceleration_service import RUST_ACCEL_KEY, get_rust_acceleration_service
+from src.services.rust_acceleration_service import RUST_ACCEL_KEY, RUST_DISABLED_KEY, get_rust_acceleration_service
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +91,7 @@ class ConfigService:
             key: 配置键
             value: 配置值
         """
+        disabled = get_rust_acceleration_service().parse_disabled(value) if key == RUST_DISABLED_KEY else None
         async with self._db.transaction():
             await self._db.config.upsert(key, value)
 
@@ -98,6 +99,8 @@ class ConfigService:
         self.invalidate(key)
         if key == RUST_ACCEL_KEY:
             get_rust_acceleration_service().configure(value)
+        elif disabled is not None:
+            get_rust_acceleration_service().configure_disabled(disabled)
         logger.debug(f"配置已更新: {key}")
 
     async def register_defaults(self, defaults: Dict[str, Tuple[Any, str]]) -> None:

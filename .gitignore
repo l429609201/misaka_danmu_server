@@ -47,6 +47,13 @@ misaka-relay/
 # 原生计算组件独立维护，主仓只保留 Python 适配与回归。
 /rust/
 !tests/test_native_acceleration.py
+!tests/test_native_runtime.py
+!tests/test_native_playback.py
+!tests/test_native_filenames.py
+!tests/test_native_mapping.py
+!tests/test_native_matching.py
+!tests/test_native_fusion.py
+!tests/test_native_auto_merge.py
 FEATURE_IDEAS.md
 AGENTS.md
 .sanshu-memory/memories.json

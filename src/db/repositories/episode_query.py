@@ -33,6 +33,37 @@ class EpisodeQueryRepository:
         """
         self._session = session
 
+    async def list_playback_sources(self, episode_id: int, related: bool) -> List[Dict[str, Any]]:
+        """一次取得播放快照；作品 ID 已固定季度，不以同名或外部编号联表。"""
+        stmt = (
+            select(
+                Episode.id, Episode.episodeIndex, Episode.danmakuFilePath,
+                Episode.fetchedAt, Episode.commentCount, AnimeSource.providerName,
+                Anime.id.label('animeId'), Anime.title.label('animeTitle'),
+                Anime.season, Anime.imageUrl, Anime.localImagePath,
+            )
+            .select_from(Episode)
+            .join(AnimeSource, AnimeSource.id == Episode.sourceId)
+            .join(Anime, Anime.id == AnimeSource.animeId)
+        )
+        if related:
+            anchor = aliased(Episode)
+            origin = aliased(AnimeSource)
+            # 始终保留显式请求用于单源播放；扩展项只能来自已启用平台。
+            stmt = (
+                stmt.join(origin, origin.animeId == Anime.id)
+                .join(anchor, and_(anchor.sourceId == origin.id, anchor.id == episode_id,
+                                   anchor.episodeIndex == Episode.episodeIndex))
+                .outerjoin(Scraper, Scraper.providerName == AnimeSource.providerName)
+                .add_columns(Scraper.isEnabled)
+                .where(or_(Episode.id == episode_id, Scraper.isEnabled.is_(True)))
+                .order_by(case((Episode.id == episode_id, 0), else_=1), AnimeSource.sourceOrder, Episode.id)
+            )
+        else:
+            stmt = stmt.where(Episode.id == episode_id)
+        result = await self._session.execute(stmt)
+        return [dict(row) for row in result.mappings()]
+
     async def count_by_anime_ids(self, anime_ids: List[int]) -> Dict[int, int]:
         """批量统计作品下所有数据源的分集数，保留重复集数计数。"""
         if not anime_ids:

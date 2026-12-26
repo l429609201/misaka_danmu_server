@@ -36,7 +36,6 @@ from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.parsing.search_features import is_cjk_dominant as _is_cjk_dominant
 from src.services.cache_service import get_cache_service
 from src.utils import parse_search_keyword
-from src.utils.misc.converter import convert_title_t2s
 
 # 源优先级映射：与 compute_score 的 provider_order 契约同源，统一由 scoring 提供
 from src.workflows.search.scoring import load_provider_order
@@ -496,20 +495,12 @@ async def unified_search(
     if use_title_filtering:  # 移除别名数量限制,即使只有原始搜索词也要过滤
         await progress_callback(60, "过滤搜索结果...")
 
-        def normalize_for_filtering(title: str) -> str:
-            if not title: return ""
-            # why: 只剥掉括号符号，保留括号内的内容。
-            # 原先的 re.sub(r'[\[【(（].*?[\]】)）]', ...) 会把 "【我推的孩子】 第二季"
-            # 处理成 "第二季"——这是无意义的通用词，fuzz.partial_ratio 会让所有含"第二季"
-            # 的搜索结果（如"蜡笔小新 第二季"）都通过过滤，产生大量误包含。
-            # 正确做法是只移除括号符号本身，保留内容：
-            #   "【我推的孩子】 第二季" → "我推的孩子 第二季"
-            #   "【我推的孩子】"       → "我推的孩子"
-            #   "[1080P][剧名]"       → "1080P剧名"（含质量标识也不影响匹配精度）
-            cleaned = convert_title_t2s(re.sub(r'[【】\[\]（）()]', '', title).strip())
-            return cleaned.lower().replace(" ", "").replace("：", ":").strip()
-
-        normalized_filter_aliases = {normalize_for_filtering(alias) for alias in filter_aliases if alias}
+        # 别名和源标题共用一批繁简转换；仅去括号符号，避免「【我推的孩子】 第二季」丢失作品名。
+        acceleration = get_rust_acceleration_service()
+        aliases = [alias for alias in filter_aliases if alias]
+        normalized = acceleration.normalize_search_titles(aliases + [item.title for item in all_results])
+        normalized_filter_aliases = set(normalized[:len(aliases)])
+        titles = normalized[len(aliases):]
         filtered_results = []
 
         # 优化：创建相似度缓存字典
@@ -529,8 +520,7 @@ async def unified_search(
 
         # 固定别名顺序以对齐位图；匹配阈值及相似度仍由原算法决定。
         aliases_in_order = list(normalized_filter_aliases)
-        titles = [normalize_for_filtering(item.title) for item in all_results]
-        masks = get_rust_acceleration_service().candidate_masks(titles, aliases_in_order)
+        masks = acceleration.candidate_masks(titles, aliases_in_order)
         for row, item in enumerate(all_results):
             normalized_item_title = titles[row]
             if not normalized_item_title:

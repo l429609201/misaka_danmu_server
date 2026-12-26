@@ -2,13 +2,33 @@
 
 from typing import Any, Optional
 
+from thefuzz import fuzz
+
 from src.schemas.media_types import is_movie_type, is_series_type
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.parsing.filename_parser import is_movie_by_title
 
 
 def online_type_matches(media_type: Optional[str], is_movie: bool) -> bool:
     """按电影或剧集形态验证，不覆盖综艺、短剧等具体类型。"""
     return is_movie_type(media_type) if is_movie else is_series_type(media_type)
+
+
+def score_online_candidates(
+    results: list[Any], *, title: str, is_movie: bool, year: int | str | None, season: int | None,
+) -> dict[int, int]:
+    """按候选对象缓存后备匹配分数，供排序、日志和传统匹配复用。"""
+    rows = []
+    for result in results:
+        # 保留严格字符串相似度，不用会忽略额外词的 token_set_ratio。
+        year_match = str(result.year) == str(year) if year and result.year else None
+        season_match = None
+        if not is_movie and season is not None and getattr(result, 'season', None) is not None:
+            season_match = result.season == season
+        rows.append((fuzz.ratio(title, result.title), online_type_matches(result.type, is_movie),
+                     year_match, season_match))
+    scores = get_rust_acceleration_service().fallback_match_scores(rows)
+    return {id(result): score for result, score in zip(results, scores, strict=True)}
 
 
 def mapped_source_episode(
