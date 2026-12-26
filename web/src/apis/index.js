@@ -888,7 +888,11 @@ export const refreshControlApiKey = () =>
   api.post('/api/ui/config/externalApiKey/regenerate')
 
 /** apikey 访问日志 */
-export const getControlApiKeyLog = () => api.get('api/ui/external-logs')
+export const getControlApiKeyLog = () => api.get('/api/ui/external-logs')
+
+/** 使用当前登录身份查询单次任务，不向页面注入外部控制密钥。 */
+export const getTaskDiagnostic = (action, taskId, cursor, signal) =>
+  api.post('/api/ui/diagnostic', { action, arguments: { taskId, cursor } }, { signal, timeout: 5000 })
 
 /** 识别词管理 */
 export const getRecognition = () =>

@@ -4,7 +4,7 @@ LLM 对话 Mixin — 通知渠道接入御坂 Agent
 当用户在渠道（Telegram/企业微信/SC3）发自然语言、且无活跃命令流程时，
 转交御坂 AssistantAgent 处理。复用 Web 端同一套 Agent + 工具集 + 安全网关。
 
-渠道端复用 Web 的 Agent 与工具安全网关：单用户渠道通过一次性按钮确认写操作，支持任务状态继续查询；不把 Web SSE 原样搬到渠道，而是按平台能力降级为编辑消息、内联按钮或编号文本。
+渠道端复用 Web 的 Agent 与工具安全网关：单用户渠道通过一次性按钮确认写操作，任务详情留在已登录的站内界面；不把 Web SSE 原样搬到渠道，而是按平台能力降级为编辑消息、内联按钮或编号文本。
 - 流式：通过 stream_callback 把增量文本回吐给渠道层，
   支持 edit 的渠道（Telegram）做"伪流式"，不支持的攒完一次性发。
 - 渠道会话历史用内存滑动窗口（每用户最近 N 轮），不落库，保持轻量。
@@ -133,20 +133,15 @@ class LlmChatMixin:
         result = await registry.execute(pending["name"], pending["arguments"], context)
         if result.get("error"):
             return CommandResult(text=f"操作失败：{result['error']}")
-        task_id = result.get("taskId")
+        data = result.get("data")
+        task_id = data.get("taskId") if isinstance(data, dict) else None
         if task_id:
-            return CommandResult(text=f"操作已提交，任务 ID：{task_id}\n请选择下一步：", reply_markup=[[
-                {"text": "查看当前进度", "callback_data": f"llm_task:{task_id}"},
-                {"text": "稍后再查", "callback_data": "llm_task:later"},
-            ]])
+            return CommandResult(text=f"操作已提交，任务 ID：{task_id}。请登录站内任务列表查看进度。")
         return CommandResult(text="操作已完成。")
 
-    async def cb_llm_task(self, params, user_id: str, channel, **kwargs) -> CommandResult:
-        """在当前渠道查询 Agent 提交的后台任务。"""
-        if not params or params[0] == "later":
-            return CommandResult(text="好的，任务仍会在后台继续执行。")
-        status = await registry.execute("get_task_status", {"taskId": params[0]}, self._agent_context_extra())
-        return CommandResult(text=f"任务当前状态：{status}")
+    async def cb_llm_task(self, params: List[str], user_id: str, channel: Any, **kwargs: Any) -> CommandResult:
+        """历史按钮没有已认证站内用户，不能据渠道账号推断任务查看权限。"""
+        return CommandResult(text="请登录站内任务列表查看进度。")
 
     async def handle_llm_chat(
         self,

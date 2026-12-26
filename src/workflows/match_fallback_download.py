@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 async def execute_match_fallback_download(
     parameters: Dict[str, Any], progress_callback: Callable,
     scraper_manager: Any, rate_limiter: Any, config_service: Any,
-) -> str:
+) -> int:
     """下载成功才建库；身份事务提交后使用统一持锁弹幕保存流程。"""
     if scraper_manager is None or rate_limiter is None:
         raise ValueError("依赖未注入：scraper_manager / rate_limiter 不能为空")
@@ -42,7 +42,6 @@ async def execute_match_fallback_download(
     if not comments:
         # 恢复任务与实时任务一致；空响应未发生下载或入库，不能发成功通知。
         raise TaskFailed("未获取到弹幕，源站可能暂时不可用")
-    await write_episode_comment_cache(parameters["episodeId"], comments)
     await progress_callback(60, "创建数据库条目...")
     anime_id = parameters["real_anime_id"]
     await create_preassigned_anime(
@@ -63,6 +62,8 @@ async def execute_match_fallback_download(
             url=parameters["episode_url"], provider_episode_id=parameters["provider_episode_id"],
         ),
     )
+    # 只有持久化成功才能向轮询方发布命中结果。
+    await write_episode_comment_cache(parameters["episodeId"], comments)
     series_info = {
         "real_anime_id": anime_id, "provider": provider, "mediaId": parameters["mediaId"],
         "final_title": parameters["final_title"], "original_title": parameters["display_title"],
@@ -93,4 +94,4 @@ async def execute_match_fallback_download(
         except Exception as exc:
             logger.warning("写入整季匹配缓存失败: %s", exc)
     await progress_callback(100, "完成")
-    return f"后备下载完成，共获取 {added} 条弹幕"
+    return added

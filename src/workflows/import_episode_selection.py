@@ -51,7 +51,7 @@ async def select_import_episodes(
             existing = await db.episode.get_existing_danmaku_indices(provider, media_id, indices)
     if indices and set(indices).issubset(set(existing)):
         ranges = format_episode_ranges(sorted(existing), separator=", ")
-        raise TaskSuccess(f"导入完成，跳过集: < {ranges} > (已有弹幕)，未新增弹幕。")
+        raise TaskSuccess(f"导入完成，跳过集: < {ranges} > (已有弹幕)，未新增弹幕。", result={'skipped': True})
     if existing:
         # 首集验证优先选择尚无弹幕的集，已有分集留给保存层判断是否增加。
         existing_set = set(existing)

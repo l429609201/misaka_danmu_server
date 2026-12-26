@@ -41,7 +41,8 @@ from src.schemas.dandan.constants import (
 from src.services.performance_service import TaskProfiler
 from src.schemas.performance import FLOW_FALLBACK_MATCH
 # 从零依赖异常模块导入，避免旧任务管理器路径及额外依赖链。
-from src.utils.diagnostics.task_exceptions import TaskFailed
+from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
+from src.utils.diagnostics import telemetry
 from src.services.danmaku_service import DanmakuService
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.comments.output_flow import apply_output_config
@@ -58,6 +59,8 @@ async def pending_download_response(episode_id: int) -> Optional[DandanCommentRe
     async with db.transaction():
         task = await db.task.find_recent_task_by_unique_key(f'match_fallback_comments_{episode_id}', 1)
         if task and task.status in {'排队中', '运行中', '已暂停'}:
+            telemetry.record('fallback', lookupKind='comments', joined=True, joinedTaskId=task.taskId,
+                             triggerReason='already_running')
             return DandanCommentResponse(count=0, comments=[], status='pending', taskId=task.taskId, episodeId=episode_id)
     return None
 
@@ -146,6 +149,8 @@ async def handle_match_fallback_comments(
 
     # 只有已提交的下载才会发布该缓存；重复请求无需再解析源站分集。
     cached = await get_db_cache(session, COMMENTS_FETCH_CACHE_PREFIX, f'comments_{episodeId}')
+    telemetry.record('cache', lookupKind='comments', region='default', cacheLayer='dandan',
+                     provider=provider, hit=bool(cached))
     if cached:
         processed = await apply_output_config(cached, config_service, chConvert, fire_threshold=scraper.likes_fire_threshold)
         return DandanCommentResponse(count=len(processed), comments=processed)
@@ -189,6 +194,8 @@ async def handle_match_fallback_comments(
     )
 
     if existing_task:
+        telemetry.record('fallback', lookupKind='comments', provider=provider, joined=True,
+                         joinedTaskId=existing_task.taskId, triggerReason='already_running')
         logger.info(f"弹幕下载任务正在执行: {task_unique_key}，等待任务完成...")
         # 等待最多30秒，检查缓存中是否有结果
         cache_key = f"comments_{episodeId}"
@@ -220,6 +227,7 @@ async def handle_match_fallback_comments(
         return DandanCommentResponse(count=0, comments=[])
 
     # 步骤7：提交弹幕下载任务
+    telemetry.record('fallback', lookupKind='comments', provider=provider, triggerReason='cache_miss')
     comments_data = await _submit_download_task(
         episodeId=episodeId,
         real_anime_id=real_anime_id,
@@ -385,6 +393,26 @@ async def _submit_download_task(
         try:
             await progress_callback(10, "开始下载弹幕...")
 
+            # 与预下载共用后备队列，出队时复查真实来源，避免再次占额下载。
+            async with task_db.transaction():
+                source = await task_db.source.get_by_provider_and_media(
+                    current_real_anime_id, current_provider, current_mediaId,
+                )
+                existing = await task_db.episode.get_by_source_and_index(source.id, current_episode_number) if source else None
+                reusable = (existing.id, existing.danmakuFilePath) if (
+                    existing and existing.commentCount and existing.danmakuFilePath
+                    and existing.providerEpisodeId == current_provider_episode_id
+                ) else None
+            if reusable:
+                stored = await DanmakuService(task_db).fetch_comments(reusable[0], file_path=reusable[1])
+                if stored:
+                    telemetry.record('fallback', lookupKind='comments', provider=current_provider,
+                                     triggerReason='already_saved', episode=current_episode_number,
+                                     animeId=current_real_anime_id)
+                    saved_episode_id = reusable[0]
+                    await set_db_cache(None, COMMENTS_FETCH_CACHE_PREFIX, f'comments_{current_episodeId}', stored, COMMENTS_FETCH_CACHE_TTL)
+                    raise TaskSuccess('同源分集已有弹幕，复用入库结果', result={'skipped': True})
+
             # 检查流控
             await current_rate_limiter.check_fallback("match", current_provider)
 
@@ -483,9 +511,12 @@ async def _submit_download_task(
 
             # 整季匹配缓存只由验证过完整分集清单的匹配流程写入。
             await progress_callback(100, "完成")
-            return f"后备下载完成，共获取 {len(comments)} 条弹幕"
+            raise TaskSuccess(f"后备下载完成，共写入 {added_count} 条弹幕", result={
+                'comment_count': added_count, 'success_count': int(added_count > 0),
+                'episode_range': str(current_episode_number), 'skipped': not added_count,
+            })
 
-        except TaskFailed:
+        except (TaskFailed, TaskSuccess):
             raise
         except Exception as e:
             logger.error(f"匹配后备弹幕下载任务执行失败: {e}", exc_info=True)
@@ -496,7 +527,9 @@ async def _submit_download_task(
     try:
         # 结构化通知参数
         _mf_params = {
-            "notification_event": "match_fallback",
+            "notification_event": "import",
+            "animeTitle": display_title or final_title or '', "animeId": real_anime_id,
+            "mediaId": mediaId, "mediaType": media_type, "year": year,
             "anime_title": display_title or final_title or "",
             "season": final_season,
             "episode": episode_number,
@@ -514,6 +547,8 @@ async def _submit_download_task(
             queue_type="fallback",
             task_parameters=_mf_params
         )
+        telemetry.record('fallback', lookupKind='comments', provider=provider,
+                         triggerReason='queued', submittedTaskId=task_id)
         logger.info(f"已提交匹配后备弹幕下载任务: {task_id}")
 
         # 当前没有实际预下载动作；单次等待即可区分终态与仍在后台运行。

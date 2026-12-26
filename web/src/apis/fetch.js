@@ -109,6 +109,8 @@ const api = {
       url: getURL(url).url,
       headers: { ...other.headers },
       data,
+      signal: other.signal,
+      timeout: other.timeout,
       // 同时支持上传和下载进度
       onUploadProgress: other.onUploadProgress,
       onDownloadProgress: other.onDownloadProgress,

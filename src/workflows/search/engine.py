@@ -23,6 +23,7 @@ from src.schemas.media_types import is_series_type
 from src.scrapers.base import search_timeout
 from src.services.service_container import get_database_service, get_metadata_service, get_task_manager
 from src.schemas.auth import User
+from src.utils.diagnostics import telemetry
 from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
 from src.utils.diagnostics.buffered_logging import BufferedLogHandler, create_buffered_logger, flush_buffered_logs, search_logger
 from src.workflows.search.ui_results import search_supplemental_sources, supplement_empty_search_results
@@ -695,6 +696,9 @@ async def unified_search(
 
     stage_ms["过滤排序"] = int((time.perf_counter() - post_started) * 1000)
     stage_ms["总计"] = int((time.perf_counter() - stage_started) * 1000)
+    # 只保留数量，不记录标题、别名或候选对象。
+    telemetry.record('search', lookupKind='title', searchMs=stage_ms['总计'],
+                     candidateCount=len(all_results), filteredCount=len(all_results) - len(sorted_results))
     # 别名缓存/原始缓存取值 1=命中 0=未命中，其余为毫秒
     log.info("统一搜索分段耗时: %s", json.dumps(stage_ms, ensure_ascii=False))
     return sorted_results
@@ -967,6 +971,10 @@ async def search_all(scraper_manager: ScraperManager, keywords: List[str], episo
                     old_dur, old_cnt = provider_timing[provider_name]
                     provider_timing[provider_name] = (max(old_dur, duration_ms), old_cnt)
 
+            # 每个关键词调用使用本次协程的计时，避免跨请求复用管理器快照。
+            telemetry.record('search', provider=provider_name, lookupKind='title', searchMs=duration_ms,
+                             candidateCount=result_count if error is None else None,
+                             failureType='timeout' if isinstance(error, TimeoutError) else 'error' if error else None)
             # 收集缓冲日志
             if provider_name not in provider_buffers:
                 provider_buffers[provider_name] = []

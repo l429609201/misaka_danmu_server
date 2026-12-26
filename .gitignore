@@ -24,6 +24,20 @@ src/scrapers/*
 !src/scrapers/base.py
 .augment/rules/rule-name.md
 tests/*
+!tests/test_control_*.py
+!tests/test_mcp_domains.py
+!tests/test_ai_domains.py
+!tests/test_diagnostic_service.py
+!tests/test_docker_diagnostics.py
+!tests/test_diagnostic_skills.py
+!tests/test_telemetry.py
+!tests/test_trace_workflows.py
+!tests/test_native_pilot.py
+!tests/test_segments_*.py
+!tests/test_episode_concurrency.py
+!tests/test_download_notifications.py
+!tests/test_predownload_reuse.py
+!tests/test_imdb_metadata.py
 !tests/test_assistant_and_runtime.py
 # 通知投递与业务结果回归使用隔离替身，可随源码保留。
 !tests/test_qq_images.py

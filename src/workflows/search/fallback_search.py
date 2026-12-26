@@ -45,6 +45,7 @@ from src.workflows.search.filtering import is_series_candidate
 from src.workflows.image_public_url import get_custom_domain
 from src.workflows.image_resources import cached_posters, remember_posters, save_public_thumbnail
 from src.utils.diagnostics.search_timer import SubStepTiming
+from src.utils.diagnostics import telemetry
 from src.rate_limiter import RateLimiter
 from src.services.ai_service import AIService
 from src.utils.title_recognition_engine import TitleRecognitionEngine
@@ -221,6 +222,7 @@ async def handle_fallback_search(
     async with db.transaction():
         search_info = await db.cache.locked_json(key, initialize=True)
         if search_info.get('status') == 'completed' and isinstance(search_info.get('results'), list):
+            telemetry.record('cache', lookupKind='title', region='search', cacheLayer='database', hit=True)
             return DandanSearchAnimeResponse(animes=search_info['results'])
         joining = search_info.get('status') == 'running' and search_info.get('run_id')
         if not joining:
@@ -228,7 +230,11 @@ async def handle_fallback_search(
                                search_term=search_term, parsed_info=parse_search_keyword(search_term), results=[])
             await db.cache.set_json(key, search_info, FALLBACK_SEARCH_CACHE_TTL)
     run_id = search_info['run_id']
+    # 复用运行中的任务不同于直接命中结果；不逐次记录轮询读取。
+    telemetry.record('cache', lookupKind='title', region='search', cacheLayer='database', hit=False,
+                     joined=bool(joining))
     if joining:
+        telemetry.record('fallback', lookupKind='title', joined=True, triggerReason='already_running')
         return await _wait_for_search_result(search_key)
 
     async def mark_failed() -> None:
@@ -298,6 +304,7 @@ async def handle_fallback_search(
             task_parameters={"notification_event": "fallback_search", "token_name": token_name, "search_term": search_term}
         )
         task_id_ref["id"] = task_id  # 回填，供 coro_factory 完成后写海报URL
+        telemetry.record('fallback', lookupKind='title', triggerReason='queued', submittedTaskId=task_id)
         logger.info(f"后备搜索任务已提交: {task_id}")
     except asyncio.CancelledError:
         await mark_failed()

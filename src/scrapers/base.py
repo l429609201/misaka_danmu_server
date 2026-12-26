@@ -59,8 +59,10 @@ from src.services.service_container import get_database_service, get_rate_limite
 from src.services.cache_service import get_cache_service
 from src.services.config_service import ConfigService
 from src.utils.danmaku.p_fields import normalize_p_attr
+from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
+from src.utils.diagnostics.telemetry import download_early_stop, download_metric, download_timer
 from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
 from src.utils.parsing.episode_filter import COMMON_EPISODE_BLACKLIST_REGEX
 from src.utils.parsing.filename_parser import (
@@ -70,13 +72,15 @@ from src.utils.parsing.protobuf import build_protobuf_message_classes
 from src.utils.parsing.regex_alternatives import find_matching_alternative, split_regex_alternatives
 from src.utils.parsing.scraper_xml import parse_scraper_xml
 from src.utils.runtime.server_instance_id import generate_server_instance_id
-from src.utils.runtime.transport_manager import TransportManager
+from src.utils.runtime.transport_manager import ScraperHttpClient, TransportManager
 
 # 库和工具均由本模块公开原对象，来源仅从.base选择所需名字。
 __all__ = [
     # 媒体类型（anime.type）常量与判断，来源统一经 .base 取用
     "MEDIA_TYPE_MOVIE", "MEDIA_TYPE_OVA", "MEDIA_TYPE_OTHER", "MEDIA_TYPE_SHORT_DRAMA", "MEDIA_TYPE_TV_SERIES", "MEDIA_TYPE_VARIETY", "is_movie_type", "is_series_type",
     "BaseScraper", "ProviderEpisodeInfo", "ProviderSearchInfo", "User",
+    "DOWNLOAD_CONCURRENCY", "iter_comment_segments",
+    "download_early_stop", "download_metric", "download_timer",
     "ConfigService", "TransportManager", "RateLimitExceededError",
     "require_download_permission", "get_season_from_title", "track_performance",
     "COMMON_EPISODE_BLACKLIST_REGEX", "parse_search_keyword", "normalize_title",
@@ -280,7 +284,7 @@ class BaseScraper(ABC):
         kwargs.pop("timeout", None)
 
         client_kwargs = {"proxy": proxy_to_use, "timeout": self._search_timeout, "follow_redirects": True, **kwargs}
-        return httpx.AsyncClient(**client_kwargs)
+        return ScraperHttpClient(**client_kwargs)
 
     def _client_defaults(self) -> Dict[str, Any]:
         """
@@ -312,7 +316,7 @@ class BaseScraper(ABC):
         )
 
         kwargs.pop("timeout", None)
-        return httpx.AsyncClient(
+        return ScraperHttpClient(
             transport=transport,
             timeout=self._search_timeout,
             follow_redirects=True,
@@ -342,7 +346,8 @@ class BaseScraper(ABC):
             if self._min_interval > 0:
                 elapsed = time.time() - self._last_request_time
                 if elapsed < self._min_interval:
-                    await asyncio.sleep(self._min_interval - elapsed)
+                    with download_timer('intervalWaitMs'):
+                        await asyncio.sleep(self._min_interval - elapsed)
 
             response = await client.request(method, url, **kwargs)
             self._last_request_time = time.time()

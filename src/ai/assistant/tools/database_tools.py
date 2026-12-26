@@ -217,10 +217,6 @@ class DatabaseTools:
         except ValueError:
             return None
 
-    async def get_recent_anime(self) -> List[Dict[str, Any]]:
-        """读取最近作品的固定字段摘要。"""
-        return await self.tools.get_recent_anime()
-    
     async def table_exists(self, table_name: str) -> bool:
         """
         检查表是否存在
@@ -260,11 +256,6 @@ async def _count_danmaku_table(arguments: Dict[str, Any], context: Dict[str, Any
     table_name = arguments.get("tableName")
     count = await get_database_tools().get_table_row_count(table_name)
     return {"table_name": table_name, "row_count": count} if count is not None else {"error": "不支持该表"}
-
-
-async def _list_recent_anime(arguments: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
-    """返回最近作品的固定摘要字段。"""
-    return {"items": await get_database_tools().get_recent_anime()}
 
 
 def register_database_tools() -> None:
@@ -308,14 +299,6 @@ def register_database_tools() -> None:
         permission=ToolPermission.READ_ONLY,
         executor=_count_danmaku_table,
         running_label="正在统计弹幕业务表",
-    ))
-    registry.register(Tool(
-        name="list_recent_anime",
-        description="列出最近 20 个作品的编号和标题，用于弹幕库自检。",
-        parameters={"type": "object", "properties": {}},
-        permission=ToolPermission.READ_ONLY,
-        executor=_list_recent_anime,
-        running_label="正在读取最近作品",
     ))
 
 

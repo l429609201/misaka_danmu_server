@@ -427,10 +427,12 @@ export const Metadata = () => {
                     {selectedSource?.providerName === 'tmdb' && <TMDBConfig form={form} />}
                     {selectedSource?.providerName === 'tvdb' && <TVDBConfig form={form} />}
                     {selectedSource?.providerName === 'douban' && <DoubanConfig form={form} />}
-                    {selectedSource?.providerName === 'imdb' && <ImdbConfig form={form} />}
+                    {selectedSource?.providerName === 'imdb' && <ImdbConfig />}
                     {selectedSource?.providerName === 'trakt' && <TraktConfig form={form} />}
                     {/* 动态渲染源声明的配置字段，避免每增加一个源都新增专属组件。 */}
                     {configData?.configurableFields && Object.entries(configData.configurableFields).map(([key, fieldInfo]) => {
+                      // 专用表单已经注册这两个字段，不能再渲染另一组开关。
+                      if (selectedSource?.providerName === 'imdb' && ['imdbUseApi', 'imdbEnableFallback'].includes(key)) return null
                       const config = Array.isArray(fieldInfo)
                         ? { label: fieldInfo[0], type: fieldInfo[1] || 'string', tooltip: fieldInfo[2] || '' }
                         : { type: 'string', tooltip: '', required: false, ...fieldInfo }

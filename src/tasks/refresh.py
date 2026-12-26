@@ -15,7 +15,7 @@ from src.services.performance_service import TaskProfiler
 from src.schemas.import_schemas import ImportCounts
 from src.schemas.performance import FLOW_FULL_REFRESH, FLOW_SINGLE_REFRESH, FLOW_BULK_REFRESH
 from src.utils.parsing.filename_parser import format_episode_ranges
-from src.workflows.bulk_episode_refresh import refresh_bulk_item
+from src.workflows.bulk_episode_refresh import iter_bulk_refresh
 from src.workflows.episode_refresh import refresh_one_episode
 from src.workflows.source_refresh import refresh_stored_source
 from .import_core import generic_import_task
@@ -86,18 +86,10 @@ async def refresh_bulk_episodes_task(episodeIds: List[int], session: AsyncSessio
 
     try:
 
-        # 维护受限源的集合（单源配额满时记录）
-        rate_limited_providers = set()
-
-        for i, episode_id in enumerate(episodeIds):
-            progress = 5 + int(((i + 1) / total) * 90) if total > 0 else 95
-            await progress_callback(progress, f"正在刷新分集 {i+1}/{total} (ID: {episode_id})...")
-
-            # 单条查询、流控和保存均由 Workflow 执行，任务只汇总进度。
-            episode_index, added_count, succeeded = await refresh_bulk_item(
-                episode_id, manager, rate_limiter, progress_callback, config_service,
-                rate_limited_providers, progress, i + 1, total, counts=counts,
-            )
+        # 批次内只并发获取，工作流按原顺序更新计数和入库。
+        async for episode_id, episode_index, added_count, succeeded in iter_bulk_refresh(
+            episodeIds, manager, rate_limiter, progress_callback, config_service, counts,
+        ):
             total_added_comments += added_count
             target = success_episodes if succeeded else failed_episodes
             target.append((episode_index, episode_id))

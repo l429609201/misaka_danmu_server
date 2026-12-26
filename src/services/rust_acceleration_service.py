@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Any, Callable
 
-from src.services._native import danmaku, filenames, fusion, mapping, matching, playback, runtime
+from src.services._native import danmaku, filenames, fusion, mapping, matching, pilot, playback, runtime
 from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
 from src.utils.danmaku.timing import scale_timestamp
 from src.utils.danmaku.xml_generator import generate_xml_from_comments
@@ -30,12 +30,14 @@ class RustAccelerationService:
     fallback_match_scores = staticmethod(matching.fallback_match_scores)
     episode_mappings = staticmethod(mapping.episode_mappings)
     extract_season_episode_batch = staticmethod(filenames.extract_season_episode_batch)
+    parse_ezdmw_xml = staticmethod(pilot.parse_ezdmw_xml)
 
     def __init__(self) -> None:
         # 只允许显式登记的业务函数，不按外部字符串反射扩展。
         self._operations: dict[str, Callable[..., Any]] = {
             'danmaku.generate_xml': self.generate_xml,
             'danmaku.parse_xml': self.parse_xml,
+            'danmaku.parse_ezdmw_xml': self.parse_ezdmw_xml,
             'danmaku.normalize_batch': self.normalize_batch,
             'danmaku.sample': self.sample,
             'danmaku.filter': self.filter_comments,

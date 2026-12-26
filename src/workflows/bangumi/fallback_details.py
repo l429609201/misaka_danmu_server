@@ -12,6 +12,7 @@ from src.schemas.dandan.constants import (
     DANDAN_TYPE_MAPPING, DANDAN_TYPE_DESC_MAPPING,
 )
 from src.utils.parsing.filename_parser import parse_search_keyword
+from src.utils.diagnostics import telemetry
 from src.workflows.dandan.helpers import update_episode_mappings
 from src.workflows.bangumi.helpers import generate_episode_id
 
@@ -48,6 +49,8 @@ async def get_fallback_bangumi_details(bangumi_id: str) -> BangumiDetailsRespons
                 )
             mapping, search_info, matched_key = candidate, info, key
 
+    # 详情依赖标题映射，再单独查询源站分集快照，二者的命中不是同一件事。
+    telemetry.record('cache', lookupKind='details', cacheLayer='database', region='search', hit=mapping is not None)
     if mapping is None:
         logger.warning("后备详情未命中搜索映射: bangumiId=%s, 搜索缓存数=%d", bangumi_id, len(search_caches))
         return BangumiDetailsResponse(
@@ -55,6 +58,7 @@ async def get_fallback_bangumi_details(bangumi_id: str) -> BangumiDetailsRespons
         )
 
     provider = mapping["provider"]
+    telemetry.record('fallback', lookupKind='details', triggerReason='search_mapping', provider=provider)
     media_id = mapping["media_id"]
     title = mapping.get("original_title") or "未知作品"
     parsed = parse_search_keyword(title)

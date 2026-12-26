@@ -1,5 +1,6 @@
 import { Button, Card } from 'antd'
 import { useTranslation } from 'react-i18next'
+import { DomainExamples } from './DomainExamples'
 
 export const ApiDoc = () => {
   const { t } = useTranslation()
@@ -10,15 +11,18 @@ export const ApiDoc = () => {
         extra={
           <Button
             onClick={() => {
-              window.open('/api/control/docs', '_blank')
+              window.open('/api/control/docs', '_blank', 'noopener,noreferrer')
             }}
           >
             {t('control.apiDocLink')}
           </Button>
         }
       >
-        <div className="w-full">
+        <DomainExamples />
+        <div className="w-full mt-4">
           <iframe
+            title={t('control.apiDocTitle')}
+            loading="lazy"
             className="w-full"
             style={{
               height: `calc(100vh - 300px)`,

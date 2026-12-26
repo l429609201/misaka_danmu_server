@@ -136,6 +136,7 @@ const navItems = [
     { key: 'proxy', label: 'nav.settingProxy', icon: 'dailipeizhi' },
     { key: 'notification', label: 'nav.settingNotification', icon: 'jiaohu' },
     { key: 'recognition', label: 'nav.settingRecognition', icon: 'renlianshibie_o' },
+    { key: 'rust', label: 'nav.settingRust', icon: 'canshupeizhi' },
     { key: 'security', label: 'nav.settingSecurity', icon: 'anquan' },
   ]},
 ]

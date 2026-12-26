@@ -1,17 +1,15 @@
 """
 外部控制API - 媒体库管理路由
-包含: /library/*, /metadata/search
 """
 
 import logging
 from types import SimpleNamespace
 from typing import List, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, status
 from sqlalchemy import exc
 
 from src.services.service_container import get_database_service
-from src.services.config_service import get_config_service
 from src.schemas import anime as anime_schemas
 from src.schemas.ui_models import LibraryAnimeInfo, LibrarySourceBrief, EpisodeDetail
 from src.schemas.anime import AnimeCreate, AnimeDetailUpdate, SourceCreate, EpisodeInfoUpdate
@@ -34,15 +32,14 @@ from .dependencies import (
     get_task_manager, get_config_service, get_rate_limiter,
     get_title_recognition_manager
 )
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
-
-
 # --- 元信息搜索 ---
 
-@router.get("/metadata/search", response_model=ControlMetadataSearchResponse, summary="查找元数据信息")
+@operation("search", "metadata", 200, "外查", response_model=ControlMetadataSearchResponse, summary='查找元数据信息')
 async def search_metadata_source(
     provider: str = Query(..., description="要查询的元数据源，例如: 'tmdb', 'bangumi'。"),
     keyword: str | None = Query(None, description="按关键词搜索。'keyword' 和 'id' 必须提供一个。"),
@@ -106,27 +103,30 @@ async def search_metadata_source(
 
 # --- 媒体库管理 ---
 
-@router.get("/library", response_model=List[LibraryAnimeInfo], summary="获取媒体库列表")
-async def get_library():
-    """获取当前弹幕库中所有已收录的作品列表。"""
+@operation("library", "list", 200, "读", response_model=List[LibraryAnimeInfo], summary='获取媒体库列表')
+async def get_library(cursor: int = Query(0, ge=0, le=1_000_000),
+                      limit: int = Query(20, ge=1, le=100)) -> List[LibraryAnimeInfo]:
+    """多取一条判断是否可续查，不在内存构建整个媒体库。"""
     db = get_database_service()
     async with db.transaction():
-        result = await db.anime.get_library_list()
+        result = await db.anime.get_library_list(page=1, page_size=limit + 1, cursor=cursor)
     return [LibraryAnimeInfo.model_validate(item) for item in result["list"]]
 
 
-@router.get("/library/search", response_model=List[LibraryAnimeInfo], summary="搜索媒体库")
+@operation("library", "search", 200, "读", response_model=List[LibraryAnimeInfo], summary='搜索媒体库')
 async def search_library(
-    keyword: str = Query(..., description="搜索关键词")
+    keyword: str = Query(..., description="搜索关键词"),
+    cursor: int = Query(0, ge=0, le=1_000_000),
+    limit: int = Query(20, ge=1, le=100),
 ):
     """根据关键词搜索弹幕库中已收录的作品。"""
     db = get_database_service()
     async with db.transaction():
-        result = await db.anime.get_library_list(keyword=keyword)
+        result = await db.anime.get_library_list(keyword=keyword, page=1, page_size=limit + 1, cursor=cursor)
     return [LibraryAnimeInfo.model_validate(item) for item in result["list"]]
 
 
-@router.post("/library/anime", response_model=ControlActionResponse, status_code=status.HTTP_201_CREATED, summary="自定义创建影视条目")
+@operation("library", "create", 201, "写", response_model=ControlActionResponse, summary='自定义创建影视条目')
 async def create_anime_entry(
     payload: ControlAnimeCreateRequest,
     title_recognition_manager = Depends(get_title_recognition_manager)
@@ -175,7 +175,7 @@ async def create_anime_entry(
 
 
 
-@router.get("/library/anime/{animeId}", response_model=ControlAnimeDetailsResponse, summary="获取作品详情")
+@operation("library", "detail", 200, "读", response_model=ControlAnimeDetailsResponse, summary='获取作品详情')
 async def get_anime_details(animeId: int):
     """获取弹幕库中单个作品的完整详细信息，包括所有元数据ID和别名。"""
     db = get_database_service()
@@ -186,7 +186,7 @@ async def get_anime_details(animeId: int):
     return ControlAnimeDetailsResponse.model_validate(details)
 
 
-@router.get("/library/anime/{animeId}/sources", response_model=List[LibrarySourceBrief], summary="获取作品的所有数据源")
+@operation("library", "listSources", 200, "读", response_model=List[LibrarySourceBrief], summary='获取作品的所有数据源')
 async def get_anime_sources(animeId: int):
     """获取指定作品已关联的所有弹幕源列表。"""
     db = get_database_service()
@@ -198,7 +198,7 @@ async def get_anime_sources(animeId: int):
     return sources
 
 
-@router.post("/library/anime/{animeId}/sources", response_model=ControlActionResponse, status_code=status.HTTP_201_CREATED, summary="为作品添加数据源")
+@operation("library", "addSource", 201, "写", response_model=ControlActionResponse, summary='为作品添加数据源')
 async def add_source(
     animeId: int,
     payload: SourceCreate,
@@ -231,7 +231,7 @@ async def add_source(
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="该数据源已存在于此作品下，无法重复添加。")
 
 
-@router.put("/library/anime/{animeId}", response_model=ControlActionResponse, summary="编辑作品信息")
+@operation("library", "update", 200, "写", response_model=ControlActionResponse, summary='编辑作品信息')
 async def edit_anime(animeId: int, payload: AnimeDetailUpdate):
     """更新弹幕库中单个作品的详细信息。"""
     db = get_database_service()
@@ -242,7 +242,7 @@ async def edit_anime(animeId: int, payload: AnimeDetailUpdate):
     return {"message": "作品信息更新成功。"}
 
 
-@router.delete("/library/anime/{animeId}", status_code=202, summary="删除作品", response_model=ControlTaskResponse)
+@operation("library", "delete", 202, "高危", summary='删除作品', response_model=ControlTaskResponse)
 async def delete_anime(
     animeId: int,
     task_manager: TaskManager = Depends(get_task_manager)
@@ -265,7 +265,7 @@ async def delete_anime(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 
 
-@router.delete("/library/source/{sourceId}", status_code=202, summary="删除数据源", response_model=ControlTaskResponse)
+@operation("library", "deleteSource", 202, "高危", summary='删除数据源', response_model=ControlTaskResponse)
 async def delete_source(
     sourceId: int,
     task_manager: TaskManager = Depends(get_task_manager)
@@ -288,7 +288,7 @@ async def delete_source(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(e))
 
 
-@router.put("/library/source/{sourceId}/favorite", response_model=ControlActionResponse, summary="精确标记数据源")
+@operation("library", "favoriteSource", 200, "写", response_model=ControlActionResponse, summary='精确标记数据源')
 async def favorite_source(sourceId: int):
     """切换数据源的"精确标记"状态。一个作品只能有一个精确标记的源，它将在自动匹配时被优先使用。"""
     try:
@@ -303,7 +303,7 @@ async def favorite_source(sourceId: int):
     return {"message": message}
 
 
-@router.get("/library/source/{sourceId}/episodes", response_model=List[EpisodeDetail], summary="获取源的分集列表")
+@operation("library", "listEpisodes", 200, "读", response_model=List[EpisodeDetail], summary='获取源的分集列表')
 async def get_source_episodes(sourceId: int):
     """获取指定数据源下所有已收录的分集列表。"""
     db = get_database_service()
@@ -318,11 +318,11 @@ async def get_source_episodes(sourceId: int):
 
 
 
-@router.put("/library/episode/{episodeid}", response_model=ControlActionResponse, summary="编辑分集信息")
-async def edit_episode(episodeid: int, payload: EpisodeInfoUpdate) -> dict:
+@operation("library", "updateEpisode", 200, "写", response_model=ControlActionResponse, summary='编辑分集信息')
+async def edit_episode(episodeId: int, payload: EpisodeInfoUpdate) -> dict:
     """经共享编排更新分集信息，文件补偿必须覆盖真实的事务提交。"""
     try:
-        success = await update_episode_info(episodeid, payload)
+        success = await update_episode_info(episodeId, payload)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     if not success:
@@ -330,7 +330,7 @@ async def edit_episode(episodeid: int, payload: EpisodeInfoUpdate) -> dict:
     return {"message": "分集信息更新成功。"}
 
 
-@router.post("/library/episode/{episodeId}/refresh", status_code=202, summary="刷新分集弹幕", response_model=ControlTaskResponse)
+@operation("danmaku", "refresh", 202, "写", summary='刷新分集弹幕', response_model=ControlTaskResponse)
 async def refresh_episode(
     episodeId: int,
     task_manager: TaskManager = Depends(get_task_manager),
@@ -360,7 +360,7 @@ async def refresh_episode(
     return {"message": "刷新分集任务已提交", "taskId": task_id}
 
 
-@router.delete("/library/episode/{episodeId}", status_code=202, summary="删除分集", response_model=ControlTaskResponse)
+@operation("library", "deleteEpisode", 202, "高危", summary='删除分集', response_model=ControlTaskResponse)
 async def delete_episode(
     episodeId: int,
     task_manager: TaskManager = Depends(get_task_manager)

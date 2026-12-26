@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from src.schemas.media_types import is_movie_type
 from src.services.scraper_manager import ScraperManager
 from src.services.task_manager import TaskManager
+from src.utils.diagnostics import telemetry
 from src.utils.diagnostics.task_exceptions import TaskSuccess, TaskFailed
 from src.services.service_container import get_database_service
 from src.services.config_service import ConfigService
@@ -22,7 +23,7 @@ from src.utils.parsing.episode_filter import get_and_apply_single_episode_filter
 from src.schemas.import_schemas import DanmakuEpisodeCreate
 from src.workflows.danmaku_import import save_danmaku_for_episode
 
-from src.workflows.supplement_episodes import get_episodes_routed
+from src.workflows.fallback_episodes import get_fallback_episodes, track_predownload
 
 logger = logging.getLogger(__name__)
 
@@ -139,12 +140,16 @@ async def predownload_next_episode_flow(
 
             # 6. 查询下一集
             next_episode_index = current_episode.episodeIndex + 1
+            # 不采集标题、媒体 ID 或下载链接；只保留可按集查询的结构化坐标。
+            trace = dict(lookupKind='predownload', animeId=source.animeId,
+                         episode=next_episode_index, provider=source.providerName)
             next_episode = await db.episode.get_by_source_and_index(
                 current_episode.sourceId, next_episode_index
             )
 
             # 7. 如果下一集已存在且有弹幕,跳过
             if next_episode and next_episode.commentCount > 0:
+                telemetry.record('fallback', **trace, triggerReason='already_saved')
                 logger.info(f"预下载跳过: 下一集 {next_episode.id} 已有 {next_episode.commentCount} 条弹幕")
                 return None
 
@@ -152,6 +157,7 @@ async def predownload_next_episode_flow(
             provider = source.providerName
             media_id = source.mediaId
             anime_id = source.animeId
+            source_id = source.id
 
             # 获取anime信息
             anime = await db.anime.get_by_id(anime_id)
@@ -159,9 +165,12 @@ async def predownload_next_episode_flow(
             if not anime:
                 logger.warning(f"预下载跳过: anime {anime_id} 不存在")
                 return None
+            # 冻结后台任务使用的字段，不保留已结束事务的对象。
+            title, media_type, season = anime.title, anime.type, anime.season
+            year, image = anime.year, anime.imageUrl or ''
 
         # 9. 检查是否已有相同的预下载任务正在执行
-        unique_key = f"predownload-{anime_id}-{next_episode_index}"
+        unique_key = f"predownload-{anime_id}-{source_id}-{next_episode_index}"
 
         try:
             # 10. 提交预下载任务
@@ -170,31 +179,42 @@ async def predownload_next_episode_flow(
                 # 任务管理器会注入会话；本流程的数据库写入由统一编排事务管理。
                 del _session
                 try:
-                    await progress_callback(10, f"正在获取分集列表...")
-
-                    # 获取分集列表
-                    episodes = await get_episodes_routed(scraper_manager, provider, media_id)
+                    # 等待后备队列期间，用户可能已经点播并完成了同源分集。
+                    async with db.transaction():
+                        current = await db.source.get_by_provider_and_media(anime_id, provider, media_id)
+                        changed = not current or current.id != source_id or current.isFinished
+                        existing = None if changed else await db.episode.get_by_source_and_index(source_id, next_episode_index)
+                        already_saved = existing and (existing.commentCount or 0) > 0
+                    if changed:
+                        telemetry.record('fallback', **trace, triggerReason='source_changed')
+                        raise TaskSuccess('源已变更或完结，跳过预下载', result={'skipped': True})
+                    if already_saved:
+                        telemetry.record('fallback', **trace, triggerReason='already_saved')
+                        raise TaskSuccess('下一集已有弹幕，跳过预下载', result={'skipped': True})
+                    await progress_callback(10, '正在获取分集列表...')
+                    episodes = await get_fallback_episodes(scraper_manager, provider, media_id, db_media_type=media_type)
 
                     # 应用单剧过滤规则
-                    if episodes and anime and anime.title:
+                    if episodes and title:
                         episodes = await get_and_apply_single_episode_filter(
-                            episodes, config_service, anime.title, provider, media_id
+                            episodes, config_service, title, provider, media_id
                         )
 
                     if not episodes or len(episodes) == 0:
+                        telemetry.record('fallback', **trace, triggerReason='not_found')
                         logger.warning(f"预下载失败: 无法获取分集列表 (provider={provider}, mediaId={media_id})")
                         raise TaskFailed("无法获取分集列表")
 
                     # 查找下一集
                     # 如果有 partial_offset 规则，需要反向偏移到源站实际集数再查找
                     source_episode_index = next_episode_index
-                    if title_recognition_manager and anime and anime.title:
+                    if title_recognition_manager and title:
                         try:
                             source_episode_index = await title_recognition_manager.reverse_episode_offset(
-                                anime.title, next_episode_index, provider
+                                title, next_episode_index, provider
                             )
                             if source_episode_index != next_episode_index:
-                                logger.info(f"预下载反向偏移: '{anime.title}' 存储第{next_episode_index}集 => 源站第{source_episode_index}集")
+                                logger.info(f"预下载反向偏移: '{title}' 存储第{next_episode_index}集 => 源站第{source_episode_index}集")
                         except Exception as e:
                             logger.warning(f"预下载反向偏移失败，使用原始集数: {e}")
                             source_episode_index = next_episode_index
@@ -206,8 +226,9 @@ async def predownload_next_episode_flow(
                             break
 
                     if not target_episode:
+                        telemetry.record('fallback', **trace, triggerReason='not_found')
                         logger.info(f"预下载跳过: 源站没有第 {source_episode_index} 集 (provider={provider}, mediaId={media_id})")
-                        raise TaskSuccess(f"源站没有第 {source_episode_index} 集")
+                        raise TaskSuccess(f"源站没有第 {source_episode_index} 集", result={'skipped': True})
 
                     provider_episode_id = target_episode.episodeId
                     episode_title = target_episode.title
@@ -228,6 +249,7 @@ async def predownload_next_episode_flow(
                     )
 
                     if not comments or len(comments) == 0:
+                        telemetry.record('fallback', **trace, triggerReason='no_comments')
                         logger.warning(f"预下载: 第 {next_episode_index} 集没有弹幕")
                         raise TaskFailed("未找到弹幕")
 
@@ -239,14 +261,18 @@ async def predownload_next_episode_flow(
                     added_count = await save_danmaku_for_episode(
                         None, comments, config_service,
                         create_episode=DanmakuEpisodeCreate(
-                            anime_id=anime_id, source_id=source.id,
+                            anime_id=anime_id, source_id=source_id,
                             episode_index=next_episode_index, title=episode_title,
                             url=target_episode.url, provider_episode_id=provider_episode_id,
                         ),
                     )
 
+                    telemetry.record('fallback', **trace, triggerReason='downloaded' if added_count else 'already_saved')
                     logger.info(f"✓ 预下载完成: '{episode_title}' (index={next_episode_index}, 新增{added_count}条弹幕)")
-                    raise TaskSuccess(f"预下载完成，新增 {added_count} 条弹幕")
+                    raise TaskSuccess(f"预下载完成，写入 {added_count} 条弹幕", result={
+                        'comment_count': added_count, 'success_count': int(added_count > 0),
+                        'episode_range': str(next_episode_index), 'skipped': not added_count,
+                    })
 
                 except TaskSuccess:
                     raise
@@ -254,34 +280,38 @@ async def predownload_next_episode_flow(
                     logger.error(f"预下载任务失败: {e}", exc_info=True)
                     raise
 
-            task_id, _ = await task_manager.submit_task(
+            task_id, done = await task_manager.submit_task(
                 predownload_task,
-                f"预下载弹幕: {anime.title} 第{next_episode_index}集",
+                f"预下载弹幕: {title} 第{next_episode_index}集",
                 unique_key=unique_key,
                 task_type="predownload",
                 queue_type="fallback",  # 预下载使用后备队列
                 # 结构化参数：供预下载完成通知渲染「作品名/季集/弹幕源」结构块 + 海报
                 task_parameters={
-                    "notification_event": "predownload",
-                    "anime_title": anime.title,
-                    "season": anime.season,
+                    "notification_event": "import",
+                    "animeTitle": title, "animeId": anime_id, "mediaId": media_id, "mediaType": media_type,
+                    "season": season,
                     "episode": next_episode_index,
                     "provider": provider,
-                    "year": anime.year,
-                    "imageUrl": anime.imageUrl or "",
-                    "is_movie": is_movie_type(anime.type),
+                    "year": year,
+                    "imageUrl": image,
+                    "is_movie": is_movie_type(media_type),
                 },
             )
-            logger.info(f"✓ 预下载任务已提交: anime='{anime.title}', index={next_episode_index}, taskId={task_id}")
+            track_predownload(anime_id, season, next_episode_index, source_id, done, task_id)
+            telemetry.record('fallback', **trace, triggerReason='queued', submittedTaskId=task_id)
+            logger.info(f"✓ 预下载任务已提交: anime='{title}', index={next_episode_index}, taskId={task_id}")
             return current_episode_id
 
         except HTTPException as e:
+            telemetry.record('fallback', **trace, triggerReason='already_running' if e.status_code == 409 else 'submission_failed')
             if e.status_code == 409:
                 logger.info(f"预下载跳过: 任务已在运行中 (unique_key={unique_key})")
             else:
                 logger.warning(f"预下载任务提交失败 (HTTP {e.status_code}): {e.detail}")
             return None
         except Exception as e:
+            telemetry.record('fallback', **trace, triggerReason='submission_failed')
             logger.warning(f"预下载任务提交失败: {e}", exc_info=True)
             return None
 

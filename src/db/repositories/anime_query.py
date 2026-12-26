@@ -371,6 +371,7 @@ class AnimeQueryRepository:
         sort_by: str = "anime_created",
         sort_order: str = "desc",
         anime_id: Optional[int] = None,
+        cursor: Optional[int] = None,
     ) -> Dict[str, Any]:
         """聚合媒体库列表，保留 UI 类型过滤、排序及分页契约。"""
         # 集数按该作品所有源下不重复的集号计数（电影固定 1），多源同集只算一次、缺集如实体现；
@@ -444,7 +445,8 @@ class AnimeQueryRepository:
             count_stmt = select(func.count()).select_from(stmt.order_by(None).subquery())
             total_result = await self._session.execute(count_stmt)
             total_count = total_result.scalar() or 0
-            stmt = stmt.offset((page - 1) * page_size).limit(page_size)
+            # 控制工具按完整记录续查，预算截断后的游标不一定是整页。
+            stmt = stmt.offset((page - 1) * page_size if cursor is None else cursor).limit(page_size)
         else:
             total_count = None
 

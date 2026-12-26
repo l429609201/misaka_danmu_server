@@ -20,6 +20,7 @@ from src.schemas.search import ProviderSearchInfo
 from src.schemas.ui_models import ScraperSetting
 from src.schemas.common import SCRAPER_API_VERSION
 from src.scrapers.base import BaseScraper
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.services.service_container import get_database_service
 from src.utils.runtime.transport_manager import TransportManager
 from src.services.file_storage_service import get_file_storage_service
@@ -358,6 +359,9 @@ class ScraperManager:
         instance = scraper_class(self.config_service, self.transport_manager)
         instance._scraper_manager_ref = self
         instance._bangumi_data = self.offline_bangumi_service
+        # 只注入单一协议能力，旧来源无需了解原生服务或加载扩展。
+        if getattr(instance, 'provider_name', None) == 'ezdmw':
+            instance._parse_ezdmw_batch = get_rust_acceleration_service().parse_ezdmw_xml
         return instance
 
     async def _discover_and_load_modules(self, scrapers_dir: Path) -> ModuleDiscoveryResult:
@@ -865,4 +869,3 @@ class ScraperManager:
             return self.get_scraper(provider_name) if provider_name else None
         except Exception:
             return None
-

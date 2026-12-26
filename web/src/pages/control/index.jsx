@@ -34,7 +34,7 @@ export const Control = () => {
       children: <ApiLogs />,
     },
     {
-      label: 'MCP',
+      label: t('nav.controlMcp'),
       key: 'mcp',
       children: <McpInfo />,
     },

@@ -3,11 +3,25 @@ HTTP Transport 管理器
 提供线程安全的共享 HTTP transport 管理，避免全局状态导致的连接失效问题。
 """
 import asyncio
-import httpx
-from typing import Optional, Dict
 import logging
+from typing import Any, Optional, Dict
+
+import httpx
+
+from src.utils.diagnostics import telemetry
 
 logger = logging.getLogger(__name__)
+
+
+class ScraperHttpClient(httpx.AsyncClient):
+    """只测源站客户端的实际 send，排除发起前的限速及解析；不读取请求或响应正文。"""
+
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        """一次逻辑请求含客户端自动重定向及底层透明重连。"""
+        with telemetry.in_flight(http=True) as result:
+            response = await super().send(request, **kwargs)
+            result['status'] = f'{response.status_code // 100}xx'
+            return response
 
 
 class TransportManager:

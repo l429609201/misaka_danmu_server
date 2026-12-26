@@ -1,7 +1,7 @@
 """
 御坂助手 · 元数据源与密钥管理工具（A组 + D组）
 ------------------------------------------------------------
-A组（只读）：列出元数据源状态、查看某源配置（密钥脱敏）、元数据搜索、取详情。
+A组（只读）：列出元数据源状态、查看某源配置（密钥脱敏）。
 D组（密钥）：写入密钥（WRITE）、验证密钥有效性（只读，走 check_connectivity）、
             查看密钥配置状态（只读，仅返回掩码，永不返回明文）。
 
@@ -15,7 +15,7 @@ context 依赖（由 app.state / 渠道端注入）：
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from src.workflows.calendar.subscription_flow import update_metadata_provider_config
 
@@ -24,9 +24,6 @@ from ..security_gateway import ToolPermission, is_forbidden_control_identifier
 from .base import Tool, registry
 
 logger = logging.getLogger(__name__)
-
-# 单次返回给模型的最大条数（控制 token）
-_MAX_ITEMS = 15
 
 # 连接探测只公开固定状态码和固定文案；上游 message 可能包含流控、凭据或任意敏感文本。
 _STATUS_LABELS = {
@@ -124,56 +121,6 @@ async def _get_metadata_source_config(arguments: Dict[str, Any], context: Dict[s
         "config": masked,
         "note": "密钥类字段已掩码显示，无法读取明文。如需更换请用 set_metadata_source_key。",
     }
-
-
-async def _search_metadata(arguments: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
-    """在指定元数据源搜索作品（TMDB/TVDB/Bangumi/豆瓣/IMDb 等）。"""
-    provider = (arguments.get("provider") or "").strip()
-    keyword = (arguments.get("keyword") or "").strip()
-    if not provider or is_forbidden_control_identifier(provider) or not keyword:
-        return {"error": "需要有效的 provider 与 keyword"}
-    media_type = arguments.get("mediaType")
-    manager = context.get("metadata_manager")
-    user = context.get("current_user")
-    if not manager or user is None:
-        return {"error": "元数据搜索需要已登录的站内用户"}
-    try:
-        results = await manager.search(provider, keyword, user, mediaType=media_type)
-    except Exception as e:  # noqa: BLE001
-        return {"error": f"搜索失败：{e}"}
-
-    simplified = []
-    for r in (results or [])[:_MAX_ITEMS]:
-        simplified.append({
-            "id": getattr(r, "id", None),
-            "title": getattr(r, "title", None),
-            "type": getattr(r, "type", None),
-            "season": getattr(r, "season", None),
-            "year": getattr(r, "year", None),
-            "details": getattr(r, "details", None),
-        })
-    return {"provider": provider, "total": len(results or []), "results": simplified}
-
-
-async def _get_metadata_details(arguments: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
-    """获取元数据源中某条目的详情（含别名、集数等）。"""
-    provider = (arguments.get("provider") or "").strip()
-    item_id = str(arguments.get("itemId") or "").strip()
-    if not provider or is_forbidden_control_identifier(provider) or not item_id:
-        return {"error": "需要有效的 provider 与 itemId"}
-    media_type = arguments.get("mediaType")
-    manager = context.get("metadata_manager")
-    user = context.get("current_user")
-    if not manager or user is None:
-        return {"error": "元数据详情需要已登录的站内用户"}
-    try:
-        detail = await manager.get_details(provider, item_id, user, mediaType=media_type)
-    except Exception as e:  # noqa: BLE001
-        return {"error": f"获取详情失败：{e}"}
-    if not detail:
-        return {"error": "未获取到详情（可能 ID 不存在或网络异常）"}
-    return {"provider": provider, "itemId": item_id, "detail": detail.model_dump()
-            if hasattr(detail, "model_dump") else str(detail)}
 
 
 # ────────────────────────────────────────────────────────────
@@ -320,39 +267,6 @@ def register_metadata_tools() -> None:
         executor=_get_metadata_source_config,
         running_label="正在查询元数据源配置",
     ))
-    registry.register(Tool(
-        name="search_metadata",
-        description="在指定元数据源搜索作品。provider 可选: tmdb / tvdb / bangumi / douban / imdb 等。mediaType 可选: tv_series / movie。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "provider": {"type": "string", "description": "元数据源名称（如 tmdb）"},
-                "keyword": {"type": "string", "description": "搜索关键词（作品名）"},
-                "mediaType": {"type": "string", "description": "媒体类型（可选）：tv_series 或 movie"},
-            },
-            "required": ["provider", "keyword"],
-        },
-        permission=ToolPermission.READ_ONLY,
-        executor=_search_metadata,
-        running_label="正在搜索元数据",
-    ))
-    registry.register(Tool(
-        name="get_metadata_details",
-        description="获取元数据源中某条目的详情（别名、集数、年份等）。itemId 是搜索结果里的 id 字段。",
-        parameters={
-            "type": "object",
-            "properties": {
-                "provider": {"type": "string", "description": "元数据源名称"},
-                "itemId": {"type": "string", "description": "条目 ID（来自 search_metadata）"},
-                "mediaType": {"type": "string", "description": "媒体类型（可选）"},
-            },
-            "required": ["provider", "itemId"],
-        },
-        permission=ToolPermission.READ_ONLY,
-        executor=_get_metadata_details,
-        running_label="正在获取元数据详情",
-    ))
-
     # D组：密钥管理（读 + 写 + 验证）
     registry.register(Tool(
         name="get_key_status",

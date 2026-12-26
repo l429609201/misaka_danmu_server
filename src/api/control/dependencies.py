@@ -2,11 +2,15 @@
 外部控制API的依赖注入函数
 """
 
-import re
+import json
 import logging
+import re
 import secrets
-from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import APIKeyQuery
+from typing import Any
+
+from fastapi import HTTPException, Request
+from fastapi.security import APIKeyHeader
+
 from src.services.service_container import get_database_service
 from src.services.scraper_manager import ScraperManager
 from src.services.task_manager import TaskManager
@@ -16,7 +20,6 @@ from src.services.config_service import ConfigService
 from src.rate_limiter import RateLimiter
 from src.services.ai_service import AIService
 from src.utils.auth.ip import resolve_client_ip
-from src.utils.diagnostics.audit_logging import build_audit_request_headers, capture_audit_request_body
 
 logger = logging.getLogger(__name__)
 
@@ -71,70 +74,51 @@ def get_ai_service(request: Request) -> AIService:
     return request.app.state.ai_service
 
 
-def get_title_recognition_manager(request: Request):
+def get_title_recognition_manager(request: Request) -> Any:
     """依赖项：从应用状态获取标题识别管理器"""
     return request.app.state.title_recognition_manager
 
 
 # API Key安全方案
-api_key_scheme = APIKeyQuery(
-    name="api_key",
+api_key_scheme = APIKeyHeader(
+    name="X-API-KEY",
     auto_error=False,
     description="用于所有外部控制API的访问密钥。"
 )
 
 
-async def verify_api_key(
-    request: Request,
-    api_key: str = Depends(api_key_scheme),
-) -> str:
-    """验证 API 密钥，以短事务记录审计日志后再返回或拒绝请求。"""
-    config_service: ConfigService = get_config_service(request)
-    trusted_proxies_str = await config_service.get("trustedProxies", "")
-    # 审计使用与登录一致的可信代理边界；无法确认来源时不冒记为本机。
-    client_ip_str = resolve_client_ip(
-        request.client.host if request.client else "", request.headers, trusted_proxies_str or "",
-    ) or "unknown"
-    # 保留请求大小限制和脱敏，审计日志不得直接保存原始凭据。
+async def verify_api_key(request: Request) -> str:
+    """只接受单个有效请求头；审计留到调用结束，避免提前记录成功。"""
+    keys = request.headers.getlist(api_key_scheme.model.name)
+    if len(keys) == 1 and keys[0]:
+        stored = await get_config_service(request).get("externalApiKey", "")
+        if isinstance(stored, str) and stored and secrets.compare_digest(keys[0].encode(), stored.encode()):
+            request.state.control_authenticated = True
+            return keys[0]
+    raise HTTPException(status_code=401, detail="外部控制认证失败")
+
+
+async def audit(request: Request, action: str, code: int, elapsed_ms: float) -> None:
+    """独立短事务记录最终结果；不保存请求头、参数、响应正文或原始凭证。"""
     try:
-        request_headers_str = build_audit_request_headers(request)
+        proxies = await get_config_service(request).get("trustedProxies", "")
+        client = resolve_client_ip(request.client.host if request.client else "", request.headers, proxies or "")
+        task_id = getattr(request.state, "control_task_id", None)
+        if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", task_id):
+            task_id = None
+        summary = {
+            "caller": "external" if getattr(request.state, "control_authenticated", False) else "anonymous",
+            "operation": action,
+            "elapsedMs": round(elapsed_ms, 2),
+            "code": code,
+            "taskId": task_id,
+        }
+        db = get_database_service()
+        async with db.transaction():
+            await db.external_log.create(
+                ip_address=client or "unknown", endpoint=request.url.path,
+                status_code=code, message=json.dumps(summary, ensure_ascii=False),
+            )
     except Exception:
-        request_headers_str = None
-    try:
-        request_body_str = await capture_audit_request_body(request)
-    except Exception:
-        request_body_str = None
-
-    if not api_key:
-        api_key = request.headers.get("x-api-key")
-
-    error_detail = None
-    if not api_key:
-        message = "API Key缺失"
-        error_detail = "Not authenticated: API Key is missing."
-    else:
-        stored_key = await config_service.get("externalApiKey", "")
-        if not stored_key or not secrets.compare_digest(api_key, stored_key):
-            message = "无效的API密钥"
-            error_detail = message
-        else:
-            message = "API Key验证通过"
-
-    status_code = status.HTTP_401_UNAUTHORIZED if error_detail else status.HTTP_200_OK
-    db = get_database_service()
-    # 先提交审计记录，再抛出鉴权异常，避免拒绝请求的日志被事务回滚。
-    async with db.transaction():
-        log_entry = await db.external_log.create(
-            ip_address=client_ip_str,
-            endpoint=request.url.path,
-            status_code=status_code,
-            message=message,
-            request_headers=request_headers_str,
-            request_body=request_body_str,
-        )
-        log_id = log_entry.id
-    request.state.external_log_id = log_id
-    if error_detail:
-        raise HTTPException(status_code=status_code, detail=error_detail)
-    return api_key
-
+        # 业务可能已经提交，不能因审计故障让客户端误以为需要重试写入。
+        logger.warning("外部控制审计写入失败")

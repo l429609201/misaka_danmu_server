@@ -7,6 +7,8 @@ from threading import Lock
 from time import perf_counter_ns
 from typing import Any, Callable
 
+from src.utils.diagnostics import telemetry
+
 try:
     # 镜像中的组件与流控同级，仅在缺少该模块时兼容开发环境安装的 wheel。
     try:
@@ -26,7 +28,8 @@ _operations = ('generate_xml', 'parse_xml', 'normalize_batch', 'sample_indices',
                'format_output', 'repeat_indices', 'filter_literals', 'candidate_masks',
                'merge_order', 'adjust_times', 'playback_pipeline', 'filter_regex',
                'normalize_search_titles', 'fallback_match_scores', 'episode_mappings',
-               'density', 'merge_sources', 'playback_timing', 'extract_season_episode_batch')
+               'density', 'merge_sources', 'playback_timing', 'extract_season_episode_batch',
+               'parse_ezdmw_xml')
 _disabled: frozenset[str] = frozenset()
 # 离线基准按批量行数分流；单独排序在 8192 行仍落后，32768 行才有收益。
 _thresholds = {
@@ -72,17 +75,32 @@ def resolve(name: str, size: int | None = None) -> Callable[..., Any] | None:
     """决策跳过、调用回退与有效空结果分开统计，锁不跨越原生计算。"""
     if name not in _stats:
         return None
+    # 适配计时只覆盖本层决策和包装开销，不把调用方准备参数的时间算入原生耗时。
+    started = perf_counter_ns()
     counts = _stats[name]
     minimum = _override.get().get(name, _thresholds.get(name, 0))
     func = getattr(_extension, name, None)
-    if not _enabled or is_disabled(name) or (size is not None and size < minimum):
+    reason = None
+    decision = 'skipped'
+    if not _enabled:
+        reason = 'disabled'
+    elif is_disabled(name):
+        reason = 'operation_disabled'
+    elif size is not None and size < minimum:
+        reason = 'threshold'
+    elif getattr(_extension, 'API_VERSION', None) != 1 or not callable(func):
+        decision = 'fallback'
+        reason = 'missing_extension' if _extension is None else (
+            'api_mismatch' if getattr(_extension, 'API_VERSION', None) != 1 else 'missing_operation'
+        )
+    if reason:
         with _lock:
-            counts['skipped'] += 1
+            counts['fallbacks' if decision == 'fallback' else 'skipped'] += 1
+        telemetry.record('rust', operation=name, size=size, decision=decision, reason=reason,
+                         adapterMs=(perf_counter_ns() - started) / 1_000_000)
         return None
-    if getattr(_extension, 'API_VERSION', None) != 1 or not callable(func):
-        with _lock:
-            counts['fallbacks'] += 1
-        return None
+
+    decision_ns = perf_counter_ns() - started
 
     def measured(*args: Any, **kwargs: Any) -> Any:
         start = perf_counter_ns()
@@ -98,6 +116,11 @@ def resolve(name: str, size: int | None = None) -> Callable[..., Any] | None:
             counts['hits' if result is not None else 'fallbacks'] += 1
             counts['errors'] += int(error)
             counts['ns'] += elapsed
+        telemetry.record('rust', operation=name, size=size,
+                         decision='hit' if result is not None else 'fallback',
+                         reason='error' if error else 'unsupported' if result is None else 'hit',
+                         nativeMs=elapsed / 1_000_000,
+                         adapterMs=(decision_ns + perf_counter_ns() - start - elapsed) / 1_000_000)
         return result
 
     return measured

@@ -1,13 +1,12 @@
 """
 外部控制API - 剧集组管理路由
-包含: /episode-groups (CRUD)
 支持 TMDB 原生剧集组和本地剧集组 (local-{tmdbTvId})
 """
 
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, status
 
 from src.services.database_service import DatabaseService
 from src.services.service_container import get_database_service
@@ -23,11 +22,10 @@ from src.schemas import (
     TMDBGroupInGroupDetail,
     TMDBEpisodeInGroupDetail,
 )
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
-
-router = APIRouter()
-
 
 def _build_group_details(
     group_id: str,
@@ -57,7 +55,7 @@ def _build_group_details(
     )
 
 
-@router.get("/episode-groups", response_model=List[EpisodeGroupSummary], summary="列出所有剧集组")
+@operation("library", "listGroups", 200, "读", response_model=List[EpisodeGroupSummary], summary='列出所有剧集组')
 async def list_episode_groups(
     tmdbTvId: Optional[int] = Query(None, description="按 TMDB TV ID 过滤"),
     db: DatabaseService = Depends(get_database_service),
@@ -71,7 +69,7 @@ async def list_episode_groups(
         return await db.tmdb.list_episode_groups(tmdb_tv_id=tmdbTvId)
 
 
-@router.get("/episode-groups/{groupId}", summary="查看剧集组详情")
+@operation("library", "groupDetail", 200, "读", summary='查看剧集组详情')
 async def get_episode_group(
     groupId: str,
     db: DatabaseService = Depends(get_database_service),
@@ -88,7 +86,7 @@ async def get_episode_group(
     return data
 
 
-@router.post("/episode-groups", status_code=status.HTTP_201_CREATED, summary="创建剧集组")
+@operation("library", "createGroup", 201, "写", summary='创建剧集组')
 async def create_episode_group(
     payload: EpisodeGroupCreateRequest,
     db: DatabaseService = Depends(get_database_service),
@@ -124,7 +122,7 @@ async def create_episode_group(
     return {"message": f"剧集组 {group_id} 创建成功", "groupId": group_id, "episodeCount": group_details.episodeCount}
 
 
-@router.put("/episode-groups/{groupId}", summary="编辑剧集组")
+@operation("library", "updateGroup", 200, "写", summary='编辑剧集组')
 async def update_episode_group(
     groupId: str,
     payload: EpisodeGroupUpdateRequest,
@@ -146,7 +144,7 @@ async def update_episode_group(
     return {"message": f"剧集组 {groupId} 更新成功", "episodeCount": group_details.episodeCount}
 
 
-@router.put("/episode-groups/{groupId}/associate", summary="关联剧集组与条目")
+@operation("library", "associateGroup", 200, "写", summary='关联剧集组与条目')
 async def associate_episode_group(
     groupId: str,
     payload: EpisodeGroupAssociateRequest,
@@ -166,7 +164,7 @@ async def associate_episode_group(
     return {"message": f"条目 {payload.animeId} 已关联到剧集组 {groupId}"}
 
 
-@router.delete("/episode-groups/{groupId}/associate/{animeId}", summary="解关联剧集组与条目")
+@operation("library", "detachGroup", 200, "写", summary='解关联剧集组与条目')
 async def disassociate_episode_group(
     groupId: str,
     animeId: int,
@@ -181,7 +179,7 @@ async def disassociate_episode_group(
     return {"message": f"条目 {animeId} 已解除与剧集组 {groupId} 的关联"}
 
 
-@router.delete("/episode-groups/{groupId}", summary="删除剧集组")
+@operation("library", "deleteGroup", 200, "高危", summary='删除剧集组')
 async def delete_episode_group(
     groupId: str,
     db: DatabaseService = Depends(get_database_service),

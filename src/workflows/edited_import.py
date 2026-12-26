@@ -41,7 +41,7 @@ async def prepare_edited_import(
         episode_list = ", ".join(map(str, existing_episodes))
         episodes = [ep for ep in episodes if ep.episodeIndex not in existing_episodes]
         if not episodes:
-            raise TaskSuccess(f"所有要导入的分集 ({episode_list}) 都已存在弹幕，无需重复导入。")
+            raise TaskSuccess(f"所有要导入的分集 ({episode_list}) 都已存在弹幕，无需重复导入。", result={'skipped': True})
         remaining_list = ", ".join(str(ep.episodeIndex) for ep in episodes)
         logger.info(f"将跳过已存在的分集 ({episode_list})，继续导入分集: {remaining_list}")
 

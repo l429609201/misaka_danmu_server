@@ -3,7 +3,8 @@
 from datetime import datetime
 from typing import Dict
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..orm_models import (
@@ -15,6 +16,27 @@ from ..orm_models import (
 
 class HealthQueryRepository:
     """集中处理健康总览跨表统计，避免 API 直接构造 SQL。"""
+
+    async def probe_connection(self) -> bool:
+        """验证当前连接能执行查询，不读取任何业务记录。"""
+        return await self._session.scalar(select(1)) == 1
+
+    async def inspect_core_schema(self) -> dict[str, list[str]]:
+        """只核对应用核心模型要求的表列；不返回数据库中额外的表或列。"""
+        def compare(connection: Connection) -> dict[str, list[str]]:
+            inspector = inspect(connection)
+            tables, columns = [], []
+            for model in (Anime, AnimeSource, Episode, TaskHistory):
+                table = model.__table__
+                if not inspector.has_table(table.name):
+                    tables.append(table.name)
+                    continue
+                actual = {col['name'] for col in inspector.get_columns(table.name)}
+                columns.extend(f'{table.name}.{col.name}' for col in table.columns if col.name not in actual)
+            return {'missingTables': tables, 'missingColumns': columns}
+
+        connection = await self._session.connection()
+        return await connection.run_sync(compare)
 
     async def get_capacity_counts(self) -> Dict[str, int]:
         """通过独立计数子查询返回容量快照，避免跨表联接放大计数。"""

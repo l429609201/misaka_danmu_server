@@ -14,7 +14,7 @@ async def execute_edited_import(
 ) -> str:
     """执行编辑导入并返回完成文案；流控由任务入口转换为暂停。"""
     if not request_data.episodes:
-        raise TaskSuccess("没有提供任何分集，任务结束。")
+        raise TaskSuccess("没有提供任何分集，任务结束。", result={'skipped': True})
     scraper = manager.get_scraper(request_data.provider)
     episodes, anime_id, source_id, first_comments = await prepare_edited_import(
         request_data, scraper, rate_limiter,

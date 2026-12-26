@@ -1,11 +1,10 @@
 """
 外部控制API - 弹幕管理路由
-包含: /danmaku/{episodeId} GET/POST
 """
 
 from typing import Awaitable, Callable, Dict
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import Depends, HTTPException, status
 
 from src.schemas.comments import Comment, CommentsResponse, DanmakuUpdateRequest
 from src.schemas.control import ControlTaskResponse
@@ -15,11 +14,10 @@ from src.services.config_service import ConfigService
 from src.services.service_container import get_database_service
 from src.workflows.danmaku_management import overwrite_episode_comments, read_episode_comments
 from .dependencies import get_task_manager, get_config_service
+from .registry import operation
 
-router = APIRouter()
 
-
-@router.get("/danmaku/{episodeId}", response_model=CommentsResponse, summary="获取弹幕")
+@operation("danmaku", "get", 200, "敏读", response_model=CommentsResponse, summary='获取弹幕')
 async def get_danmaku(episodeId: int) -> CommentsResponse:
     """获取指定分集的全部弹幕，用于弹幕调整，不受输出限制控制。"""
     # 文件读取由编排层管理短事务，不注入请求生命周期的数据库会话。
@@ -29,7 +27,7 @@ async def get_danmaku(episodeId: int) -> CommentsResponse:
     return CommentsResponse(count=len(comments), comments=[Comment.model_validate(c) for c in comments])
 
 
-@router.post("/danmaku/{episodeId}", status_code=202, summary="覆盖弹幕", response_model=ControlTaskResponse)
+@operation("danmaku", "replace", 202, "高危", summary='覆盖弹幕', response_model=ControlTaskResponse)
 async def overwrite_danmaku(
     episodeId: int,
     payload: DanmakuUpdateRequest,

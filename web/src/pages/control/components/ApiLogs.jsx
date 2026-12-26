@@ -1,4 +1,4 @@
-import { Card, Collapse, Empty, Table, Tag, Typography } from 'antd'
+import { Card, Empty, Input, Table, Tag, Typography } from 'antd'
 import { useEffect, useState } from 'react'
 import { getControlApiKeyLog } from '../../../apis'
 import dayjs from 'dayjs'
@@ -6,71 +6,23 @@ import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../../../store'
 import { useTranslation } from 'react-i18next'
 
-// JSON 格式化：尝试解析并美化，同时解码 Unicode 转义
-const formatContent = (raw) => {
-  if (!raw) return raw
-  try {
-    return JSON.stringify(JSON.parse(raw), null, 2)
-  } catch {
-    return raw
-  }
-}
-
-const DetailBlock = ({ label, content }) => {
-  if (!content) return null
-  return (
-    <div className="mb-3">
-      <div className="text-xs font-semibold text-gray-500 dark:text-gray-400 mb-1">{label}</div>
-      <pre className="text-xs bg-gray-50 dark:bg-gray-800 rounded p-2 overflow-x-auto whitespace-pre-wrap break-all max-h-[200px] overflow-y-auto m-0">{formatContent(content)}</pre>
-    </div>
-  )
-}
-
-const LogDetailPanel = ({ log, t }) => {
-  const hasRequest = log.requestHeaders || log.requestBody
-  const hasResponse = log.responseHeaders || log.responseBody
-  if (!hasRequest && !hasResponse) {
-    return <div className="text-xs text-gray-400 py-2">{t('control.apiLogsEmpty')}</div>
-  }
-  const items = []
-  if (hasRequest) {
-    items.push({
-      key: 'request',
-      label: t('control.apiLogsRequestInfo'),
-      children: (
-        <div>
-          <DetailBlock label={t('control.apiLogsRequestHeaders')} content={log.requestHeaders} />
-          <DetailBlock label={t('control.apiLogsRequestBody')} content={log.requestBody} />
-        </div>
-      ),
-    })
-  }
-  if (hasResponse) {
-    items.push({
-      key: 'response',
-      label: t('control.apiLogsResponseInfo'),
-      children: (
-        <div>
-          <DetailBlock label={t('control.apiLogsResponseHeaders')} content={log.responseHeaders} />
-          <DetailBlock label={t('control.apiLogsResponseBody')} content={log.responseBody} />
-        </div>
-      ),
-    })
-  }
-  return <Collapse size="small" items={items} />
-}
-
+// 审计页只展示摘要，不展开历史请求头、请求体或响应原文。
 export const ApiLogs = () => {
   const { t } = useTranslation()
   const [loading, setLoading] = useState(true)
-  const [logs, setLogs] = useState([])
+  const [records, setRecords] = useState([])
+  const [query, setQuery] = useState('')
+  const filter = query.trim().toLowerCase()
+  const logs = records.filter(record =>
+    [record.endpoint, record.message, record.statusCode].some(value => String(value ?? '').toLowerCase().includes(filter))
+  )
   const isMobile = useAtomValue(isMobileAtom)
 
   useEffect(() => {
     setLoading(true)
     getControlApiKeyLog()
       .then(res => {
-        setLogs(res.data ?? [])
+        setRecords(res.data ?? [])
       })
       .finally(() => {
         setLoading(false)
@@ -126,6 +78,8 @@ export const ApiLogs = () => {
     <div className="my-6">
       <Card title={t('control.apiLogsCardTitle')} loading={loading}>
         <div className="mb-4">{t('control.apiLogsDesc')}</div>
+        <Input allowClear className="mb-4" value={query} onChange={event => setQuery(event.target.value)}
+          placeholder={t('common.searchPlaceholder')} aria-label={t('control.apiLogsDesc')} />
         {logs.length === 0 && !loading ? (
           <Empty description={t('control.apiLogsNoRecords')} />
         ) : isMobile ? (
@@ -173,7 +127,6 @@ export const ApiLogs = () => {
                         </div>
                       )}
                     </div>
-                    <LogDetailPanel log={log} t={t} />
                   </div>
                 </Card>
               );
@@ -186,10 +139,6 @@ export const ApiLogs = () => {
             dataSource={logs}
             columns={columns}
             rowKey={(_, index) => index}
-            expandable={{
-              expandedRowRender: (record) => <LogDetailPanel log={record} t={t} />,
-              rowExpandable: (record) => !!(record.requestHeaders || record.requestBody || record.responseHeaders || record.responseBody),
-            }}
             scroll={{
               x: '100%',
               y: 600,

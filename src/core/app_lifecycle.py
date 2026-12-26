@@ -104,6 +104,7 @@ from src.ai.assistant.skill_manager import set_skills_base_dir, get_skill_manage
 from src.ai.assistant.builtin_skills import cleanup_legacy_builtin_files
 from src.core.logging_setup import setup_logging
 from src.services.performance_collector import PerformanceCollector
+from src.utils.diagnostics import telemetry
 from src.internal_tasks.performance_collection import PerformanceCollectionTask
 from src.ai.assistant.tools.db_tools import init_llm_db_tools
 from src.ai.assistant.api_gateway import validate_whitelist
@@ -233,6 +234,16 @@ async def run_startup(app: FastAPI):
 
     # 使用 ConfigService 注册默认配置
     await config_service.register_defaults(default_configs)
+    # 诊断是可选能力，异常配置不影响业务初始化，也不改写用户配置。
+    try:
+        collecting = await config_service.get('diagnosticsEnabled', 'true')
+        sample_rate = float(await config_service.get('diagnosticsSampleRate', '0.05'))
+        if not 0 <= sample_rate <= 1:
+            raise ValueError('诊断采样率超出范围')
+        telemetry.configure(enabled=str(collecting).lower() == 'true', sample_rate=sample_rate)
+    except Exception:
+        telemetry.configure(enabled=False)
+        logger.warning('诊断配置无法读取或无效，本次启动关闭任务摘要采集')
     # 只在启动及配置提交时刷新，纯计算工具不反向访问服务层。
     app.state.rust_service = get_rust_acceleration_service()
     enabled = await config_service.get(RUST_ACCEL_KEY, 'false')

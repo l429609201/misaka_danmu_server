@@ -209,7 +209,7 @@ async def submit_fallback_download(
         unique_key=unique_key,
         task_type="refresh_episode",
         task_parameters={
-            "notification_event": "download_fallback", "episodeId": episode_id,
+            "notification_event": "import", "episodeId": episode_id,
             "animeTitle": anime_title, "season": season, "episode": episode_index,
         },
         queue_type="fallback",
@@ -268,8 +268,6 @@ async def submit_match_fallback_download(
     unique_key = f"match_fallback_comments_{episode_id}"
     task_title = f"匹配后备下载 {display_title} S{final_season}E{episode_number} [{provider}]"
 
-    # 动态导入避免循环依赖
-
     deps = task_manager.get_execution_dependencies()
     scraper_manager = deps.get("scraper_manager")
     rate_limiter = deps.get("rate_limiter")
@@ -297,8 +295,8 @@ async def submit_match_fallback_download(
     # 合并通知参数（供完成通知渲染；恢复时 _rebuild_coro_factory 只取下载字段，忽略这些）
     if notification_params:
         task_parameters.update(notification_params)
-    # 下载由匹配后备触发，沿用匹配结果分类，不与后备搜索下载混淆。
-    task_parameters["notification_event"] = "match_fallback"
+    # 匹配只负责选源，下载子任务按入库结果通知，仍使用后备队列和原去重键。
+    task_parameters["notification_event"] = "import"
     task_parameters.setdefault("anime_title", display_title)
     task_parameters.setdefault("season", final_season)
     task_parameters.setdefault("episode", episode_number)

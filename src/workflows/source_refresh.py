@@ -1,16 +1,14 @@
 """全量刷新编排：只读取已入库分集，不依赖源站分集列表。"""
-import asyncio
 import logging
 from typing import Any, Callable
 
-from src.rate_limiter import RateLimitExceededError
 from src.schemas import ProviderEpisodeInfo
 from src.schemas.import_schemas import ImportCounts
 from src.utils.parsing.filename_parser import format_episode_ranges
 from src.services.service_container import get_database_service
 from src.utils.diagnostics.task_exceptions import TaskFailed
 from src.workflows.danmaku_import import save_danmaku_for_episode
-from src.workflows.episode_download import download_episode_comments_concurrent
+from src.workflows.episode_download import iter_episode_comments
 
 logger = logging.getLogger(__name__)
 
@@ -42,51 +40,35 @@ async def refresh_stored_source(
     # 同一集号可对应多条记录，失败按实际处理条目累计，不按集号去重。
     succeeded, skipped, failures = [], [], []
     total = len(episodes)
-    for position, (episode_id, index, provider_id, title, url) in enumerate(episodes):
-        progress = 5 + int(position / total * 90)
-        await progress_callback(progress, f"正在刷新第 {index} 集 ({position + 1}/{total})...")
-        if not provider_id:
-            failures.append((index, "缺少源站分集ID"))
-            continue
-        while True:
-            try:
-                # 保留既有前置流控检查，下载器仍按自身契约处理配额。
-                await rate_limiter.check(scraper.provider_name)
-                episode = ProviderEpisodeInfo(
-                    provider=provider, episodeIndex=index,
-                    title=title or f"第{index}集", episodeId=provider_id, url=url or "",
-                )
-                results = await download_episode_comments_concurrent(
-                    scraper, [episode], rate_limiter,
-                    lambda _percent, description: progress_callback(progress, description),
-                )
-                comments = results[0][1] if results else None
-                if not comments:
-                    async with db.transaction():
-                        await db.episode.update_fetch_time(episode_id)
-                    skipped.append(index)
-                    break
-                counts.comment_count += len(comments)
-                added = await save_danmaku_for_episode(
-                    episode_id, comments, config_service, update_fetch_time_on_skip=True, counts=counts,
-                )
-                if added > 0:
-                    added_total += added
-                    succeeded.append(index)
-                else:
-                    skipped.append(index)
-                await asyncio.sleep(0.1)
-                break
-            except RateLimitExceededError as exc:
-                await progress_callback(
-                    progress, f"流控等待中，{exc.retry_after_seconds:.0f} 秒后继续 ({position + 1}/{total})...",
-                )
-                await asyncio.sleep(exc.retry_after_seconds + 1)
-            except Exception as exc:
-                logger.error("分集 %s (第%s集) 刷新失败: %s", episode_id, index, exc, exc_info=True)
-                text = str(exc)
-                failures.append((index, text[:50] + "..." if len(text) > 50 else text))
-                break
+    # 路径和入库编号按原始位置关联，不能用可能重复的集号反查。
+    requests = [ProviderEpisodeInfo(provider=provider, episodeIndex=index, title=title or f'第{index}集',
+                                    episodeId=provider_id or '', url=url or '')
+                for _, index, provider_id, title, url in episodes]
+    async for position, comments in iter_episode_comments(
+        scraper, requests, rate_limiter, progress_callback, wait_all_limits=True,
+    ):
+        episode_id, index, *_ = episodes[position]
+        try:
+            if isinstance(comments, Exception):
+                raise comments
+            if not comments:
+                async with db.transaction():
+                    await db.episode.update_fetch_time(episode_id)
+                skipped.append(index)
+                continue
+            counts.comment_count += len(comments)
+            added = await save_danmaku_for_episode(
+                episode_id, comments, config_service, update_fetch_time_on_skip=True, counts=counts,
+            )
+            if added > 0:
+                added_total += added
+                succeeded.append(index)
+            else:
+                skipped.append(index)
+        except Exception as exc:
+            logger.error("分集 %s (第%s集) 刷新失败: %s", episode_id, index, exc, exc_info=True)
+            text = str(exc)
+            failures.append((index, text[:50] + "..." if len(text) > 50 else text))
     await progress_callback(98, "正在生成刷新报告...")
     comment_part = f"共获取 {added_total} 条弹幕" if added_total else "暂无新弹幕"
     outcome = "失败" if len(failures) == total else "完成"

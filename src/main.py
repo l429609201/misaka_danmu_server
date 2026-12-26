@@ -34,6 +34,9 @@ from src.startup_gate import StartupGate
 _load_step("核心配置已加载")
 from src.api.router import api_router
 from src.api.control import control_router
+from src.api.control.gateway import dispatch, visible_domains
+from src.ai.assistant.tools import register_api_gateway_tools
+from src.services.service_container import get_database_service
 _load_step("API 路由与搜索源/元数据源已加载")
 from src.api.dandan import dandan_router
 from src.api.mcp import setup_mcp
@@ -53,13 +56,18 @@ logger.info(f"当前环境: {settings.environment}")
 async def lifespan(app: FastAPI):
     """应用生命周期：启动/关闭逻辑委托给 src.core.app_lifecycle（保持薄壳）。"""
     await run_startup(app)
-    yield
-    await run_shutdown(app)
+    try:
+        # 在服务配置已就绪后注入，关闭助手领域工具不影响 MCP 或 HTTP。
+        if str(await app.state.config_service.get('assistantDomainToolsEnabled', 'true')).lower() == 'true':
+            register_api_gateway_tools(visible_domains, dispatch)
+        yield
+    finally:
+        await run_shutdown(app)
 
 
 app = FastAPI(
     title="Misaka Danmaku External Control API",
-    description="用于外部自动化和集成的API。所有端点都需要通过 `?api_key=` 进行鉴权。",
+    description="外部控制使用 X-API-KEY 请求头，按领域提交 action 与 arguments。",
     version="1.0.0",
     lifespan=lifespan,
     # 禁用默认的 docs_url，我们将使用自定义的本地化版本
@@ -116,7 +124,7 @@ async def httpx_timeout_error_handler(request: Request, exc: httpx.TimeoutExcept
 # 触发连接池 terminate 二次异常刷屏；纯 ASGI 中间件不套 task group，从源头规避。
 # add_middleware 后注册者在外层，此顺序与原装饰器（_log_not_found 先、_capture 后）等价。
 app.add_middleware(NotFoundGuardMiddleware)
-app.add_middleware(CaptureApiResponseMiddleware)
+app.add_middleware(CaptureApiResponseMiddleware, database_provider=get_database_service)
 
 
 # 显式地挂载外部控制API路由，以确保其优先级
@@ -131,7 +139,7 @@ app.include_router(api_router, prefix="/api")
 app.include_router(notification_template_router)
 
 # --- MCP Server 初始化 ---
-# 必须在所有路由注册完毕后调用，这样 fastapi-mcp 才能扫描到所有外部控制 API
+# 两个工具入口使用同一动作目录，各自校验调用身份。
 setup_mcp(app)
 
 # --- 挂载 Swagger UI 的静态文件目录 ---

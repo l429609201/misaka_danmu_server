@@ -1,14 +1,13 @@
 """逐集导入编排：协调下载、识别词偏移和弹幕保存。"""
-import asyncio
 import logging
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from src.rate_limiter import RateLimiter, RateLimitExceededError
+from src.rate_limiter import RateLimiter
 from src.schemas.import_schemas import DanmakuEpisodeCreate, ImportCounts
 from src.utils.diagnostics.error_message import extract_short_error_message
 from src.utils.parsing.filename_parser import format_episode_ranges
 from src.workflows.danmaku_import import save_danmaku_for_episode
-from src.workflows.episode_download import download_episode_comments_concurrent
+from src.workflows.episode_download import iter_episode_comments
 
 logger = logging.getLogger(__name__)
 
@@ -73,65 +72,21 @@ async def import_episodes_iteratively(
             failures[episode.episodeIndex] = f"写入数据库失败: {extract_short_error_message(exc)}"
             logger.error(f"分集 '{episode.title}' 写入数据库失败: {exc}", exc_info=True)
 
-    if is_single_episode and len(episodes) == 1:
-        results = await download_episode_comments_concurrent(
-            scraper, episodes, rate_limiter, progress_callback,
-            first_episode_comments, is_fallback, fallback_type,
-        )
-        await progress_callback(90, "正在写入数据库...")
-        for index, comments in results:
-            episode = next((item for item in episodes if item.episodeIndex == index), None)
-            if episode is None:
-                failed_count += 1
-                failures[index] = "无法找到分集信息"
-                logger.error(f"无法找到分集索引 {index} 对应的分集信息")
-                continue
-            await save_episode(episode, comments)
-    else:
-        for i, episode in enumerate(episodes):
-            base_progress = 30 + i * 60 // len(episodes)
-            await progress_callback(base_progress, f"正在处理分集: {episode.title}")
-            try:
-                if i == 0 and first_episode_comments is not None:
-                    comments = first_episode_comments
-                else:
-                    # 全局额度等待保留原行为，单源额度不足向上传播以释放 worker。
-                    while True:
-                        try:
-                            if is_fallback:
-                                if not fallback_type:
-                                    raise ValueError("后备任务必须指定fallback_type参数")
-                                await rate_limiter.check_fallback(fallback_type, scraper.provider_name)
-                            else:
-                                await rate_limiter.check(scraper.provider_name)
-                            break
-                        except RateLimitExceededError as exc:
-                            if "全局速率限制" not in str(exc):
-                                raise
-                            await progress_callback(
-                                base_progress,
-                                f"全局流控等待中，{exc.retry_after_seconds:.0f} 秒后继续 ({i + 1}/{len(episodes)})...",
-                            )
-                            await asyncio.sleep(exc.retry_after_seconds + 1)
-
-                    async def sub_progress_callback(p: float, msg: str) -> None:
-                        await progress_callback(base_progress + int(p * 0.6 / len(episodes)), msg)
-
-                    comments = await scraper.get_comments(
-                        episode.episodeId, progress_callback=sub_progress_callback,
-                        pool=fallback_type if is_fallback else "global",
-                    )
-                await save_episode(episode, comments)
-            except RateLimitExceededError:
-                raise
-            except Exception as exc:
-                failed_count += 1
-                if isinstance(exc, RuntimeError):
-                    prefix = "配置错误" if "配置验证失败" in str(exc) else "运行时错误"
-                    failures[episode.episodeIndex] = f"{prefix}: {exc}"
-                else:
-                    failures[episode.episodeIndex] = extract_short_error_message(exc)
-                logger.error(f"处理分集 '{episode.title}' 时发生错误: {exc}", exc_info=True)
+    # 验证首集先提交，后续最多五集同时获取，写入仍按列表顺序逐集提交。
+    async for i, result in iter_episode_comments(
+        scraper, episodes, rate_limiter, progress_callback, first_episode_comments, is_fallback, fallback_type,
+    ):
+        episode = episodes[i]
+        if isinstance(result, Exception):
+            failed_count += 1
+            if isinstance(result, RuntimeError):
+                prefix = "配置错误" if "配置验证失败" in str(result) else "运行时错误"
+                failures[episode.episodeIndex] = f"{prefix}: {result}"
+            else:
+                failures[episode.episodeIndex] = extract_short_error_message(result)
+            logger.error("处理分集 %s 时发生错误: %s", episode.title, result)
+            continue
+        await save_episode(episode, result)
     if counts is not None:
         counts.episode_range = format_episode_ranges(successful, separator=",")
     return total_added, successful, skipped, failed_count, failures

@@ -1,12 +1,11 @@
 """
 外部控制API - 设置和配置管理路由
-包含: /settings/*, /config
 """
 
 import logging
 from typing import Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, status
 
 from src.services.service_container import get_database_service, get_title_recognition_service
 from src.services.config_service import ConfigService
@@ -21,15 +20,14 @@ from src.schemas.control import (
 # 明确使用含合并输出字段的模型，避免同名导出覆盖接口契约。
 from src.schemas.control.common import DanmakuOutputSettings
 from .dependencies import get_config_service
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
-
-
 # --- 弹幕输出设置 ---
 
-@router.get("/settings/danmaku-output", response_model=DanmakuOutputSettings, summary="获取弹幕输出设置")
+@operation("system", "getDanmakuOutput", 200, "读", response_model=DanmakuOutputSettings, summary='获取弹幕输出设置')
 async def get_danmaku_output_settings() -> DanmakuOutputSettings:
     """获取每个源的弹幕输出上限及合并输出开关。"""
     db = get_database_service()
@@ -39,7 +37,7 @@ async def get_danmaku_output_settings() -> DanmakuOutputSettings:
     return DanmakuOutputSettings(limit_per_source=int(limit), merge_output_enabled=(merge_enabled.lower() == 'true'))
 
 
-@router.put("/settings/danmaku-output", response_model=ControlActionResponse, summary="更新弹幕输出设置")
+@operation("system", "updateDanmakuOutput", 200, "写", response_model=ControlActionResponse, summary='更新弹幕输出设置')
 async def update_danmaku_output_settings(
     payload: DanmakuOutputSettings,
     config_service: ConfigService = Depends(get_config_service)
@@ -80,7 +78,7 @@ ALLOWED_CONFIG_KEYS = {
 }
 
 
-@router.get("/config", response_model=Union[ConfigResponse, HelpResponse], summary="获取可配置的参数列表或帮助信息")
+@operation("system", "describeConfig", 200, "敏读", response_model=Union[ConfigResponse, HelpResponse], summary='获取可配置的参数列表或帮助信息')
 async def get_allowed_configs(
     type: Optional[str] = Query(None, description="请求类型，使用 'help' 获取可用配置项列表"),
     config_service: ConfigService = Depends(get_config_service),
@@ -128,7 +126,7 @@ async def get_allowed_configs(
     return ConfigResponse(configs=configs)
 
 
-@router.put("/config", status_code=status.HTTP_204_NO_CONTENT, summary="更新指定配置项")
+@operation("system", "updateConfig", 204, "高危", summary='更新指定配置项')
 async def update_config(
     request: ConfigUpdateRequest,
     config_service: ConfigService = Depends(get_config_service),
@@ -172,7 +170,6 @@ async def update_config(
         logger.info(f"外部API更新了识别词配置，共 {len(await title_recognition_service.get_rules_snapshot())} 条规则")
     else:
         await config_service.set(request.key, request.value)
-        logger.info(f"外部API更新了配置项 '{request.key}' 为 '{request.value}'")
+        logger.info("外部控制更新了配置项 %s", request.key)
 
     return
-

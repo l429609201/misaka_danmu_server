@@ -740,15 +740,8 @@ export function DoubanConfig({ form }) {
 /**
  * IMDb配置组件
  */
-export function ImdbConfig({ form }) {
+export function ImdbConfig() {
   const { t } = useTranslation()
-  const [useApi, setUseApi] = useState(true)
-
-  useEffect(() => {
-    // 从表单获取初始值
-    const initialValue = form.getFieldValue('imdbUseApi')
-    setUseApi(initialValue ?? true)
-  }, [form])
 
   return (
     <div className="space-y-4">
@@ -768,15 +761,10 @@ export function ImdbConfig({ form }) {
       />
 
       {/* 数据源选择 */}
-      <Form.Item label={t('metadataConfig.dataSource')}>
+      <Form.Item name="imdbUseApi" valuePropName="checked" label={t('metadataConfig.dataSource')}>
         <Switch
           checkedChildren={t('metadataConfig.thirdPartyApi')}
           unCheckedChildren={t('metadataConfig.officialWebsite')}
-          checked={useApi}
-          onChange={(checked) => {
-            setUseApi(checked)
-            form.setFieldValue('imdbUseApi', checked)
-          }}
         />
       </Form.Item>
 

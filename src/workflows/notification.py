@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import math
+from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from src.notification.base import BaseNotificationChannel, ChannelCapability, IMAGE_MODE_TEXT, RenderedMessage
@@ -16,11 +17,25 @@ from src.schemas.notification_template import (
     DEFAULT_PROGRESS_BODY, DEFAULT_PROGRESS_TITLE, TemplateID, empty_template_variables,
 )
 from src.utils.progress_bar import build_progress_bar
+from src.utils.diagnostics import telemetry
 from src.services.config_service import get_config_service
 from src.services.template_renderer import get_template_renderer
 from src.workflows.image_resources import load_image_bytes
+from src.workflows.task_notification import is_fallback_download, is_skipped_import
 
 logger = logging.getLogger(__name__)
+
+
+def _record_delivery(ctx: Optional[EventContext], outcome: str, reason: Optional[str] = None,
+                     *, matched: Optional[bool] = None) -> None:
+    """仅记录受控事件、范围和模板；第三方消息缺少上下文时也不能影响投递。"""
+    with suppress(Exception):
+        if not isinstance(ctx, EventContext):
+            telemetry.record('notification', sendOutcome=outcome, skipReason=reason, matched=matched)
+            return
+        event = ctx.operation or ctx.system_type or ctx.event_type
+        telemetry.record('notification', event=event.value, scope=SubscriptionMatcher._get_scope_key(ctx),
+                         template=TemplateResolver.resolve(ctx), sendOutcome=outcome, skipReason=reason, matched=matched)
 
 
 class NotificationWorkflow:
@@ -92,8 +107,8 @@ class NotificationWorkflow:
         "incremental_refresh": (TaskOperation.INCREMENTAL_REFRESH, TaskSource.AUTO),
         # 后备处理类
         "fallback_search": (TaskOperation.FALLBACK_SEARCH, TaskSource.API),
-        "download_fallback": (TaskOperation.FALLBACK_SEARCH, TaskSource.API),
-        "predownload": (TaskOperation.FALLBACK_PREDOWNLOAD, TaskSource.API),
+        "download_fallback": (TaskOperation.IMPORT, TaskSource.API),
+        "predownload": (TaskOperation.IMPORT, TaskSource.API),
         "match_fallback": (TaskOperation.FALLBACK_MATCH, TaskSource.API),
         # 定时维护使用专属模板，不能冒充弹幕刷新。
         "scheduled_task": (TaskOperation.SCHEDULED_TASK, TaskSource.SCHEDULER),
@@ -127,6 +142,12 @@ class NotificationWorkflow:
             if not mapped:
                 return None
             operation, source = mapped
+
+        # 直接投递的历史事件也可能沿用匹配名；仅下载子任务使用入库范围。
+        if is_fallback_download(payload.get("task_type"), payload.get("unique_key") or "") and operation in (
+            TaskOperation.IMPORT, TaskOperation.FALLBACK_MATCH, TaskOperation.FALLBACK_SEARCH,
+        ) and source in (TaskSource.MANUAL, TaskSource.API):
+            operation, source = TaskOperation.IMPORT, TaskSource.API
 
         if payload.get("webhook_source") or (payload.get("task_parameters") or {}).get("webhookSource"):
             # 下游事件名可能沿用导入/后备类别，结构化来源始终决定独立订阅和模板。
@@ -164,6 +185,8 @@ class NotificationWorkflow:
         details = payload.get("context") or payload.get("result") or {}
         if not isinstance(details, dict):
             details = {}
+        if operation == TaskOperation.IMPORT and status == TaskStatus.SUCCESS and is_skipped_import(details):
+            return None
         for key in ("comment_count", "added_count", "success_count", "failed_count", "duration", "error"):
             context[key] = payload.get(key, details.get(key, ""))
         if status == TaskStatus.FAILED and not context.get("error"):
@@ -188,6 +211,7 @@ class NotificationWorkflow:
         event_ctx = self._build_legacy_event_ctx(event_type, payload)
         if event_ctx is None:
             # 未注册的事件没有明确模板和订阅，不能旁路发送任意正文。
+            _record_delivery(None, 'skipped', 'unmapped')
             logger.warning("事件 [%s] 未注册模板与订阅，跳过推送", event_type)
             return
 
@@ -198,6 +222,7 @@ class NotificationWorkflow:
         # 第一步：解析模板 ID
         template_id = TemplateResolver.resolve(event_ctx)
         if not template_id:
+            _record_delivery(event_ctx, 'skipped', 'no_template')
             logger.warning(f"无法解析事件到模板: {event_ctx.to_dict()}")
             return
 
@@ -239,6 +264,8 @@ class NotificationWorkflow:
     async def notify_message(self, message: NotificationMessage):
         """直接发送消息对象 — 经过聚合后分发"""
         ready_messages = self._aggregator.collect(message)
+        if not ready_messages:
+            _record_delivery(getattr(message, 'event_ctx', None), 'pending', 'aggregation')
         for msg in ready_messages:
             await self.dispatch(msg)
 
@@ -263,9 +290,17 @@ class NotificationWorkflow:
         _collage_cache: Any = None
         _collage_tried = False
 
-        for ch_id, channel in self.channels.items():
+        channels = self.channels
+        ctx = getattr(message, 'event_ctx', None)
+        if not channels:
+            _record_delivery(ctx, 'skipped', 'no_channels')
+        for ch_id, channel in channels.items():
+            # 匹配前异常或未尝试不能冒充未订阅；投递失败也不改变匹配结果。
+            matched = None
             try:
-                if not self._check_subscription(channel, message):
+                matched = self._check_subscription(channel, message)
+                if not matched:
+                    _record_delivery(ctx, 'skipped', 'unsubscribed', matched=False)
                     continue
                 rendered = await self.prepare_rendered(message, channel)
                 # 仅对支持图片的渠道尝试附加聚合海报（异步，不阻塞业务主流程——
@@ -277,8 +312,14 @@ class NotificationWorkflow:
                         _collage_cache = await self._build_collage_for(message)
                     if _collage_cache:
                         rendered.image_bytes = _collage_cache
-                await channel.send_rendered(rendered)
+                # 部分渠道没有回执，正常返回 None 不代表用户已收到。
+                receipt = await channel.send_rendered(rendered)
+                _record_delivery(ctx, 'sent' if receipt is True else 'failed' if receipt is False else 'unknown', matched=True)
+            except asyncio.CancelledError:
+                _record_delivery(ctx, 'cancelled', matched=matched)
+                raise
             except Exception as e:
+                _record_delivery(ctx, 'failed', matched=matched)
                 logger.error(f"渠道 {ch_id} 发送消息 [{message.message_type}] 失败: {e}")
 
     async def _build_collage_for(self, message: NotificationMessage) -> Optional[bytes]:
@@ -447,12 +488,16 @@ class NotificationWorkflow:
         # 先完成已有进度的编辑，避免其他渠道的图片下载阻塞进度收尾。
         for ch_id in sorted(channels, key=lambda key: key not in cached):
             channel_instance = channels[ch_id]
+            matched = None
             try:
                 # 缓存进度不能绕过订阅；取消勾选后完成消息也不能继续推送。
                 if event_ctx is None:
+                    _record_delivery(None, 'skipped', 'unmapped')
                     continue
                 scopes = SubscriptionMatcher.channel_scopes(channel_instance.config)
-                if not SubscriptionMatcher.should_send(event_ctx, scopes):
+                matched = SubscriptionMatcher.should_send(event_ctx, scopes)
+                if not matched:
+                    _record_delivery(event_ctx, 'skipped', 'unsubscribed', matched=False)
                     continue
 
                 # 统一使用新消息类渲染（registry + render_for_channel），不再用旧 _format_event_message
@@ -461,13 +506,19 @@ class NotificationWorkflow:
                 )
                 if rendered is None:
                     # 未注册的事件类型，跳过（由常规路径兜底）
+                    _record_delivery(event_ctx, 'skipped', 'no_template', matched=True)
                     continue
                 # why：特殊进度编辑路径也必须复用 send_rendered，不能绕过图片外链处理。
                 if ch_id in cached and channel_instance.get_capabilities().supports_editing:
                     rendered.edit_message_id = cached[ch_id]
                     rendered.metadata["_msg_id_out"] = []
-                await channel_instance.send_rendered(rendered)
+                receipt = await channel_instance.send_rendered(rendered)
+                _record_delivery(event_ctx, 'sent' if receipt is True else 'failed' if receipt is False else 'unknown', matched=True)
+            except asyncio.CancelledError:
+                _record_delivery(event_ctx, 'cancelled', matched=matched)
+                raise
             except Exception as e:
+                _record_delivery(event_ctx, 'failed', matched=matched)
                 logger.error(f"渠道 {ch_id} 发送事件 {event_type} 失败: {e}")
 
     async def emit_task_progress(self, task_id: str, task_title: str, progress: int,

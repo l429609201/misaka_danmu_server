@@ -12,8 +12,10 @@ aiomysql 连接），触发连接池 terminate 的二次异常刷屏（见 Starl
 
 import json
 import logging
+from collections.abc import Callable
+from typing import Any
 
-from src.services.service_container import get_database_service
+from src.utils.diagnostics import telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ class NotFoundGuardMiddleware:
     async def _send_403(path, scope, original_body, send):
         """记录原始 404 内容并回送 403 Forbidden。"""
         try:
-            if original_body:
+            if original_body and not path.startswith(('/api/control', '/api/mcp')):
                 logger.warning("API路径未找到原始响应内容: %s", original_body.decode("utf-8", "ignore"))
         except Exception as e:
             logger.debug(f"读取原始404响应body失败: {e}")
@@ -105,16 +107,22 @@ class NotFoundGuardMiddleware:
 
 
 class CaptureApiResponseMiddleware:
-    """统一捕获外部控制/MCP/Token API 的响应头和响应体，更新到对应访问日志（纯 ASGI）。"""
+    """外部控制与 MCP 只更新状态码，保留 Token API 原有捕获协议。"""
 
-    def __init__(self, app):
+    def __init__(self, app: Callable, database_provider: Callable[[], Any]) -> None:
         self.app = app
+        self._database_provider = database_provider
 
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             await self.app(scope, receive, send)
             return
 
+        # 仅传播本机生成的 traceId，不信任外部传入的请求头。
+        with telemetry.request_scope():
+            await self._handle_http(scope, receive, send)
+
+    async def _handle_http(self, scope: dict, receive: Callable, send: Callable) -> None:
         path = scope.get("path", "")
         if path == "/api/ui/rate-limit/status":
             # 在路由依赖和流式响应之外捕获，定位无首帧且路由日志缺失的异常。
@@ -124,7 +132,7 @@ class CaptureApiResponseMiddleware:
                 logger.exception("流控接口 ASGI 调用失败，路径：%s", path)
                 raise
             return
-        if not any(path.startswith(p) for p in _CAPTURE_PREFIXES):
+        if path not in ('/api/control', '/api/mcp') and not path.startswith(_CAPTURE_PREFIXES):
             await self.app(scope, receive, send)
             return
 
@@ -133,13 +141,15 @@ class CaptureApiResponseMiddleware:
         scope.setdefault("state", {})
 
         cap = {"status": None, "headers": None, "body": bytearray(), "total": 0}
+        capture_details = path.startswith('/api/v1/')
 
         async def send_wrapper(message):
             mtype = message["type"]
             if mtype == "http.response.start":
                 cap["status"] = message["status"]
-                cap["headers"] = message.get("headers", [])
-            elif mtype == "http.response.body":
+                if capture_details:
+                    cap["headers"] = message.get("headers", [])
+            elif capture_details and mtype == "http.response.body":
                 body = message.get("body", b"")
                 if body:
                     remain = (_MAX_BODY_LEN + 1) - len(cap["body"])
@@ -154,8 +164,7 @@ class CaptureApiResponseMiddleware:
         # app 完成后读取路由处理器写入的日志 id（request.state 底层即 scope["state"]）
         await self._persist_log(scope, cap)
 
-    @staticmethod
-    async def _persist_log(scope, cap):
+    async def _persist_log(self, scope: dict, cap: dict) -> None:
         """把捕获的响应头/体更新到对应的访问日志表。失败仅降级为 debug，不影响主流程。"""
         state = scope.get("state") or {}
         external_log_id = state.get("external_log_id")
@@ -164,8 +173,6 @@ class CaptureApiResponseMiddleware:
             return
 
         try:
-            from src.services.service_container import get_database_service
-
             headers_dict = {
                 k.decode("latin-1"): v.decode("latin-1")
                 for k, v in (cap["headers"] or [])
@@ -175,13 +182,11 @@ class CaptureApiResponseMiddleware:
             if body_str and cap["total"] > _MAX_BODY_LEN:
                 body_str = body_str[:_MAX_BODY_LEN] + f"\n... (已截断，总长度: {cap['total']} 字节)"
 
-            db_service = get_database_service()
+            db_service = self._database_provider()
             async with db_service.transaction():
                 if external_log_id:
                     await db_service.external_log.update(
                         external_log_id,
-                        responseHeaders=headers_str,
-                        responseBody=body_str,
                         statusCode=cap["status"],
                     )
                 if token_log_id:

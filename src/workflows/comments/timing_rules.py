@@ -12,6 +12,7 @@ from src.services.config_service import get_config_service
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.services.service_container import get_database_service
 from src.utils.danmaku.p_fields import comment_source
+from src.utils.diagnostics import telemetry
 
 Mode = Literal['fixed', 'scale']
 Correction = tuple[float, tuple[float, float] | None] | None
@@ -213,4 +214,6 @@ class PlaybackTiming:
                 else:
                     corrected.append(dict(comment, p=attr, t=seconds))
             sources.append((corrected, 0.0))
-        return await service.execute_async('danmaku.merge_sources', sources, deduplicate=True)
+        # 仅计多源合并，不含前面的校时和读取。
+        with telemetry.measure('playback', 'mergeMs'):
+            return await service.execute_async('danmaku.merge_sources', sources, deduplicate=True)

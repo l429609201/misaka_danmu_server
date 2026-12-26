@@ -32,6 +32,8 @@ from src.workflows.search.fallback_search import (
     handle_fallback_search,
 )
 from src.utils.parsing.filename_parser import format_episode_ranges
+from src.utils.diagnostics import telemetry
+from src.workflows.fallback_episodes import wait_for_predownload
 from .dandan_helpers import format_db_results
 
 logger = logging.getLogger(__name__)
@@ -146,6 +148,18 @@ async def search_anime_flow(
                 candidate_ids=[item['animeId'] for item in db_results], first_only=True,
             )
 
+        # 指定集正在入库时短等一次，释放连接后再查；并行搜索的显式选择不变。
+        if not episodes and await wait_for_predownload(
+            {item['animeId'] for item in db_results}, season_to_search, episode_to_search,
+        ):
+            async with db.transaction():
+                db_results = await db.anime.search_animes_for_dandan(title_to_search)
+                if db_results:
+                    episodes = await db.episode.search_episodes_by_anime_title(
+                        anime_title=title_to_search, episode_number=episode_to_search,
+                        season_number=season_to_search, candidate_ids=[item['animeId'] for item in db_results],
+                        first_only=True,
+                    )
         if not episodes:
             logger.info(f"本地库中找到番剧但不存在指定集数 E{episode_to_search:02d}，将触发后备搜索")
             should_trigger_fallback = True
@@ -169,6 +183,10 @@ async def search_anime_flow(
         # 复用应用启动时创建的共享 AI 服务，禁止在请求内重复实例化。
         ai_service = get_ai_service()
 
+        # 只有通过权限检查并真正进入后备时才记录触发原因。
+        telemetry.record('fallback', lookupKind='title', triggerReason=(
+            'parallel' if parallel_search_enabled else 'episode_missing' if db_results else 'library_miss'
+        ))
         fallback_response = await handle_fallback_search(
             search_title_for_fallback, token, None, scraper_manager,
             metadata_manager, config_service, rate_limiter, title_recognition_manager,

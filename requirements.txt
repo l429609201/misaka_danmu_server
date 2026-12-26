@@ -6,6 +6,8 @@ asyncpg>=0.29.0
 SQLAlchemy[asyncio]>=2.0.32
 greenlet
 apscheduler
+# 领域参数模型依赖递归拒绝额外字段及按字段名校验。
+pydantic>=2.13,<3
 pydantic-settings
 # httpx 0.26+ 才支持 AsyncClient(proxy=...) 参数（旧版为 proxies=），代码使用 proxy= 故锁 >=0.26
 httpx[socks]>=0.26.0
@@ -59,8 +61,6 @@ qq-botpy>=1.2.0
 # Redis 缓存后端（可选，仅 cache.backend 配置为 redis 时需要）
 redis>=5.0.0  # redis-py，含 asyncio 支持
 # MCP Server（Model Context Protocol）支持
-# why：fastapi-mcp 0.4.0 未声明 mcp<2，宽松解析会安装不兼容的 mcp 2.x。
-fastapi-mcp==0.4.0
 mcp==1.29.0
 # 两步验证 (TOTP)
 pyotp  # RFC 6238 TOTP 实现

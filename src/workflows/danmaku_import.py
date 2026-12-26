@@ -19,6 +19,7 @@ from src.services.config_service import get_config_service
 from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
 from src.services.service_container import get_database_service
 from src.services.cache_service import get_cache_service
+from src.utils.diagnostics import telemetry
 from src.utils.misc.common import handle_danmaku_likes
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.storage.path_template import generate_danmaku_path
@@ -238,11 +239,12 @@ async def save_danmaku_for_episode(
                 # 空串仅为缺来源的弹幕补 provider；显式别名才替换已有标签。
                 effective_source_tag = source_tag_alias if source_tag_enabled else ""
                 effective_chat_server = chat_server or "danmaku.misaka.org"
-                xml_content = await get_rust_acceleration_service().execute_async(
-                    'danmaku.generate_xml',
-                    comments, episode_id, provider_name,
-                    effective_chat_server, effective_source_tag,
-                )
+                with telemetry.measure('storage', 'xmlMs', provider=provider_name):
+                    xml_content = await get_rust_acceleration_service().execute_async(
+                        'danmaku.generate_xml',
+                        comments, episode_id, provider_name,
+                        effective_chat_server, effective_source_tag,
+                    )
 
                 if episode.danmakuFilePath:
                     web_path = episode.danmakuFilePath
@@ -266,13 +268,15 @@ async def save_danmaku_for_episode(
                 # 写入前检查其他分集引用，共享文件必须分离，不能强制原地覆盖。
                 absolute_path = await select_write_path(absolute_path, episode_id)
                 web_path = fs.to_web_path(absolute_path)
-                await fs.write_with_backup(absolute_path, xml_content, backups)
-                await db.danmaku_storage.update_danmaku_info(
-                    episode_id=episode_id, danmaku_path=web_path,
-                    comment_count=new_comment_count,
-                )
-                # 文件元信息与抓取时间必须在同一事务内生效。
-                await db.episode.update_fetch_time(episode_id)
+                with telemetry.measure('storage', 'fileMs', provider=provider_name):
+                    await fs.write_with_backup(absolute_path, xml_content, backups)
+                # 只计数据库写操作，不把同一事务内的文件和 XML 耗时算进去。
+                with telemetry.measure('storage', 'dbMs', provider=provider_name):
+                    await db.danmaku_storage.update_danmaku_info(
+                        episode_id=episode_id, danmaku_path=web_path,
+                        comment_count=new_comment_count,
+                    )
+                    await db.episode.update_fetch_time(episode_id)
         except BaseException:
             # 已提交或提交结果未知时不能恢复旧文件，否则可能破坏已生效的数据。
             if outcome.can_restore_files:
@@ -284,6 +288,8 @@ async def save_danmaku_for_episode(
         finally:
             # 已提交后的取消也要失效缓存；全程持锁且不进入文件补偿分支。
             if outcome.status == "committed" and backups:
+                telemetry.record('storage', provider=provider_name, writtenCount=new_comment_count,
+                                 addedCount=max(0, new_comment_count - old_comment_count))
                 await wait_for_settlement(_invalidate_import_cache(episode_id))
         logger.info(f"弹幕已成功写入文件: {absolute_path} (共 {new_comment_count} 条)")
     # 事务提交后才计入新增，覆盖写入时不能把旧弹幕重复计数。

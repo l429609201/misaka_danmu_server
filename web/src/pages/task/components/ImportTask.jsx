@@ -46,11 +46,13 @@ import { useAtom } from 'jotai'
 import { isMobileAtom } from '../../../../store'
 import { ResponsiveTable } from '@/components/ResponsiveTable'
 import { StickyPagination } from '@/components/StickyPagination'
+import { TaskDiagnostics } from './TaskDiagnostics'
 
 export const ImportTask = () => {
   const { t } = useTranslation()
   const [loading, setLoading] = useState(true)
   const [taskList, setTaskList] = useState([])
+  const [diagnosticTaskId, setDiagnosticTaskId] = useState(null)
   const [selectList, setSelectList] = useState([])
   const timer = useRef()
 
@@ -478,6 +480,14 @@ export const ImportTask = () => {
     return <DownloadOutlined />
   }
 
+  // 诊断独立于任务选择和三秒轮询，打开详情才请求。
+  const diagnosticButton = item => (
+    <Button size="small" type="link" onClick={event => {
+      event.stopPropagation()
+      setDiagnosticTaskId(item.taskId)
+    }}>{t('diagnostics.title')}</Button>
+  )
+
   // 移动端任务卡片渲染
   const renderTaskCard = (item) => {
     const isActive = selectList.some(it => it.taskId === item.taskId)
@@ -506,6 +516,7 @@ export const ImportTask = () => {
           <div className="flex items-center gap-2">
             <div className="flex-shrink-0">{getQueueIcon(item.queueType)}</div>
             <div className="font-semibold text-base break-words flex-1 min-w-0">{item.title}</div>
+            {diagnosticButton(item)}
           </div>
 
           {/* 第二行：描述，超长可展开 */}
@@ -827,6 +838,7 @@ export const ImportTask = () => {
                             {item.title}
                           </div>
                           <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
+                            {diagnosticButton(item)}
                             <Tag
                               color={
                                 item.status.includes('失败')
@@ -956,6 +968,9 @@ export const ImportTask = () => {
           />
         )}
       </Card>
+      {diagnosticTaskId && (
+        <TaskDiagnostics taskId={diagnosticTaskId} onClose={() => setDiagnosticTaskId(null)} />
+      )}
     </div>
   )
 }

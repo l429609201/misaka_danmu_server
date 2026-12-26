@@ -88,8 +88,14 @@ def get_default_configs(settings=None, ai_prompts=None):
         'bangumiDataUrl': ('https://unpkg.com/bangumi-data@0.3/dist/data.json', 'bangumi-data 数据集的下载地址（CDN）。支持自定义镜像，多个地址用英文逗号分隔，按顺序回退。'),
         'bangumiDataLocalLoadRecord': ('', '本地打包 data.json 的加载记录（JSON：含文件哈希/条数/时间），启动时比对哈希决定是否重新加载，请勿手动修改。'),
         'doubanCookie': ('', '用于访问豆瓣API的Cookie。'),
-        'imdbUseApi': ('true', 'IMDb是否使用第三方API (api.imdbapi.dev) 而不是官方网站HTML解析。'),
+        'imdbUseApi': ('true', 'IMDb 是否优先使用第三方 API（api.tiffara.com），关闭则优先使用官网。'),
         'imdbEnableFallback': ('true', 'IMDb是否启用兜底机制。当主方式失败时,自动尝试另一种方式。'),
+
+        # 诊断仅采集进程内数值摘要，不记录请求或弹幕正文。
+        'diagnosticsEnabled': ('true', '启用诊断摘要采集，重启生效。'),
+        'mcpEnabled': ('true', '允许使用外部密钥访问只读 MCP 工具。'),
+        'assistantDomainToolsEnabled': ('true', '允许站内助手使用只读领域工具，重启生效。'),
+        'diagnosticsSampleRate': ('0.05', '成功任务采样比例（0 到 1），重启生效。'),
 
         # 弹幕源
         'rustAccelerationEnabled': ('false', '启用可选 Rust 弹幕加速，不支持的输入使用 Python。'),

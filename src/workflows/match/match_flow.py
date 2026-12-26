@@ -58,22 +58,25 @@ from src.workflows.search.engine import unified_search
 
 from src.workflows.dandan.helpers import get_next_virtual_anime_id
 
+from src.utils.diagnostics import telemetry
 from src.workflows.fallback_episodes import get_fallback_episodes, reserve_fallback_anime
 
 logger = logging.getLogger(__name__)
-_pending_matches: dict[str, asyncio.Future] = {}
+_pending_matches: dict[str, tuple[asyncio.Future, dict]] = {}
 
 
 async def _join_match(key: str, manager: Any, factory: Callable, title: str, parameters: dict,
                       result: dict, task_ref: dict, timeout: float) -> DandanMatchResponse:
     """同一匹配共享一次任务；请求超时或取消不修改其他等待者的结果。"""
-    future = _pending_matches.get(key)
-    if future is None:
+    pending = _pending_matches.get(key)
+    if pending is None:
         future = asyncio.get_running_loop().create_future()
-        _pending_matches[key] = future
+        # 复用已有任务引用，尚未提交完成时不猜测任务编号。
+        pending = (future, task_ref)
+        _pending_matches[key] = pending
 
         def finish() -> None:
-            if _pending_matches.get(key) is future:
+            if _pending_matches.get(key) is pending:
                 _pending_matches.pop(key)
             if not future.done():
                 future.set_result(result.get('response') or DandanMatchResponse(isMatched=False, matches=[]))
@@ -86,6 +89,11 @@ async def _join_match(key: str, manager: Any, factory: Callable, title: str, par
         except BaseException:
             finish()
             raise
+        telemetry.record('fallback', lookupKind='match', triggerReason='queued', submittedTaskId=task_ref['id'])
+    else:
+        future, owner = pending
+        telemetry.record('fallback', lookupKind='match', triggerReason='already_running', joined=True,
+                         joinedTaskId=owner.get('id'))
     response = await asyncio.wait_for(asyncio.shield(future), None if timeout < 0 else timeout)
     return response.model_copy(deep=True)
 
@@ -346,6 +354,7 @@ async def get_match_for_item(
                     cached = DandanMatchResponse.model_validate(cached_response)
                     if not episodic_intent or (online_type_matches(recent_fallback_data.get('media_type'), False)
                                                and all(match.type == 'tvseries' for match in cached.matches)):
+                        telemetry.record('cache', lookupKind='match', cacheLayer='service', region='default', hit=True)
                         return cached
 
         # 方案D: 整季缓存复用 - 同标题同季的不同集，复用之前的匹配结果
@@ -357,6 +366,8 @@ async def get_match_for_item(
             cached_time = season_cache.get("timestamp", 0)
             if time.time() - cached_time < 3600:  # 1小时内
                 logger.info(f"整季缓存命中: {season_cache_key}，复用匹配结果（跳过搜索）")
+                telemetry.record('cache', lookupKind='match', cacheLayer='service', region='default', hit=True)
+                telemetry.record('fallback', lookupKind='match', triggerReason='season_reuse')
 
                 # 从缓存中恢复匹配信息
                 cached_provider = season_cache["provider"]
@@ -403,6 +414,7 @@ async def get_match_for_item(
         logger.info(f"匹配失败，已启用后备机制，正在为 '{item.fileName}' 创建自动搜索任务。")
 
         # 将匹配后备逻辑包装成协程工厂
+        telemetry.record('cache', lookupKind='match', cacheLayer='service', region='default', hit=False)
         match_fallback_result = {"response": None}  # 用于存储结果
         task_id_ref = {"id": None}  # 用于在 coro_factory 内部回写更新后的标题
 

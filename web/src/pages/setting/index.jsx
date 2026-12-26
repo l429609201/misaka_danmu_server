@@ -6,6 +6,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Recognition } from './components/Recognition'
 import { Notification } from './components/Notification'
 import Security from './components/Security'
+import { RustAcceleration } from './components/RustAcceleration'
 import { MobileTabs } from '@/components/MobileTabs'
 import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../../store'
@@ -32,6 +33,8 @@ export const Setting = () => {
     { label: t('settingPage.proxy'), key: 'proxy', children: <Proxy /> },
     { label: t('settingPage.notification'), key: 'notification', children: <Notification /> },
     { label: t('settingPage.recognition'), key: 'recognition', children: <Recognition /> },
+    // 离开时销毁统计快照，重新进入时读取最新的进程数据。
+    { label: t('settingPage.rust'), key: 'rust', children: <RustAcceleration />, destroyOnHidden: true },
     { label: t('settingPage.security'), key: 'security', children: <Security /> },
   ]
 
