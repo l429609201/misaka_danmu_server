@@ -4501,7 +4501,11 @@ export default {
     mcpKeyPlaceholder: '<API密钥页面获取>',
     mcpToolsTitle: '领域工具对照',
     mcpToolsDesc: '下列示例为协议对照，不表示全部开放。请以 tools/list 和 operation_catalog 返回的授权目录为准。',
-    domainRequest: 'HTTP 使用 POST 和 application/json，请求头为 X-API-KEY。先向 catalog 发送 {"action":"list","arguments":{}}，再用 describe 查看单个操作。MCP 工具使用相同参数：action 不带领域前缀，arguments 为小驼峰字段组成的对象。',
+    searchGuide: '搜索与导入（HTTP）｜携带 X-API-KEY，按顺序复制 JSON。只搜索时停在 media。选源用 data.searchId 和 data.results 中所选项的 resultIndex；选集时把分集响应 data 中选中的完整对象放进 episodes。导入会写库，三种方式任选一种，最后用返回的 data.taskId 查进度。',
+    flow_manual: '搜索 → 选择来源直接导入 → 查询任务',
+    flow_episodes: '搜索 → 查看分集 → 只导入选中的集 → 查询任务',
+    flow_auto: '全自动搜索并导入 → 查询任务（示例：第 1 季第 1–3 集）',
+    domainRequest: 'HTTP 使用 POST 和 application/json，请求头为 X-API-KEY。可用 catalog 的 list 或 describe 查询动作。action 不带领域前缀，arguments 使用小驼峰字段。',
     domainResponse: 'JSON 的 code 与 HTTP 状态码一致，data 为结果，missing 列出错误或缺失项。202 仅表示已受理，请凭 data.taskId 查询终态，勿自动重试写入。204 无响应体。流控 stream:true 需用 POST 读取 SSE，MCP 仅支持快照。',
     domains: {
       catalog: '操作目录',

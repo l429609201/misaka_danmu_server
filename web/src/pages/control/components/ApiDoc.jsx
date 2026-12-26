@@ -1,6 +1,6 @@
 import { Button, Card } from 'antd'
 import { useTranslation } from 'react-i18next'
-import { DomainExamples } from './DomainExamples'
+import { DomainExamples, SearchExamples } from './DomainExamples'
 
 export const ApiDoc = () => {
   const { t } = useTranslation()
@@ -18,6 +18,7 @@ export const ApiDoc = () => {
           </Button>
         }
       >
+        <SearchExamples />
         <DomainExamples />
         <div className="w-full mt-4">
           <iframe

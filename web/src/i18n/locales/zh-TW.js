@@ -3952,7 +3952,11 @@ export default {
     mcpKeyPlaceholder: '<API金鑰頁面取得>',
     mcpToolsTitle: '領域工具對照',
     mcpToolsDesc: '以下範例僅供協定對照，並非全部開放。以 tools/list 和 operation_catalog 傳回的授權目錄為準。',
-    domainRequest: 'HTTP 使用 POST 和 application/json，請求標頭為 X-API-KEY。先向 catalog 傳送 {"action":"list","arguments":{}}，再用 describe 查看單一操作。MCP 工具使用相同參數：action 不帶領域前綴，arguments 為小駝峰欄位組成的物件。',
+    searchGuide: '搜尋與匯入（HTTP）｜帶上 X-API-KEY，依序複製 JSON。只搜尋時停在 media。選來源用 data.searchId 和 data.results 所選項目的 resultIndex；選集時將分集回應 data 中選取的完整物件放進 episodes。匯入會寫入資料庫，三種方式擇一，最後用回傳的 data.taskId 查進度。',
+    flow_manual: '搜尋 → 選來源直接匯入 → 查詢任務',
+    flow_episodes: '搜尋 → 查看分集 → 匯入選取的集數 → 查詢任務',
+    flow_auto: '全自動搜尋並匯入 → 查詢任務（範例：第 1 季第 1–3 集）',
+    domainRequest: 'HTTP 使用 POST 和 application/json，請求標頭為 X-API-KEY。可用 catalog 的 list 或 describe 查詢動作。action 不帶領域前綴，arguments 使用小駝峰欄位。',
     domainResponse: 'JSON 的 code 與 HTTP 狀態碼一致，data 為結果，missing 列出錯誤或缺失項。202 僅表示已受理，請以 data.taskId 查詢最終狀態，勿自動重試寫入。204 無回應內容。流控 stream:true 須用 POST 讀取 SSE，MCP 僅支援快照。',
     domains: {
       catalog: '操作目錄',
