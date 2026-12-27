@@ -920,19 +920,26 @@ async def search_implementation(
         season_number=season_to_search,
     )
 
-    grouped_animes: Dict[int, DandanAnimeInfo] = {}
+    parallel = bool(config_service and scraper_manager and
+                    (await config_service.get('parallelSearchEnabled', 'false')).lower() == 'true')
+    # 仅并行补集按来源分组，普通库内搜索仍按作品返回。
+    grouped_animes: dict[int, dict[int | None, DandanAnimeInfo]] = {}
     # 收集每个 anime 涉及的 provider 集合，用于多源时在分集标题加前缀
     anime_providers: Dict[int, set] = {}
-    # 暂存原始分集数据（含 providerName），分组后统一处理
-    anime_raw_episodes: Dict[int, list] = {}
+    for res in flat_results:
+        if res.get('providerName'):
+            anime_providers.setdefault(res['animeId'], set()).add(res['providerName'])
 
     for res in flat_results:
         anime_id = res['animeId']
-        if anime_id not in grouped_animes:
+        groups = grouped_animes.setdefault(anime_id, {})
+        source_id = res['sourceId'] if parallel else None
+        provider = res.get('providerName', '')
+        if source_id not in groups:
             dandan_type = DANDAN_TYPE_MAPPING.get(res.get('type'), "other")
             dandan_type_desc = DANDAN_TYPE_DESC_MAPPING.get(res.get('type'), "其他")
 
-            grouped_animes[anime_id] = DandanAnimeInfo(
+            groups[source_id] = DandanAnimeInfo(
                 animeId=anime_id,
                 animeTitle=res['animeTitle'],
                 imageUrl=res.get('imageUrl') or "",
@@ -940,80 +947,38 @@ async def search_implementation(
                 type=dandan_type,
                 typeDescription=dandan_type_desc,
                 isFavorited=res.get('isFavorited', False),
-                episodes=[]
+                parallelProvider=provider if parallel else '', episodes=[]
             )
-            anime_providers[anime_id] = set()
-            anime_raw_episodes[anime_id] = []
-
-        provider = res.get('providerName', '')
-        if provider:
-            anime_providers[anime_id].add(provider)
-        anime_raw_episodes[anime_id].append(res)
-
-    # 多源时在分集标题前加 【provider】 前缀
-    for anime_id, raw_eps in anime_raw_episodes.items():
-        is_multi_source = len(anime_providers.get(anime_id, set())) > 1
-        for res in raw_eps:
-            title = res['episodeTitle']
-            if is_multi_source:
-                provider = res.get('providerName', '')
-                if provider and not title.startswith("【"):
-                    title = f"【{provider}】{title}"
-            grouped_animes[anime_id].episodes.append(
-                DandanEpisodeInfo(episodeId=res['episodeId'], episodeTitle=title, isLibrary=True, episodeIndex=res.get('episodeIndex'))
-            )
+        title = res['episodeTitle']
+        if not parallel and provider and len(anime_providers[anime_id]) > 1 and not title.startswith('【'):
+            title = f'【{provider}】{title}'
+        groups[source_id].episodes.append(DandanEpisodeInfo(
+            episodeId=res['episodeId'], episodeTitle=title, isLibrary=True, episodeIndex=res.get('episodeIndex')))
 
     # ─── 并行搜索：从源站补充库内缺失的分集 ───
-    parallel_search_enabled = False
-    if config_service and scraper_manager:
-        parallel_search_enabled = (await config_service.get("parallelSearchEnabled", "false")).lower() == 'true'
+    if parallel and grouped_animes:
+        await _merge_source_episodes(db, grouped_animes, scraper_manager, final_episode_to_search)
+        for groups in grouped_animes.values():
+            providers = [item.parallelProvider for item in groups.values()]
+            for sid, item in groups.items():
+                label = item.parallelProvider
+                if providers.count(label) > 1:
+                    label = f'{label} #{sid}'
+                item.animeTitle += f'（来源：{label}）'
+                for local, name in ((True, '库内'), (False, '搜索')):
+                    indices = [ep.episodeIndex for ep in item.episodes
+                               if ep.isLibrary == local and ep.episodeIndex is not None]
+                    if indices:
+                        item.animeTitle += f'（{name}：{format_episode_ranges(indices, separator=",")}）'
 
-    if parallel_search_enabled and grouped_animes:
-        await _merge_source_episodes(db, grouped_animes, scraper_manager)
-
-        # 为并行搜索结果的 animeTitle 加集数区分标注
-        for anime_info in grouped_animes.values():
-            if not anime_info.isParallelResult:
-                continue
-            library_indices = sorted([
-                ep.episodeIndex
-                for ep in anime_info.episodes if ep.isLibrary and ep.episodeIndex is not None
-            ])
-            source_indices = sorted([
-                ep.episodeIndex
-                for ep in anime_info.episodes if not ep.isLibrary and ep.episodeIndex is not None
-            ])
-
-            def format_indices(indices):
-                """将集数列表格式化为紧凑字符串，连续区间用'-'表示"""
-                if not indices:
-                    return ""
-                result = []
-                start = prev = indices[0]
-                for idx in indices[1:]:
-                    if idx == prev + 1:
-                        prev = idx
-                    else:
-                        result.append(f"{start}-{prev}" if start != prev else str(start))
-                        start = prev = idx
-                result.append(f"{start}-{prev}" if start != prev else str(start))
-                return ",".join(result)
-
-            parts = []
-            if library_indices:
-                parts.append(f"库内：{format_indices(library_indices)}")
-            if source_indices:
-                parts.append(f"搜索：{format_indices(source_indices)}")
-            if parts:
-                anime_info.animeTitle = anime_info.animeTitle + "（" + "）（".join(parts) + "）"
-
-    return DandanSearchEpisodesResponse(animes=list(grouped_animes.values()))
+    return DandanSearchEpisodesResponse(animes=[item for groups in grouped_animes.values() for item in groups.values()])
 
 
 async def _merge_source_episodes(
     db,
-    grouped_animes: Dict[int, DandanAnimeInfo],
+    grouped_animes: dict[int, dict[int | None, DandanAnimeInfo]],
     scraper_manager: ScraperManager,
+    episode_number: int | None = None,
 ) -> None:
     """
     并行搜索：从源站获取完整分集列表，补充库内缺失的分集。
@@ -1027,7 +992,7 @@ async def _merge_source_episodes(
     3. 缺失分集用与入库一致的虚拟 episodeId 补充；
     4. 写整部剧级映射缓存，让 /comment/{虚拟id} 能找到对应源。
     """
-    for anime_id, anime_info in list(grouped_animes.items()):
+    for anime_id, groups in grouped_animes.items():
         try:
             sources = await db.source.get_anime_sources(anime_id)
             if not sources:
@@ -1036,7 +1001,7 @@ async def _merge_source_episodes(
             if not anime_obj:
                 continue
 
-            existing_episode_ids = {ep.episodeId for ep in anime_info.episodes}
+            existing_episode_ids = {ep.episodeId for item in groups.values() for ep in item.episodes}
 
             valid_sources = []
             for source in sources:
@@ -1065,7 +1030,7 @@ async def _merge_source_episodes(
             )
 
             for (source_id, provider, media_id, source_order, _), fetch_result in zip(valid_sources, fetch_results):
-                if isinstance(fetch_result, Exception):
+                if isinstance(fetch_result, BaseException):
                     logger.warning(f"[并行搜索] 从 {provider} 获取分集列表失败: {fetch_result}")
                     continue
                 if not fetch_result:
@@ -1079,17 +1044,27 @@ async def _merge_source_episodes(
 
                 missing_episodes = []
                 for ep in fetch_result:
+                    if episode_number is not None and ep.episodeIndex != episode_number:
+                        continue
                     if ep.episodeIndex in existing_indices:
                         continue
                     # 虚拟 episodeId 与入库编码完全一致，下载后无需改 ID
                     virtual_ep_id = int(f"25{anime_id:06d}{source_order:02d}{ep.episodeIndex:04d}")
                     if virtual_ep_id not in existing_episode_ids:
                         missing_episodes.append((virtual_ep_id, ep))
+                        existing_episode_ids.add(virtual_ep_id)
                 if not missing_episodes:
                     logger.debug(f"[并行搜索] {provider} 无缺失分集")
                     continue
 
                 logger.info(f"[并行搜索] {provider} 补充 {len(missing_episodes)} 个缺失分集")
+                # 此来源可能尚无本地分集，只复制作品信息，不继承其他来源的分集和收藏状态。
+                if source_id not in groups:
+                    source = next(s for s in sources if s['sourceId'] == source_id)
+                    groups[source_id] = next(iter(groups.values())).model_copy(update={
+                        'episodes': [], 'isFavorited': bool(source.get('isFavorited')),
+                    })
+                anime_info = groups[source_id]
                 for virtual_ep_id, ep in missing_episodes:
                     anime_info.episodes.append(DandanEpisodeInfo(
                         episodeId=virtual_ep_id,
@@ -1097,7 +1072,6 @@ async def _merge_source_episodes(
                         isLibrary=False,  # 源站补充分集
                         episodeIndex=ep.episodeIndex,
                     ))
-                    existing_episode_ids.add(virtual_ep_id)
 
                 anime_info.isParallelResult = True
                 anime_info.parallelProvider = provider
@@ -1117,6 +1091,6 @@ async def _merge_source_episodes(
                 # 缓存写入走独立短事务，失败只告警不影响搜索结果
                 await set_db_cache(None, "", f"fallback_episode_{virtual_anime_base}", cache_data, 10800)
 
-            anime_info.episodes.sort(key=lambda ep: ep.episodeId)
+                anime_info.episodes.sort(key=lambda ep: ep.episodeId)
         except Exception as e:
             logger.error(f"[并行搜索] 处理 anime_id={anime_id} 时出错: {e}", exc_info=True)

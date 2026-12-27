@@ -18,7 +18,7 @@ from fastapi.responses import StreamingResponse
 from src.core.timezone import get_now
 from src.api.auth import get_current_user
 # 直接引用解析模块，避免旧路径在接口调用时才触发导入失败。
-from src.utils.parsing.filename_parser import parse_filename
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.runtime.cancellation import finish_before_cancel
 from src.api.ui.rate_limit_response import RateLimitStreamingResponse
 from src.services.database_service import DatabaseService
@@ -254,8 +254,8 @@ async def parse_filename_test(
     current_user: User = Depends(get_current_user),
 ):
     """调用文件名解析模块，返回识别结果 - 🚀 薄层路由"""
-    result = parse_filename(request.filename)
-    return result
+    # 测试页和实际匹配共用开关及兼容回退，避免测试与入库走不同解析器。
+    return get_rust_acceleration_service().parse_filename(request.filename)
 
 
 @router.get("/comment/{episodeId}", response_model=PaginatedCommentResponse, summary="获取指定分集的弹幕")

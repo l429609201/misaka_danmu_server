@@ -11,7 +11,7 @@ const fields = [
   'scheduled', 'completed', 'earlyStopReason', 'requestCount', 'retryCount', 'networkWallMs',
   'intervalWaitMs', 'decodeMs', 'parseMs', 'mergeMs', 'xmlMs', 'fileMs', 'dbMs', 'writtenCount',
   'addedCount', 'lookupKind', 'cacheLayer', 'hit', 'joined', 'joinedTaskId', 'triggerReason',
-  'operation', 'decision', 'reason', 'nativeMs', 'adapterMs', 'calls', 'hits', 'fallbacks',
+  'operation', 'decision', 'reason', 'prepareMs', 'nativeMs', 'finishMs', 'fullMs', 'adapterMs', 'calls', 'hits', 'fallbacks',
   'skipped', 'errors', 'usageRate', 'hitRate', 'event', 'scope', 'template', 'sendOutcome',
   'skipReason', 'startedAt', 'endedAt', 'traceId', 'parentTaskId', 'attemptId', 'taskId',
 ]
@@ -37,6 +37,9 @@ function MetricRow({ record, taskId }) {
             <Typography.Text type="secondary">{t(`diagnostics.${key}`, { defaultValue: key })} </Typography.Text>
             <Typography.Text>{format(key, record[key])}</Typography.Text>
           </div>
+        ))}
+        {record.reasons && Object.entries(record.reasons).filter(([reason, count]) => reason !== 'hit' && typeof count === 'number').map(([reason, count]) => (
+          <Typography.Text key={reason}>{t(`rust.reasons.${reason}`, { defaultValue: reason })}: {count}</Typography.Text>
         ))}
       </div>
     </Card>

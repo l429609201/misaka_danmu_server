@@ -58,6 +58,7 @@ from src.security_core import require_download_permission
 from src.services.service_container import get_database_service, get_rate_limiter
 from src.services.cache_service import get_cache_service
 from src.services.config_service import ConfigService
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.p_fields import normalize_p_attr
 from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments
 from src.utils.diagnostics.buffered_logging import search_logger
@@ -405,6 +406,21 @@ class BaseScraper(ABC):
 
     # 每个子类都必须覆盖这个类属性
     provider_name: str
+
+    async def parse_payload(self, data: bytes | str, *, format: str, operation: str = 'decode',
+                            compression: str | None = None, schema: dict | None = None,
+                            options: dict | None = None) -> Any:
+        """按格式和操作解析源响应；整条处理链只切换一次工作线程。"""
+        # 独立实例（例如离线测试）未经过管理器时也使用相同服务。
+        parser = getattr(self, '_payload_parser', None) or get_rust_acceleration_service().parse_payload
+        return await asyncio.to_thread(parser, data, source=self.provider_name, format=format,
+                                       operation=operation, compression=compression, schema=schema, options=options)
+
+    async def parse_json_response(self, response: httpx.Response) -> Any:
+        """仅接管标准 HTTPX 字节响应，不覆写其他客户端自定义的解码行为。"""
+        if type(response) is not httpx.Response:
+            return response.json()
+        return await self.parse_payload(response.content, format='json')
 
     # (可选) 子类可覆盖此属性，设置在UI上显示的友好名称。
     # 如果未设置，前端将 fallback 到 provider_name。

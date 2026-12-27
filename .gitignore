@@ -33,6 +33,11 @@ tests/*
 !tests/test_telemetry.py
 !tests/test_trace_workflows.py
 !tests/test_native_pilot.py
+!tests/test_native_filename_pilot.py
+!tests/test_native_search_opt.py
+!tests/test_native_fusion_opt.py
+!tests/test_native_boundaries.py
+!tests/test_native_payload.py
 !tests/test_segments_*.py
 !tests/test_episode_concurrency.py
 !tests/test_download_notifications.py

@@ -7,6 +7,45 @@ import { useMessage } from '@/MessageContext'
 
 const { Text } = Typography
 
+// 仅用于分类和排序，实际展示项由后端能力及统计决定。
+const operationGroups = {
+  payload: ['decompress', 'decode_json', 'parse_danmaku_xml'],
+  search: ['normalize_search_titles', 'candidate_masks', 'fallback_match_scores', 'episode_mappings'],
+  filenames: ['parse_filename', 'extract_season_episode_batch'],
+  data: ['parse_xml', 'generate_xml', 'normalize_batch', 'density'],
+  merge: ['merge_order', 'merge_sources', 'adjust_times', 'playback_timing'],
+  playback: ['playback_pipeline', 'sample_indices', 'filter_literals', 'filter_regex', 'repeat_indices', 'format_output'],
+}
+const knownOperations = new Set(Object.values(operationGroups).flat())
+
+/** 来源只统计调用次数，不推断命中或回退次数。 */
+const OperationStats = ({ stats }) => {
+  const { t } = useTranslation()
+  const providers = Object.entries(stats.providers ?? {}).sort((a, b) => b[1] - a[1])
+  return (
+    <div className="flex flex-wrap gap-x-3 gap-y-1 text-sm tabular-nums mt-1" style={{ color: 'var(--color-text-secondary)' }}>
+      {['calls', 'hits', 'fallbacks', 'errors', 'skipped'].map(key => (
+        <span key={key}>{t(`rust.${key}`)} {stats[key]}</span>
+      ))}
+      {['prepareMs', 'nativeMs', 'finishMs', 'fullMs'].map(key => {
+        const value = key === 'nativeMs' ? stats.totalMs : stats[key]
+        return value != null && <span key={key}>{t(`diagnostics.${key}`)} {value} ms</span>
+      })}
+      {Object.entries(stats.reasons ?? {}).filter(([reason]) => reason !== 'hit').map(([reason, count]) => (
+        <Tag key={reason}>{t(`rust.reasons.${reason}`, { defaultValue: reason })}: {count}</Tag>
+      ))}
+      {providers.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1 w-full">
+          <span>{t('rust.providerCalls')}</span>
+          {providers.map(([provider, count]) => (
+            <Tag key={provider} className="!whitespace-normal break-all">{provider}: {count}</Tag>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
 /** 独立管理 Rust 加速配置与当前进程的统计，不触发版本或 Docker 检查。 */
 export const RustAcceleration = () => {
   const { t } = useTranslation()
@@ -31,9 +70,12 @@ export const RustAcceleration = () => {
     refreshNative()
     return () => { nativeRequest.current++ }
   }, [refreshNative])
-  const capabilities = native?.capabilities ?? []
+  const capabilities = new Set(native?.capabilities ?? [])
   // 未安装的能力也可能有回退统计；旧版服务没有 disabled 字段，只展示能力名称。
-  const operations = [...new Set([...capabilities, ...Object.keys(native?.statistics ?? {})])]
+  const operations = new Set([...capabilities, ...Object.keys(native?.statistics ?? {})])
+  const groups = Object.entries(operationGroups).map(([group, names]) => [group, names.filter(name => operations.has(name))])
+  // 前后端版本不一致时，新能力仍可按原标识查看和配置。
+  groups.push(['other', [...operations].filter(name => !knownOperations.has(name))])
   const nativeBusy = refreshingNative || savingNative !== null
   const toggleNative = async (checked, operation = null) => {
     if (nativeBusy) return
@@ -79,36 +121,35 @@ export const RustAcceleration = () => {
           <Tag color={native.enabled ? 'green' : 'default'}>{native.enabled ? 'Rust' : 'Python'}</Tag>
           <Text type="secondary">{native.available ? `v${native.version} · API ${native.api_version}` : t('rust.missing')}</Text>
           {native.architecture && <Text type="secondary"> · {native.architecture}</Text>}
-          {operations.length > 0 && (
+          {operations.size > 0 && (
             <section className="mt-5">
-              <div><Text strong>{t('rust.features')} ({capabilities.length}/{operations.length})</Text></div>
+              <div><Text strong>{t('rust.features')} ({capabilities.size}/{operations.size})</Text></div>
               {native.statistics && <Text type="secondary">{t('rust.statsHint')}</Text>}
-              {operations.map(name => {
-                const stats = native.statistics?.[name]
-                return (
-                  <div key={name} className="py-2 border-b" style={{ borderColor: 'var(--color-border)' }}>
-                    <div className="flex items-center justify-between gap-2">
-                      <code className="min-w-0 break-all">{name}</code>
-                      {!capabilities.includes(name) ? <Tag>{t('rust.unavailable')}</Tag> : Array.isArray(native.disabled) && (
-                        <Switch className="shrink-0" aria-label={name} checked={!native.disabled.includes(name)}
-                          loading={savingNative === name} disabled={nativeBusy || !native.configured}
-                          onChange={checked => toggleNative(checked, name)} />
-                      )}
-                    </div>
-                    {stats && (
-                      <div className="flex flex-wrap gap-x-3 text-sm tabular-nums mt-1" style={{ color: 'var(--color-text-secondary)' }}>
-                        <span>{t('rust.calls')} {stats.calls}</span>
-                        <span>{t('rust.hits')} {stats.hits}</span>
-                        <span>{t('rust.fallbacks')} {stats.fallbacks}</span>
-                        <span>{t('rust.errors')} {stats.errors}</span>
-                        <span>{t('rust.skipped')} {stats.skipped}</span>
-                        <span>{t('rust.time')} {stats.totalMs} ms</span>
-                        <span>{t(['parse_xml', 'parse_ezdmw_xml'].includes(name) ? 'rust.minChars' : 'rust.minSize')} {stats.minSize}</span>
+              {groups.map(([group, names]) => names.length > 0 && (
+                <section key={group} className="mt-5">
+                  <h3 className="font-semibold text-base">{t(`rust.groups.${group}`)}</h3>
+                  {names.map(name => {
+                    const stats = native.statistics?.[name]
+                    const label = group === 'other' ? name : t(`rust.operations.${name}`)
+                    return (
+                      <div key={name} className="py-2 border-b" style={{ borderColor: 'var(--color-border)' }}>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-baseline gap-x-2 min-w-0">
+                            {label !== name && <Text>{label}</Text>}
+                            <code className="break-all text-xs">{name}</code>
+                          </div>
+                          {!capabilities.has(name) ? <Tag>{t('rust.unavailable')}</Tag> : Array.isArray(native.disabled) && (
+                            <Switch className="shrink-0" aria-label={label} checked={!native.disabled.includes(name)}
+                              loading={savingNative === name} disabled={nativeBusy || !native.configured}
+                              onChange={checked => toggleNative(checked, name)} />
+                          )}
+                        </div>
+                        {stats && <OperationStats stats={stats} />}
                       </div>
-                    )}
-                  </div>
-                )
-              })}
+                    )
+                  })}
+                </section>
+              ))}
             </section>
           )}
         </div>

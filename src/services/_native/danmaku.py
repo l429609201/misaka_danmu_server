@@ -1,7 +1,7 @@
 """显式批量调用，None 表示不支持本次输入，空列表表示成功。"""
 from typing import Any
 
-from .runtime import resolve
+from .runtime import mark, resolve
 
 
 def generate_xml(comments: list[dict[str, Any]], episode_id: int, provider: str | None,
@@ -42,4 +42,7 @@ def normalize_batch(comments: list[dict[str, Any]]) -> list[str] | None:
         attrs = func([item.get('p', '') for item in comments])
     except (TypeError, UnicodeError):
         return None
-    return attrs if attrs is not None and len(attrs) == len(comments) else None
+    if attrs is not None and len(attrs) == len(comments):
+        return attrs
+    mark('invalid_output')
+    return None

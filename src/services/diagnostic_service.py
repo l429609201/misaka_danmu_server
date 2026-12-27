@@ -245,7 +245,8 @@ def _rust(result: _Row, args: _Row, snapshot: _Row) -> None:
             stats[name] = dict(hits=counts['hit'], fallbacks=counts['fallback'], skipped=counts['skipped'],
                                errors=sum(e.get('decision') == 'fallback' and e.get('reason') in ('exception', 'error')
                                           for e in events), reasons=dict(reasons), nativeMs=_total(events, 'nativeMs'),
-                               adapterMs=_total(events, 'adapterMs'))
+                               adapterMs=_total(events, 'adapterMs'), prepareMs=_total(events, 'prepareMs'),
+                               finishMs=_total(events, 'finishMs'), fullMs=_total(events, 'fullMs'))
         if not stats:
             result['missing'].append(_problem('rustStatistics'))
     else:
@@ -254,12 +255,11 @@ def _rust(result: _Row, args: _Row, snapshot: _Row) -> None:
         if result['operation'] == 'rustStatus':
             data = {k: state.get(k) for k in ('configured', 'available', 'enabled', 'architecture', 'version',
                                               'disabled', 'capabilities')}
-            data.update(apiVersion=state.get('api_version'), abiVersion=state.get('abi_version'),
-                        thresholds={k: v.get('minSize') for k, v in stats.items()})
+            data.update(apiVersion=state.get('api_version'), abiVersion=state.get('abi_version'))
             _fill(result, [data], 'apiVersion abiVersion version')
             result['data'] = data
             return
-        stats = {k: {field: v[field] for field in ('hits', 'fallbacks', 'errors', 'skipped', 'totalMs', 'minSize')}
+        stats = {k: dict(v, nativeMs=v['totalMs'])
                  for k, v in stats.items() if not args.get('operation') or args['operation'] == k}
     for name, item in stats.items():
         attempts = item['hits'] + item['fallbacks']

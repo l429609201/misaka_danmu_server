@@ -473,6 +473,8 @@ class EpisodeQueryRepository:
                 Anime.type.label("type"),
                 Anime.imageUrl.label("imageUrl"),
                 Anime.createdAt.label("startDate"),
+                # 同一作品、同一平台也可能对应多个媒体条目，分集须按实际来源归组。
+                AnimeSource.id.label("sourceId"),
                 Episode.id.label("episodeId"),
                 Episode.episodeIndex.label("episodeIndex"),
                 # 电影只有一集，用"<源> 源"区分多源，与旧版展示保持一致

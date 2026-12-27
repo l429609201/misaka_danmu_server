@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Any, Callable
 
-from src.services._native import danmaku, filenames, fusion, mapping, matching, pilot, playback, runtime
+from src.services._native import danmaku, filenames, fusion, mapping, matching, payload, playback, runtime
 from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
 from src.utils.danmaku.timing import scale_timestamp
 from src.utils.danmaku.xml_generator import generate_xml_from_comments
@@ -23,21 +23,22 @@ class RustAccelerationService:
     """原生计算唯一入口；调用方无需管理扩展、格式兼容和降级。"""
 
     # 适配器内已配对参考实现，直接暴露相同签名，避免重复转换。
-    density = staticmethod(fusion.density)
-    merge_sources = staticmethod(fusion.merge_sources)
-    playback_timing = staticmethod(fusion.playback_timing)
-    normalize_search_titles = staticmethod(matching.normalize_search_titles)
-    fallback_match_scores = staticmethod(matching.fallback_match_scores)
-    episode_mappings = staticmethod(mapping.episode_mappings)
-    extract_season_episode_batch = staticmethod(filenames.extract_season_episode_batch)
-    parse_ezdmw_xml = staticmethod(pilot.parse_ezdmw_xml)
+    density = staticmethod(runtime.tracked('density')(fusion.density))
+    merge_sources = staticmethod(runtime.tracked('merge_sources')(fusion.merge_sources))
+    playback_timing = staticmethod(runtime.tracked('playback_timing')(fusion.playback_timing))
+    normalize_search_titles = staticmethod(runtime.tracked('normalize_search_titles')(matching.normalize_search_titles))
+    fallback_match_scores = staticmethod(runtime.tracked('fallback_match_scores')(matching.fallback_match_scores))
+    episode_mappings = staticmethod(runtime.tracked('episode_mappings')(mapping.episode_mappings))
+    extract_season_episode_batch = staticmethod(runtime.tracked('extract_season_episode_batch')(filenames.extract_season_episode_batch))
+    parse_payload = staticmethod(payload.parse_payload)
+    parse_filename = staticmethod(runtime.tracked('parse_filename')(filenames.parse_filename))
 
     def __init__(self) -> None:
         # 只允许显式登记的业务函数，不按外部字符串反射扩展。
         self._operations: dict[str, Callable[..., Any]] = {
             'danmaku.generate_xml': self.generate_xml,
             'danmaku.parse_xml': self.parse_xml,
-            'danmaku.parse_ezdmw_xml': self.parse_ezdmw_xml,
+            'source.parse_payload': self.parse_payload,
             'danmaku.normalize_batch': self.normalize_batch,
             'danmaku.sample': self.sample,
             'danmaku.filter': self.filter_comments,
@@ -54,18 +55,23 @@ class RustAccelerationService:
             'search.fallback_match_scores': self.fallback_match_scores,
             'search.episode_mappings': self.episode_mappings,
             'search.extract_season_episode_batch': self.extract_season_episode_batch,
+            'search.parse_filename': self.parse_filename,
         }
 
     def execute(self, operation: str, *args: Any, **kwargs: Any) -> Any:
         """按业务名执行，未知操作显式报错，输入不兼容则由具体方法回退。"""
         if operation not in self._operations:
             raise ValueError(f'未注册的计算操作：{operation}')
+        # 外层 operation 是业务名，解析工具的子操作使用独立参数，避免同名冲突。
+        if operation == 'source.parse_payload' and 'payload_operation' in kwargs:
+            kwargs['operation'] = kwargs.pop('payload_operation')
         return self._operations[operation](*args, **kwargs)
 
     async def execute_async(self, operation: str, *args: Any, **kwargs: Any) -> Any:
         """将整批转换和计算移出事件循环。"""
         return await asyncio.to_thread(self.execute, operation, *args, **kwargs)
 
+    @runtime.tracked('generate_xml')
     def generate_xml(self, comments: list, episode_id: int, provider_name: str | None = 'misaka',
                      chat_server: str | None = 'danmaku.misaka.org', source_tag: str | None = None) -> str:
         """统一生成 XML，保留原始默认值和别名语义。"""
@@ -73,23 +79,30 @@ class RustAccelerationService:
         result = danmaku.generate_xml(*args)
         return result if result is not None else generate_xml_from_comments(*args)
 
+    @runtime.tracked('parse_xml')
     def parse_xml(self, xml_content: str, source_tag: str = '[xml]', input_format: str = 'auto') -> list[dict]:
         """显式指定协议时使用 Python 完整兼容解析器。"""
+        if input_format != 'auto':
+            runtime.mark('explicit_format')
         result = danmaku.parse_xml(xml_content) if input_format == 'auto' else None
         return result if result is not None else parse_dandan_xml_to_comments(xml_content, source_tag, input_format)
 
+    @runtime.tracked('normalize_batch')
     def normalize_batch(self, comments: list) -> list[str]:
         """批量标准化九段弹幕属性。"""
         attrs = danmaku.normalize_batch(comments)
         return attrs if attrs is not None else [normalize_p_attr(item.get('p', '')) for item in comments]
 
+    @runtime.tracked('sample_indices')
     def sample(self, comments: list, target: int) -> list:
         """按原始时间采样，保留同一时刻随机抽样规则。"""
         if not 0 < target < len(comments):
+            runtime.mark('not_needed')
             return sample_comments_evenly(comments, target)
         indices = playback.sample_indices(comments, target)
         return [comments[i] for i in indices] if indices is not None else sample_comments_evenly(comments, target)
 
+    @runtime.tracked('playback_pipeline')
     def prepare_playback(self, comments: list[dict], limit: int, patterns: str) -> list[dict]:
         """组合计算不可用时按原顺序执行，并隔离缓存数据。"""
         result = playback.prepare_playback(comments, limit, patterns)
@@ -101,22 +114,28 @@ class RustAccelerationService:
             result = self.sample(result, limit)
         return self.filter_comments(result, patterns) if patterns else result
 
+    @runtime.tracked('filter_regex')
     def filter_comments(self, comments: list, patterns: str) -> list:
         """字面量及兼容正则批处理，其余保留 Python 正则语义。"""
+        if not patterns:
+            runtime.mark('not_needed')
         indices = playback.filter_indices(comments, patterns) if patterns else None
         return [comments[i] for i in indices] if indices is not None else apply_blacklist_filter(comments, patterns)
 
+    @runtime.tracked('repeat_indices')
     def highlight(self, comments: list, palette_list: list[int] | None = None,
                   min_count: int = DEFAULT_REPEAT_HIGHLIGHT_MIN_COUNT) -> list:
         """批量检测重复次数，保留原随机染色行为。"""
         indices = playback.repeat_indices(comments, min_count)
         return apply_repeat_highlight(comments, min_count, palette_list, indices=indices)
 
+    @runtime.tracked('format_output')
     def format_output(self, comments: list) -> list[str]:
         """生成播放器属性，不输出内部存储元数据。"""
         attrs = playback.format_output(comments)
         if attrs is not None and len(attrs) == len(comments):
             return attrs
+        runtime.mark('invalid_output')
         output = []
         for item in comments:
             attr = normalize_p_attr(item.get('p', ''))
@@ -128,11 +147,13 @@ class RustAccelerationService:
             output.append(','.join(fields))
         return output
 
+    @runtime.tracked('candidate_masks')
     def candidate_masks(self, titles: list[str], aliases: list[str]) -> list[tuple[int, int]]:
         """批量生成长度和字符排除位图；不支持的输入使用纯 Python。"""
         func = runtime.resolve('candidate_masks', len(titles))
-        if func is not None and len(aliases) <= 64:
+        if func is not None:
             try:
+                # 完整交给扩展；旧版不支持宽位图时返回 None，整批走参考实现。
                 masks = func(titles, aliases)
                 if masks is not None:
                     return masks
@@ -140,6 +161,7 @@ class RustAccelerationService:
                 pass
         return python_masks(titles, aliases)
 
+    @runtime.tracked('merge_order')
     def merge(self, comments: list[dict], deduplicate: bool) -> list[dict]:
         """按原顺序留首条，再稳定排序；不修改源列表。"""
         func = runtime.resolve('merge_order', len(comments))
@@ -157,6 +179,7 @@ class RustAccelerationService:
             comments = list(unique.values())
         return sorted(comments, key=lambda c: c['t'])
 
+    @runtime.tracked('adjust_times')
     def adjust_times(self, times: list[float], offset: float = 0, clamp: bool = False,
                      scale: tuple[float, float] | None = None) -> list[float]:
         """批量平移或缩放，极端数值交回参考算法。"""
@@ -177,6 +200,9 @@ class RustAccelerationService:
             names = json.loads(value)
         except RecursionError as exc:
             raise ValueError('Rust 分项配置嵌套过深') from exc
+        # 兼容旧版试点开关，不能因一项改名丢失整组禁用配置。
+        if isinstance(names, list):
+            names = ['parse_danmaku_xml' if n == 'parse_ezdmw_xml' else n for n in names]
         if not isinstance(names, list) or not all(isinstance(n, str) and n in runtime._operations for n in names):
             raise ValueError('Rust 分项配置包含未知操作')
         return frozenset(names)

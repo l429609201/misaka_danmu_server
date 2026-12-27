@@ -70,6 +70,7 @@ def filter_indices(items: list, patterns: str) -> list[int] | None:
     """按规则类型选择字面量或兼容正则批处理。"""
     rules = _rules(patterns)
     if rules is None:
+        runtime.mark('unsupported_regex')
         return None
     words, pattern = rules
     if pattern is not None:
@@ -79,15 +80,18 @@ def filter_indices(items: list, patterns: str) -> list[int] | None:
 
 def prepare_playback(items: list[dict], limit: int, patterns: str) -> list[dict] | None:
     """一次完成标准化、按时间采样和黑名单过滤，仅复制最终保留的弹幕。"""
-    if type(items) is not list or runtime.is_disabled('normalize_batch'):
+    if type(items) is not list:
         return None
-    if 0 < limit < len(items) and runtime.is_disabled('sample_indices'):
+    if runtime.is_disabled('normalize_batch') or (0 < limit < len(items) and runtime.is_disabled('sample_indices')):
+        runtime.mark('component_disabled')
         return None
     rules = _rules(patterns)
     if rules is None:
+        runtime.mark('unsupported_regex')
         return None
     words, pattern = rules
     if (words and runtime.is_disabled('filter_literals')) or (pattern and runtime.is_disabled('filter_regex')):
+        runtime.mark('component_disabled')
         return None
     func = runtime.resolve('playback_pipeline', len(items))
     if func is None:

@@ -5,7 +5,8 @@ from typing import Any, Callable, Dict, Optional
 from src.schemas.auth import User
 
 from src.schemas.import_schemas import AutoImportMediaType, ControlAutoImportRequest
-from src.utils.parsing.filename_parser import parse_filename, is_chinese_title
+from src.services.rust_acceleration_service import get_rust_acceleration_service
+from src.utils.parsing.filename_parser import is_chinese_title
 from src.utils import format_parse_result_log
 from src.schemas.media_types import is_series_type
 
@@ -29,7 +30,7 @@ async def prepare_auto_import_metadata(
     if search_type == "keyword" and search_term.isdigit():
         effective_search_type = "tmdb"
     if effective_search_type == "keyword":
-        parsed = parse_filename(search_term)
+        parsed = get_rust_acceleration_service().parse_filename(search_term)
         if parsed is not None:
             logger.info(format_parse_result_log("外部自动导入", search_term, parsed))
             if parsed.title:

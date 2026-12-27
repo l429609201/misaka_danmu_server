@@ -101,6 +101,7 @@ def playback_timing(attrs: list[str], corrections: list[Correction], strict: boo
         result = func(attrs, corrections)
         if result is not None and len(result) == len(attrs):
             return result
+        runtime.mark('invalid_output')
     output = []
     for attr, correction in zip(attrs, corrections, strict=True):
         try:

@@ -12,7 +12,7 @@ from enum import Enum
 from typing import List, Optional, Any, Callable, Dict, Union, Tuple, Set
 import time
 from collections import defaultdict
-from thefuzz import fuzz
+from thefuzz import fuzz, utils as fuzz_utils
 from sqlalchemy.ext.asyncio import AsyncSession
 import hashlib
 import json
@@ -121,6 +121,19 @@ def _set_if_has(item: Any, field: str, value: Any) -> None:
 def _is_cross_language(text1: str, text2: str) -> bool:
     """检查两个文本是否跨语言（一个以CJK为主，另一个以非CJK为主）"""
     return _is_cjk_dominant(text1) != _is_cjk_dominant(text2)
+
+
+def _best_type_title(title: str, candidates: list[tuple[str, str]]) -> tuple[str | None, int]:
+    """复用候选预处理，按原顺序保留首个最高分，兼容 thefuzz 默认清洗和取整。"""
+    query = fuzz_utils.full_process(title, force_ascii=True)
+    best_title, best_score = None, 0
+    for candidate, processed in candidates:
+        score = fuzz.token_set_ratio(query, processed, full_process=False)
+        if score > best_score:
+            best_title, best_score = candidate, score
+            if score == 100:
+                break
+    return best_title, best_score
 
 
 async def unified_search(
@@ -597,6 +610,9 @@ async def unified_search(
         }
         type_corrected = 0
         type_uncertain = 0
+        # 仅在出现非精确匹配时才准备元数据标题，缓存不跨请求。
+        prepared_titles = None
+        type_matches = {}
 
         # 标题强关键词修正：就地把「电视剧类型但标题含电影关键词」改为 movie
         titles_before = {id(item): item.type for item in filtered_results}
@@ -627,12 +643,14 @@ async def unified_search(
                 continue
 
             # 非精确标题只提供建议，不自动覆盖，避免相似作品或剧场版误匹配。
-            best_title = None
-            best_score = 0
-            for candidate_title in usable_type_map:
-                score = fuzz.token_set_ratio(item.title, candidate_title)
-                if score > best_score:
-                    best_title, best_score = candidate_title, score
+            if not usable_type_map:
+                continue
+            if prepared_titles is None:
+                prepared_titles = [(key, fuzz_utils.full_process(key, force_ascii=True))
+                                   for key in usable_type_map if key is not None]
+            if item.title not in type_matches:
+                type_matches[item.title] = _best_type_title(item.title, prepared_titles)
+            best_title, best_score = type_matches[item.title]
             if best_title and best_score >= 85:
                 suggested_type = usable_type_map[best_title]
                 if suggested_type != item.type and item.type in valid_types:

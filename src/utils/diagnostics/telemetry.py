@@ -34,7 +34,7 @@ _batch: ContextVar[dict | None] = ContextVar('diagnostic_batch', default=None)
 _LABEL = re.compile(r'[a-zA-Z0-9_.:-]{1,80}')
 _TAGS = frozenset('operation decision reason lookupKind cacheLayer provider triggerReason event scope template '
                   'sendOutcome skipReason failureType region joinedTaskId submittedTaskId episodeId outcome pool quotaOutcome'.split())
-_NUMBERS = frozenset('size nativeMs adapterMs hit joined mergeMs xmlMs fileMs dbMs writtenCount addedCount '
+_NUMBERS = frozenset('size nativeMs adapterMs prepareMs finishMs fullMs hit joined mergeMs xmlMs fileMs dbMs writtenCount addedCount '
                      'searchMs candidateCount filteredCount animeId episode episodeId durationMs rawCount '
                      'invalidCount parseMs decodeMs writeFailed matched success error expired quotaWaitMs'.split())
 

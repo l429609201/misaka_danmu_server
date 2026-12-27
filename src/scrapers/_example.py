@@ -21,7 +21,7 @@
 """
 
 # 版本号：scraper_manager 会读取此变量并存入数据库
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
 # 公共库和工具函数统一由 .base 公开，来源仅按需导入。
 from .base import (
@@ -38,7 +38,6 @@ from .base import (
     get_season_from_title,
     track_performance,
     parse_search_keyword,
-    parse_scraper_xml,
     BaseScraper,
 )
 
@@ -155,7 +154,7 @@ class ExampleScraper(BaseScraper):
                     params={"q": search_title},
                 )
                 resp.raise_for_status()
-                data = resp.json()
+                data = await self.parse_json_response(resp)
 
             # ── 日志：记录原始 HTTP 响应（调试用） ──
             # _should_log_responses() 由数据库配置控制，生产环境一般关闭
@@ -231,7 +230,7 @@ class ExampleScraper(BaseScraper):
             async with self._create_client() as client:
                 resp = await client.get(f"https://api.example.com/anime/{media_id}/episodes")
                 resp.raise_for_status()
-                data = resp.json()
+                data = await self.parse_json_response(resp)
 
             # ── 日志：记录原始 HTTP 响应 ──
             if await self._should_log_responses():
@@ -284,12 +283,14 @@ class ExampleScraper(BaseScraper):
                 # XML 源在解析失败时清理非法字符；JSON 源直接提交结构化内容。
                 media_type = resp.headers.get('content-type', '').partition(';')[0].strip().lower()
                 if media_type in ('application/xml', 'text/xml') or media_type.endswith('+xml'):
-                    root = parse_scraper_xml(resp.text, self.logger)
+                    root = await self.parse_payload(resp.text, format='xml')
                     comments = [{'p': d.attrib['p'], 'm': d.text or ''}
                                 for d in root.iter('d') if d.get('p')]
                 else:
                     # 不预先转义文本，统一 XML 输出入口会处理。
-                    for c in resp.json().get('comments', []):
+                    records = await self.parse_payload(resp.content, format='json', operation='extract',
+                                                       schema={'path': 'comments'})
+                    for c in records or []:
                         comments.append({
                             'p': f"{c['time']},{c.get('mode', 1)},25,{c.get('color', 16777215)},0,0,[{self.provider_name}],0,0",
                             'm': c['text'],
@@ -331,7 +332,7 @@ class ExampleScraper(BaseScraper):
             async with self._create_client() as client:
                 resp = await client.get(f"https://api.example.com/anime/{media_id}")
                 resp.raise_for_status()
-                data = resp.json()
+                data = await self.parse_json_response(resp)
 
             self.logger.info(f"成功从URL解析: {data['title']} (media_id={media_id})")
             return ProviderSearchInfo(

@@ -359,9 +359,8 @@ class ScraperManager:
         instance = scraper_class(self.config_service, self.transport_manager)
         instance._scraper_manager_ref = self
         instance._bangumi_data = self.offline_bangumi_service
-        # 只注入单一协议能力，旧来源无需了解原生服务或加载扩展。
-        if getattr(instance, 'provider_name', None) == 'ezdmw':
-            instance._parse_ezdmw_batch = get_rust_acceleration_service().parse_ezdmw_xml
+        # 来源只声明格式与规则，不依赖扩展或网站专用注入。
+        instance._payload_parser = get_rust_acceleration_service().parse_payload
         return instance
 
     async def _discover_and_load_modules(self, scrapers_dir: Path) -> ModuleDiscoveryResult:
