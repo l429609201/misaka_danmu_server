@@ -2196,6 +2196,19 @@ export default {
 
   // 分集列表頁面
   episodePage: {
+    all: '全部分集', locked: '已鎖定', unlocked: '未鎖定', lockStatus: '彈幕鎖定狀態',
+    lock: '鎖定彈幕', unlock: '解鎖彈幕', lockSelected: '鎖定所選', unlockSelected: '解鎖所選',
+    lockSummary: '此來源已鎖定 {{lockedCount}} / {{sourceTotal}} 集',
+    lockHint: '自動重新整理、批次重新整理和重新匯入會略過已鎖定的彈幕，仍可手動編輯和校時。單獨解鎖不會立即重新整理。',
+    lockResult: '已鎖定 {{updated}} 集，{{unchanged}} 集未變更。',
+    unlockResult: '已解鎖 {{updated}} 集，{{unchanged}} 集未變更。現有彈幕保留至下次重新整理。',
+    lockFailed: '變更彈幕鎖定狀態失敗：{{error}}',
+    unlockRefresh: '解鎖並重新整理',
+    reloadList: '重新整理清單',
+    unlockRefreshConfirm: '「{{title}}」的彈幕已鎖定。重新整理可能覆寫現有彈幕。新彈幕寫入成功後才會解鎖，失敗則保留鎖定。是否繼續？',
+    deleteLocked: '所選分集中有 {{count}} 集已鎖定。鎖定不會阻止刪除，這些分集也會被刪除。',
+    deleteLockWarning: '彈幕鎖定不會阻止刪除。已鎖定的分集也會被刪除。',
+    skipLocked: '已鎖定的彈幕將略過重新整理。',
     invalidAnimeId: '無效的作品ID', fetchDetailFailed: '取得劇集詳情失敗',
     colEpisodeName: '劇集名', colEpisodeIndex: '集數', colCommentCount: '彈幕數', colFetchedAt: '採集時間',
     colOfficialLink: '官方連結', btnJump: '跳轉', colAction: '操作',
@@ -2213,7 +2226,7 @@ export default {
     refreshEpisodeTitle: '重新整理分集', refreshSingleConfirm: "您確定要重新整理分集 '{{title}}' 的彈幕嗎？",
     refreshStarted: '重新整理任務已開始。', refreshStartFailed: '啟動重新整理任務失敗:{{error}}', selectRefreshFirst: '請先選擇要重新整理的分集',
     refreshBatchTitle: '批次重新整理分集', refreshBatchConfirm: '您確定要重新整理選取的 {{count}} 個分集的彈幕嗎？',
-    refreshBatchHint: '此操作將在背景提交 {{count}} 個重新整理任務。', refreshBatchSubmitted: '批次重新整理任務已提交。',
+    refreshBatchHint: '所選分集中有 {{count}} 集已鎖定。批次重新整理會略過已鎖定的彈幕，不會解鎖。', refreshBatchSubmitted: '批次重新整理任務已提交。',
     refreshBatchSubmitFailed: '提交批次重新整理任務失敗:{{error}}',
     taskTipTitle: '提示', taskSubmitted: '任務已提交', goTaskManager: '是否立即跳轉到任務管理器查看進度？',
     enterUrl: '請輸入URL', urlSourceMismatch: 'URL來源 ({{provider}}) 與目前來源 ({{source}}) 不符',

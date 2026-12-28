@@ -41,12 +41,13 @@ from src.schemas.dandan.constants import (
 from src.services.performance_service import TaskProfiler
 from src.schemas.performance import FLOW_FALLBACK_MATCH
 # 从零依赖异常模块导入，避免旧任务管理器路径及额外依赖链。
-from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
+from src.utils.diagnostics.task_exceptions import DanmakuLocked, TaskFailed, TaskSuccess
 from src.utils.diagnostics import telemetry
 from src.utils.danmaku.progress import progress_range
 from src.services.danmaku_service import DanmakuService
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.comments.output_flow import apply_output_config
+from src.workflows.match.cache import locked_episode_id, locked_skip_result, read_locked_comments
 
 from src.workflows.fallback_episodes import get_fallback_episodes
 
@@ -144,6 +145,14 @@ async def handle_match_fallback_comments(
     logger.info(f"开始获取分集信息: provider={provider}, mediaId={mediaId}, episode_number={episode_number}")
 
     scraper = scraper_manager.get_scraper(provider)
+    # 虚拟编号可能指向另一真实编号；锁定优先于短期缓存和源站分集解析。
+    locked_id = await locked_episode_id(real_anime_id, provider, mediaId, episode_number)
+    if locked_id is not None:
+        stored = await read_locked_comments(locked_id, episodeId)
+        processed = await apply_output_config(
+            stored, config_service, chConvert, fire_threshold=scraper.likes_fire_threshold if scraper else 1000,
+        ) if stored else []
+        return DandanCommentResponse(count=len(processed), comments=processed)
     if not scraper:
         logger.error(f"无法获取 scraper: provider={provider}")
         return None
@@ -384,10 +393,11 @@ async def _submit_download_task(
     current_episodes_list = episodes_list
     # 只有保存成功的真实分集才能用来回读弹幕，虚拟编号不保证与其相同。
     saved_episode_id: Optional[int] = None
+    locked_comments: list[dict] | None = None
 
     async def download_match_fallback_comments_task(task_session, progress_callback):
         """匹配后备弹幕下载任务"""
-        nonlocal saved_episode_id
+        nonlocal saved_episode_id, locked_comments
         # 自持事务只覆盖建库阶段，下载和文件保存不占用该事务。
         task_db = get_database_service()
 
@@ -400,10 +410,13 @@ async def _submit_download_task(
                     current_real_anime_id, current_provider, current_mediaId,
                 )
                 existing = await task_db.episode.get_by_source_and_index(source.id, current_episode_number) if source else None
+                locked_id = existing.id if existing and existing.danmakuLocked else None
                 reusable = (existing.id, existing.danmakuFilePath) if (
                     existing and existing.commentCount and existing.danmakuFilePath
                     and existing.providerEpisodeId == current_provider_episode_id
                 ) else None
+            if locked_id is not None:
+                raise DanmakuLocked(locked_id)
             if reusable:
                 stored = await DanmakuService(task_db).fetch_comments(reusable[0], file_path=reusable[1])
                 if stored:
@@ -518,6 +531,10 @@ async def _submit_download_task(
                 'episode_range': str(current_episode_number), 'skipped': not added_count,
             })
 
+        except DanmakuLocked as exc:
+            # 下载期间加锁：丢弃网络结果，按写入事务确认的真实分集回读。
+            locked_comments = await read_locked_comments(exc.episode_id, current_episodeId)
+            raise locked_skip_result(current_episode_number) from exc
         except (TaskFailed, TaskSuccess):
             raise
         except Exception as e:
@@ -560,6 +577,9 @@ async def _submit_download_task(
             logger.info("匹配后备弹幕下载任务超时（30秒），任务将在后台继续执行")
             return task_id
 
+        # 缓存不可写时也不能回读旧后备内容；空列表是有效的锁定结果。
+        if locked_comments is not None:
+            return locked_comments
         try:
             cached = await get_db_cache(None, COMMENTS_FETCH_CACHE_PREFIX, f"comments_{episodeId}")
         except Exception as exc:

@@ -13,7 +13,7 @@
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
-from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
+from src.utils.diagnostics.task_exceptions import DanmakuLocked, TaskFailed, TaskSuccess
 from src.utils.danmaku.progress import progress_range
 from src.services.service_container import get_database_service
 from src.services.subscription_manager import SubscriptionManager
@@ -80,8 +80,8 @@ class SubscriptionScanJob(BaseJob):
         return total_written
 
 
-    async def _import_waiting_items(self, progress_callback: Callable) -> int:
-        """阶段2：查询候选项表（JOIN episode 判断未导入的集），获取弹幕并建库。返回成功导入数。
+    async def _import_waiting_items(self, progress_callback: Callable) -> tuple[int, int]:
+        """阶段2：查询候选项表（JOIN episode 判断未导入的集），获取弹幕并建库。返回导入数、锁定跳过数。
 
         方案 C：候选项表不存 status，从候选表查所有集 → JOIN episode 过滤已导入的 → 对未导入集建库。
         """
@@ -95,10 +95,10 @@ class SubscriptionScanJob(BaseJob):
         targets = subscribed_targets.get("list", [])
         if not targets:
             self.logger.info("阶段2：没有待处理的订阅目标。")
-            return 0
+            return 0, 0
 
         self.logger.info(f"阶段2：发现 {len(targets)} 个订阅目标，检查候选项。")
-        imported = 0
+        imported = locked = 0
         total_candidates = 0
         errors = []
 
@@ -144,6 +144,9 @@ class SubscriptionScanJob(BaseJob):
                                                          f'[{position + 1}/{len(waiting)}] '),
                     )
                     imported += 1
+                except DanmakuLocked:
+                    locked += 1
+                    self.logger.info("候选项 %s:%s 弹幕已锁定，跳过导入", provider, external_id)
                 except Exception as e:
                     self.logger.error(f"导入候选项 {provider}:{external_id} 失败: {e}", exc_info=True)
                     errors.append(f"{provider}:{external_id}: {e}")
@@ -154,9 +157,9 @@ class SubscriptionScanJob(BaseJob):
             )
 
         if errors:
-            raise RuntimeError(f"候选项导入 {imported}/{total_candidates} 成功；失败: {errors[0]}")
-        self.logger.info(f"阶段2：成功导入 {imported} 个候选项。")
-        return imported
+            raise RuntimeError(f"候选项导入 {imported}/{total_candidates} 成功，锁定跳过 {locked} 个；失败: {errors[0]}")
+        self.logger.info(f"阶段2：成功导入 {imported} 个候选项，锁定跳过 {locked} 个。")
+        return imported, locked
 
 
     @profile_flow(FLOW_SUBSCRIPTION_SCAN)
@@ -173,15 +176,15 @@ class SubscriptionScanJob(BaseJob):
 
         await progress_callback(50, "阶段2：导入待处理候选项...")
         try:
-            imported = await self._import_waiting_items(progress_callback)
+            imported, locked = await self._import_waiting_items(progress_callback)
         except Exception as e:
             self.logger.error(f"导入候选项阶段异常：{e}", exc_info=True)
             errors.append(f"导入阶段: {e}")
-            imported = 0
 
         if errors:
             raise TaskFailed("订阅扫描部分失败：" + "；".join(errors))
-        raise TaskSuccess(f"订阅扫描完成：写入候选项 {written} 个，导入弹幕 {imported} 个。")
+        raise TaskSuccess(f"订阅扫描完成：写入候选项 {written} 个，导入弹幕 {imported} 个，锁定跳过 {locked} 个。",
+                          result={"success_count": imported, "locked_skipped_count": locked})
 
 
 async def scan_and_import_target_task(
@@ -247,7 +250,7 @@ async def scan_and_import_target_task(
 
     # 逐个建库（候选项的建库字段在 extraData，已展开到顶层）
     total = len(items)
-    imported = 0
+    imported = locked = 0
     failed = []
     for i, item in enumerate(items):
         # extraData 字段在写库后需重新展开：这里直接用 scan 返回的 extraData
@@ -260,6 +263,9 @@ async def scan_and_import_target_task(
                                                  10 + (i + 1) * 85 / total, f'[{i + 1}/{total}] '),
             )
             imported += 1
+        except DanmakuLocked:
+            locked += 1
+            logger.info("候选项 %s 弹幕已锁定，跳过导入", build_item["externalId"])
         except Exception as e:
             logger.error(f"导入候选项 {build_item.get('externalId')} 失败: {e}", exc_info=True)
             failed.append(str(e))
@@ -268,11 +274,13 @@ async def scan_and_import_target_task(
     async with db.transaction():
         await db.external_calendar.update_subscription_status(
             provider, external_id,
-            "imported" if imported == total else ("pending" if imported else "failed"),
-            increment_failure=bool(failed and not imported),
+            # 已锁定分集保留原内容，不作为订阅失败或待重试项。
+            "imported" if not failed else ("pending" if imported or locked else "failed"),
+            increment_failure=bool(failed and not (imported or locked)),
         )
         await db.external_calendar.update_subscription_next_scan(provider, external_id)
     if failed:
-        raise TaskFailed(f"订阅导入 {imported}/{total} 集成功，失败: {failed[0]}")
+        raise TaskFailed(f"订阅导入 {imported}/{total} 集成功，锁定跳过 {locked} 集，失败: {failed[0]}")
     suffix = f"（仅选中 {total} 集）" if selected_episodes else ""
-    raise TaskSuccess(f"订阅导入完成{suffix}：候选 {total} 个，成功导入 {imported} 个。")
+    raise TaskSuccess(f"订阅导入完成{suffix}：候选 {total} 个，成功导入 {imported} 个，锁定跳过 {locked} 个。",
+                      result={"success_count": imported, "locked_skipped_count": locked})

@@ -809,6 +809,7 @@ export const getEpisodes = data => {
   return api.get(`/api/ui/library/source/${data.sourceId}/episodes`, {
     page: data.page,
     pageSize: data.pageSize,
+    danmakuLocked: data.danmakuLocked,
   })
 }
 
@@ -823,9 +824,15 @@ export const manualImportEpisode = data =>
 export const deleteAnimeEpisode = data =>
   api.post('/api/ui/library/episodes/delete-bulk', { episodeIds: data.episodeIds, deleteFiles: data.deleteFiles !== false })
 
-/** 刷新集弹幕 */
-export const refreshEpisodeDanmaku = data =>
-  api.post(`/api/ui/library/episode/${data.id}/refresh`)
+/** 单集和批量共用同一个设置接口，解锁不触发刷新。 */
+export const setEpisodeDanmakuLock = ({ episodeIds, locked }) =>
+  api.patch('/api/ui/episodes/danmaku-lock', { episodeIds, locked })
+
+/** 仅明确确认解锁时传入看到的锁版本，避免覆盖后来重新加的锁。 */
+export const refreshEpisodeDanmaku = ({ id, unlockAndRefresh, lockVersion }) => {
+  const query = unlockAndRefresh ? `?unlockAndRefresh=true&lockVersion=${encodeURIComponent(lockVersion)}` : ''
+  return api.post(`/api/ui/library/episode/${id}/refresh${query}`)
+}
 
 /** 批量刷新集弹幕 */
 export const refreshEpisodesBulk = data =>

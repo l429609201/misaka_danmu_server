@@ -18,6 +18,40 @@ logger = logging.getLogger(__name__)
 class EpisodeRepository(BaseRepository[Episode]):
     """分集 Repository"""
 
+    async def get_lock_states(
+        self, episode_ids: list[int], *, for_update: bool = False,
+    ) -> dict[int, tuple[bool, int]]:
+        """批量读取锁及版本；写入前可按主键顺序锁行，缺失分集不返回。"""
+        if not episode_ids:
+            return {}
+        # 只投影列值，避免复用会话中已缓存的旧分集对象。
+        stmt = select(Episode.id, Episode.danmakuLocked, Episode.lockVersion).where(
+            Episode.id.in_(episode_ids)
+        )
+        if for_update:
+            stmt = stmt.order_by(Episode.id).with_for_update()
+        result = await self._session.execute(stmt)
+        return {episode_id: (locked, version) for episode_id, locked, version in result}
+
+    async def set_danmaku_locked(self, episode_ids: list[int], locked: bool) -> int:
+        """批量切换弹幕锁，仅实际改变状态的分集递增版本并计数。"""
+        if not episode_ids:
+            return 0
+        result = await self._session.execute(
+            update(Episode)
+            .where(Episode.id.in_(episode_ids), Episode.danmakuLocked != locked)
+            .values(danmakuLocked=locked, lockVersion=Episode.lockVersion + 1)
+        )
+        await self._session.flush()
+        return result.rowcount
+
+    async def get_locked_indices(self, source_id: int) -> set[int]:
+        """只返回指定来源中已锁定的集号，供刷新批量筛选。"""
+        stmt = select(Episode.episodeIndex).where(
+            Episode.sourceId == source_id, Episode.danmakuLocked.is_(True)
+        )
+        return set((await self._session.execute(stmt)).scalars())
+
     async def renumber(self, source_id: int, mapping: Dict[int, int]) -> Dict[int, int]:
         """同事务两阶段更新主键与集数，保留所有字段且不关闭外键检查。"""
         source = (await self._session.execute(
@@ -388,12 +422,17 @@ class EpisodeRepository(BaseRepository[Episode]):
 
         new_episode_id = int(f"25{anime_id:06d}{source_order:02d}{episode_index:04d}")
 
-        # 2. 直接按 ID 判存
-        existing_stmt = select(Episode).where(Episode.id == new_episode_id)
+        # 2. 以当前锁状态判定是否允许同步源站信息，避免读旧对象后覆盖锁定集。
+        existing_stmt = (
+            select(Episode).where(Episode.id == new_episode_id)
+            .with_for_update().execution_options(populate_existing=True)
+        )
         existing_result = await self._session.execute(existing_stmt)
         existing_episode = existing_result.scalar_one_or_none()
 
         if existing_episode:
+            if existing_episode.danmakuLocked:
+                return existing_episode.id
             needs_update = False
             update_details = []
 
@@ -433,19 +472,19 @@ class EpisodeRepository(BaseRepository[Episode]):
         return new_episode_id
 
     async def update_fetch_time(self, episode_id: int) -> None:
-        """更新分集的抓取时间"""
+        """仅更新未锁定分集的抓取时间。"""
         await self._session.execute(
             update(Episode)
-            .where(Episode.id == episode_id)
+            .where(Episode.id == episode_id, Episode.danmakuLocked.is_(False))
             .values(fetchedAt=get_now())
         )
         await self._session.flush()
 
     async def update_media_server_id(self, episode_id: int, media_server_episode_id: str) -> None:
-        """更新分集的媒体服务器 ID"""
+        """只关联未锁定分集，防止导入收尾覆盖刚锁定的记录。"""
         await self._session.execute(
             update(Episode)
-            .where(Episode.id == episode_id)
+            .where(Episode.id == episode_id, Episode.danmakuLocked.is_(False))
             .values(mediaServerEpisodeId=media_server_episode_id)
         )
         await self._session.flush()
@@ -496,6 +535,8 @@ class EpisodeRepository(BaseRepository[Episode]):
                 Episode.title,
                 AnimeSource.providerName,
                 AnimeSource.mediaId,
+                Episode.danmakuLocked,
+                Episode.lockVersion,
                 Episode.providerEpisodeId
             )
             .join(AnimeSource, Episode.sourceId == AnimeSource.id)

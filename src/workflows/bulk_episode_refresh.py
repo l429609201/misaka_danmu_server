@@ -8,8 +8,10 @@ from src.rate_limiter import RateLimitExceededError
 from src.schemas.import_schemas import ImportCounts
 from src.services.service_container import get_database_service
 from src.utils.danmaku.progress import BatchProgress, progress_range
+from src.utils.diagnostics.task_exceptions import DanmakuLocked
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import iter_episode_batches
+from src.workflows.episode_refresh import update_empty_refresh_time
 
 logger = logging.getLogger(__name__)
 
@@ -21,24 +23,30 @@ async def iter_bulk_refresh(
     """单源配额不足只跳过该来源；全局流控等待，保留逐条结果与统计。"""
     db = get_database_service()
     limited: set[str] = set()
+    # 批量读取锁及下载坐标，避免逐集查询。保留不存在的 ID，由原失败分支报告。
+    async with db.transaction():
+        rows = await db.episode.get_by_ids(episode_ids)
+        locked = {ep.id for ep in rows if ep.danmakuLocked}
+        sources = {ep.id: (ep.episodeIndex, ep.source.providerName, ep.providerEpisodeId)
+                   for ep in rows if not ep.danmakuLocked and ep.source}
+    eligible = [eid for eid in episode_ids if eid not in locked]
+    counts.locked_skipped_count += len(episode_ids) - len(eligible)
+    episode_ids = eligible
     total = len(episode_ids)
     progress = BatchProgress(progress_callback, total, 5, 95)
 
     async def fetch(i: int) -> tuple[int, list | None]:
         episode_id = episode_ids[i]
-        async with db.transaction():
-            info = await db.episode.get_episode_provider_info(episode_id)
-        index = info.get('episodeIndex', episode_id) if info else episode_id
-        if not info or not info.get('providerName') or not info.get('providerEpisodeId'):
+        index, provider, provider_id = sources.get(episode_id, (episode_id, None, None))
+        if not provider or not provider_id:
             return index, None
-        provider = info['providerName']
         scraper = manager.get_scraper(provider)
         download = progress_range(progress.item(i, f'{provider} 第 {index} 集'), 0, 89)
         await download(0, '准备下载')
         while provider not in limited:
             try:
                 await rate_limiter.check(provider)
-                comments = await scraper.get_comments(info['providerEpisodeId'], pool='global', progress_callback=download)
+                comments = await scraper.get_comments(provider_id, pool='global', progress_callback=download)
                 await download(100, '下载结束，等待处理')
                 return index, comments or []
             except RateLimitExceededError as exc:
@@ -66,8 +74,11 @@ async def iter_bulk_refresh(
                 success = True
             elif comments is not None:
                 # 只有实际下载过的空结果才更新时间，不将限流误报为刷新成功。
-                async with db.transaction():
-                    await db.episode.update_fetch_time(episode_id)
+                await update_empty_refresh_time(episode_id)
+        except DanmakuLocked:
+            counts.locked_skipped_count += 1
+            await progress.report(i, 100, f'分集 ID {episode_id} 已锁定，跳过刷新')
+            continue
         except Exception as exc:
             logger.error('刷新分集 ID %s 时发生错误: %s', episode_id, exc, exc_info=True)
         await progress.report(i, 100, f'分集 ID {episode_id} 处理结束')

@@ -121,14 +121,16 @@ async def get_source_episodes(
     page: int = Query(1, ge=1, description="页码"),
     pageSize: int = Query(25, ge=1, description="每页数量"),
     current_user: User = Depends(get_current_user),
-):
+    danmakuLocked: Optional[bool] = None,
+) -> PaginatedEpisodesResponse:
     """获取指定数据源下的所有已收录分集列表。"""
     db = get_database_service()
     async with db.transaction():
-        paginated_result = await db.episode.get_episodes_by_source(sourceId, page, pageSize)
+        paginated_result = await db.episode.get_episodes_by_source(sourceId, page, pageSize, danmaku_locked=danmakuLocked)
     # 查询层使用 episodeTitle/episodeNumber，UI 契约使用 title/episodeIndex。
     return PaginatedEpisodesResponse(
         total=paginated_result["total"],
+        sourceTotal=paginated_result["sourceTotal"], lockedCount=paginated_result["lockedCount"],
         list=[
             {**episode, "title": episode["episodeTitle"], "episodeIndex": episode["episodeNumber"]}
             for episode in paginated_result.get("list", [])
@@ -311,6 +313,9 @@ async def manual_import_episode(
     db = get_database_service()
     async with db.transaction():
         source_info = await db.source.get_anime_source_info(source_id)
+        # 单集请求直接提示解锁，避免创建注定跳过的覆盖任务。
+        if source_info and request_data.episodeIndex in await db.episode.get_locked_indices(source_id):
+            raise HTTPException(status_code=409, detail="该分集弹幕已锁定，请先解锁再导入。")
     if not source_info:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source not found")
 
@@ -759,6 +764,4 @@ async def split_source(
     except Exception as e:
         logger.error(f"拆分数据源失败: {e}", exc_info=True)
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=f"拆分失败: {str(e)}")
-
-
 

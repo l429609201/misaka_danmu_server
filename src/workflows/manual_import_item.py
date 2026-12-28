@@ -15,6 +15,7 @@ async def import_manual_item(
     *, progress_callback: Progress | None = None,
 ) -> Tuple[int, bool, bool]:
     """返回新增数量、是否已存在及是否无弹幕，不吞掉下载或保存异常。"""
+    # 批次入口已预检，实际写入仍由统一保存事务重新检查。
     # 批量 URL 每条可能来自不同平台，优先使用条目平台，再兼容合集任务的统一平台。
     scraper_provider = item.urlProvider or scraper_provider
     content = item.content if item.content is not None else item.url

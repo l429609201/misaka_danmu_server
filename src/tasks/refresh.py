@@ -1,6 +1,6 @@
 """刷新任务模块，业务交给 Workflow，入口仅管理任务生命周期。"""
 import logging
-from typing import Callable, List
+from typing import Any, Callable, List
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -8,7 +8,7 @@ from src.rate_limiter import RateLimiter
 from src.workflows.source_refresh_import import prepare_source_refresh_import
 from src.services.scraper_manager import ScraperManager
 from src.services.task_manager import TaskManager
-from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
+from src.utils.diagnostics.task_exceptions import DanmakuLocked, TaskFailed, TaskSuccess
 from src.workflows.title_recognition import TitleRecognitionWorkflow
 from src.services.metadata_service import MetadataService
 from src.services.performance_service import TaskProfiler
@@ -51,7 +51,10 @@ async def full_refresh_task(sourceId: int, session: AsyncSession, scraper_manage
         raise
 
 
-async def refresh_episode_task(episodeId: int, session: AsyncSession, manager: ScraperManager, rate_limiter: RateLimiter, progress_callback: Callable, config_service = None):
+async def refresh_episode_task(
+    episodeId: int, session: AsyncSession, manager: ScraperManager, rate_limiter: RateLimiter,
+    progress_callback: Callable, config_service: Any = None, *, unlock_version: int | None = None,
+) -> None:
     """后台任务：刷新单个分集的弹幕"""
     profiler = TaskProfiler(FLOW_SINGLE_REFRESH)
     logger.info(f"开始刷新分集 ID: {episodeId}")
@@ -59,8 +62,15 @@ async def refresh_episode_task(episodeId: int, session: AsyncSession, manager: S
         # 单集刷新策略统一由 Workflow 承担，任务仅记录完成信号。
         message = await refresh_one_episode(
             episodeId, manager, rate_limiter, progress_callback, config_service, profiler,
+            unlock_version=unlock_version,
         )
         raise TaskSuccess(message)
+    except DanmakuLocked:
+        # 排队或下载期间重新锁定属于业务跳过，不触发失败重试。
+        await profiler.flush(session)
+        raise TaskSuccess("分集弹幕已锁定或锁版本已变化，已跳过刷新。", result={
+            "success_count": 0, "failed_count": 0, "skipped_count": 1, "locked_skipped_count": 1,
+        }) from None
     except TaskSuccess:
         await profiler.flush(session)
         raise
@@ -105,12 +115,14 @@ async def refresh_bulk_episodes_task(episodeIds: List[int], session: AsyncSessio
         all_failed = failed_count > 0 and failed_count == total
         outcome = "失败" if all_failed else "完成"
         message = f"批量刷新{outcome}，共处理 {total} 个，成功 {success_count} 个 {success_ranges}，失败 {failed_count} 个 {failed_ranges}，{comment_part}。"
+        if counts.locked_skipped_count:
+            message += f"\n锁定跳过: {counts.locked_skipped_count} 集"
         if all_failed:
             raise TaskFailed(message)
         counts.episode_range = format_episode_ranges([index for index, _ in success_episodes], separator=",")
         raise TaskSuccess(message, result={
             **counts.model_dump(), "success_count": success_count,
-            "failed_count": failed_count, "skipped_count": 0,
+            "failed_count": failed_count, "skipped_count": counts.locked_skipped_count,
         })
     except (TaskSuccess, TaskFailed):
         await profiler.flush(session)

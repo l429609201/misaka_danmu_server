@@ -187,7 +187,7 @@ class NotificationWorkflow:
             details = {}
         if operation == TaskOperation.IMPORT and status == TaskStatus.SUCCESS and is_skipped_import(details):
             return None
-        for key in ("comment_count", "added_count", "success_count", "failed_count", "duration", "error"):
+        for key in ("comment_count", "added_count", "success_count", "failed_count", "locked_skipped_count", "duration", "error"):
             context[key] = payload.get(key, details.get(key, ""))
         if status == TaskStatus.FAILED and not context.get("error"):
             context["error"] = context.get("message", "")
@@ -581,7 +581,7 @@ class NotificationWorkflow:
                 logger.debug(f"[进度通知] task_id={task_id[:8]} ch={ch_id} edit_mid={edit_mid} progress={progress}%")
                 await channel_instance.send_message(
                     title=title, text=text,
-                    edit_message_id=edit_mid, _msg_id_out=msg_id_out
+                    edit_message_id=edit_mid, _msg_id_out=msg_id_out, _progress_only=percent < 100
                 )
                 # 记录新发出的 message_id（首次 send 或 edit 失败降级后均更新缓存）
                 if msg_id_out:

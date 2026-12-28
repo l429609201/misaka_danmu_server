@@ -740,6 +740,7 @@ export const Library = () => {
           {t('libraryPage.deleteConfirmMsg', { name: record.title || record.name })}
           <br />
           {t('libraryPage.deleteHintBg')}
+          <div className="text-red-500">{t('episodePage.deleteLockWarning')}</div>
           <div className="flex items-center gap-2 mt-3">
             <span>{t('libraryPage.deleteAlsoFiles')}</span>
             <Switch

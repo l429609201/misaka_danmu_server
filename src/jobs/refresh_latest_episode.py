@@ -11,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .base import BaseJob
 from src.services.service_container import get_database_service
 from src.utils.diagnostics.task_exceptions import TaskSuccess
-from src.tasks import refresh_episode_task
 from src.services.performance_service import profile_flow
 from src.schemas.performance import FLOW_REFRESH_LATEST_EPISODE
 
@@ -131,6 +130,7 @@ class RefreshLatestEpisodeJob(BaseJob):
 
         refreshed_count = 0
         skipped_count = 0
+        locked_skipped_count = 0
 
         for i, source_id in enumerate(source_ids):
             try:
@@ -166,6 +166,11 @@ class RefreshLatestEpisodeJob(BaseJob):
 
                 # 对每一集判断是否需要刷新
                 for episode in recent_episodes:
+                    # 先选最近 N 集再过滤锁，不能用更早的集补位。
+                    if episode.danmakuLocked:
+                        locked_skipped_count += 1
+                        skipped_count += 1
+                        continue
                     if episode.commentCount >= threshold:
                         self.logger.info(
                             f"源 '{source_info['title']}' 第{episode.episodeIndex}集 "
@@ -177,19 +182,12 @@ class RefreshLatestEpisodeJob(BaseJob):
                     task_title = f"刷新弹幕: {source_info['title']} - 第{episode.episodeIndex}集"
                     unique_key = f"refresh-latest-{source_id}-ep{episode.episodeIndex}"
 
-                    def create_refresh_task(ep_id, s_info):
-                        return lambda s, cb: refresh_episode_task(
-                            episodeId=ep_id,
-                            session=s,
-                            manager=self.scraper_manager,
-                            rate_limiter=self.rate_limiter,
-                            progress_callback=cb,
-                            config_service=self.config_service
-                        )
-
                     try:
                         await self.task_manager.submit_task(
-                            create_refresh_task(episode.id, source_info),
+                            self.task_manager.build_task_coro_factory(
+                                "refresh_episode", episodeId=episode.id, manager=self.scraper_manager,
+                                rate_limiter=self.rate_limiter, config_service=self.config_service,
+                            ),
                             task_title,
                             unique_key=unique_key
                         )
@@ -214,4 +212,6 @@ class RefreshLatestEpisodeJob(BaseJob):
             f"{mode}完成：扫描 {total_sources} 个源，"
             f"创建 {refreshed_count} 个刷新任务，跳过 {skipped_count} 个。"
         )
-        raise TaskSuccess(final_message)
+        if locked_skipped_count:
+            final_message += f"其中锁定跳过 {locked_skipped_count} 集。"
+        raise TaskSuccess(final_message, result={"locked_skipped_count": locked_skipped_count})

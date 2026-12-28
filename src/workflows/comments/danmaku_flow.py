@@ -77,6 +77,10 @@ async def get_comments_for_dandan(
             logger.warning(f"分集 {episodeId} 预下载触发失败: {e}")
         return await process_output(groups, episode, token, chConvert, timing, config_service)
 
+    # 锁定的空集（含文件缺失）不能回退到旧的虚拟编号缓存或重新下载。
+    if episode.get('danmakuLocked'):
+        return DandanCommentsResponse(count=0, comments=[])
+
     # 等下载时不要占用数据库连接；唤醒后另开事务才能看到其他任务的提交。
     am_i_owner, event = await coalesce_or_own(episodeId)
     if not am_i_owner:
@@ -88,6 +92,8 @@ async def get_comments_for_dandan(
         episode, groups = await _library_comments(episodeId, related)
         if groups:
             return await process_output(groups, episode, token, chConvert, timing, config_service)
+        if episode.get('danmakuLocked'):
+            return DandanCommentsResponse(count=0, comments=[])
         # 虚拟编号与实际分集不同时，使用下载成功后发布的原始缓存。
         result = await handle_search_fallback_comments(episodeId, token, None, async_mode, chConvert=chConvert)
         if not result and async_mode:
@@ -140,6 +146,8 @@ async def wait_for_refresh_task(episodeId: int, task_manager, max_wait_seconds: 
 
 async def check_and_trigger_refresh(episode: dict, task_manager: Any, config_service: Any) -> None:
     """按获取时间和条数阈值触发自动刷新，默认关闭。"""
+    if episode.get('danmakuLocked'):
+        return
     refresh_days = int(await config_service.get("danmakuAutoRefreshDays", "0"))
     if refresh_days <= 0 or not episode['fetchedAt']:
         return

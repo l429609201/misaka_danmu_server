@@ -314,6 +314,7 @@ async def get_source_episodes(sourceId: int):
             episodeId=episode.id, title=episode.title, episodeIndex=episode.episodeIndex,
             sourceUrl=episode.sourceUrl, fetchedAt=episode.fetchedAt,
             commentCount=episode.commentCount, danmakuFilePath=episode.danmakuFilePath,
+            danmakuLocked=episode.danmakuLocked, lockVersion=episode.lockVersion,
         ) for episode in episodes]
 
 
@@ -345,6 +346,9 @@ async def refresh_episode(
     if not info:
         raise HTTPException(404, "分集未找到")
 
+    # 外控刷新不授予解锁权限；排队后再次上锁由刷新工作流拦截。
+    if info["danmakuLocked"]:
+        raise HTTPException(409, "该分集弹幕已锁定，无法刷新。")
     unique_key = f"refresh-episode-{episodeId}"
 
     task_id, _ = await task_manager.submit_task(

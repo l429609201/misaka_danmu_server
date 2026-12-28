@@ -16,9 +16,10 @@ async def execute_edited_import(
     if not request_data.episodes:
         raise TaskSuccess("没有提供任何分集，任务结束。", result={'skipped': True})
     scraper = manager.get_scraper(request_data.provider)
+    counts = counts or ImportCounts()
     episodes, anime_id, source_id, first_comments = await prepare_edited_import(
         request_data, scraper, rate_limiter,
-        title_recognition_manager, progress_callback,
+        title_recognition_manager, progress_callback, counts=counts,
     )
     # 前端已应用偏移，不再次向逐集编排传入识别词管理器。
     total, successful, _, failed_count, failed_details = await import_episodes_iteratively(
@@ -31,12 +32,19 @@ async def execute_edited_import(
         f"第{index}集: {error}" for index, error in sorted(failed_details.items())
     )
     if total == 0:
+        if counts.locked_skipped_count and not failed_count:
+            raise TaskSuccess(f'编辑导入完成，跳过锁定集 {counts.locked_skipped_count} 集，未新增弹幕。',
+                              result={**counts.model_dump(), 'skipped': True})
         message = "编辑导入完成，但未找到任何新弹幕。"
+        if counts.locked_skipped_count:
+            message += f" 已跳过锁定集 {counts.locked_skipped_count} 集。"
         if details:
             message += "\n失败详情:\n" + details
         raise TaskFailed(message)
     episode_range = format_episode_ranges(successful, separator=", ")
     message = f"编辑导入完成，导入集: < {episode_range} >，共获取 {total} 条弹幕。"
+    if counts.locked_skipped_count:
+        message += f" 已跳过锁定集 {counts.locked_skipped_count} 集。"
     if failed_count > 0:
         message += f"\n失败 {failed_count} 集:\n" + details
     return message

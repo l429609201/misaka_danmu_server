@@ -911,6 +911,8 @@ class AnimeQueryRepository:
                     "mediaId": source.mediaId,
                     "danmakuFilePath": episode.danmakuFilePath,
                     "commentCount": episode.commentCount,
+                    "danmakuLocked": episode.danmakuLocked,
+                    "lockVersion": episode.lockVersion,
                 })
 
             return {

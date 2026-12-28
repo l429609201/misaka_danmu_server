@@ -916,6 +916,7 @@ export const IncrementalRefreshModal = ({ open, onCancel, onSuccess }) => {
     >
       <div className="py-4">
         <p className="mb-4" dangerouslySetInnerHTML={{ __html: t('incrementalRefresh.deleteConfirmContent', { count: `<strong>${selectedSourceIds.length}</strong>` }) }} />
+        <p className="mb-2 text-red-500">{t('episodePage.deleteLockWarning')}</p>
         <div className="flex items-center gap-2">
           <Checkbox
             checked={deleteFiles}

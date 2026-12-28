@@ -13,6 +13,7 @@ class ImportCounts(BaseModel):
 
     comment_count: int = 0
     added_count: int = 0
+    locked_skipped_count: int = 0
     # 成功写入的集号范围，与请求中选择的集数区分。
     episode_range: str = ""
 

@@ -120,6 +120,8 @@ class LibraryResponse(BaseModel):
 
 class EpisodeDetail(BaseModel):
     """分集详情"""
+    danmakuLocked: bool = False
+    lockVersion: int = 0
     episodeId: int
     title: str
     episodeIndex: int
@@ -131,6 +133,8 @@ class EpisodeDetail(BaseModel):
 
 class PaginatedEpisodesResponse(BaseModel):
     """分集列表分页响应"""
+    lockedCount: int = 0
+    sourceTotal: int = 0
     total: int
     list: List[EpisodeDetail]
 

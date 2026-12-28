@@ -3,6 +3,7 @@ import datetime
 import re
 import logging
 import traceback
+from contextvars import Context
 from enum import Enum
 import time
 import json
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # why：高频后台小任务（每次搜索都会触发）的生命周期日志降为 DEBUG，避免刷屏。
 _IMMEDIATE_TIMEOUT_SECONDS = 1800
+_PROGRESS_NOTIFY_INTERVAL = 3.0
 _QUIET_TASK_TYPES = frozenset({"search_health_update"})
 
 class TaskStatus(str, Enum):
@@ -69,6 +71,10 @@ class Task:
         self.scheduled_task_id = scheduled_task_id
         self.last_update_time: float = 0.0
         self.update_lock = asyncio.Lock()
+        # 仅保留最新一条，通知慢时不堆积旧进度，也不让分段下载等待渠道。
+        self.pending_progress: tuple[int, str] | None = None
+        self.progress_sender: asyncio.Task | None = None
+        self.progress_closed = asyncio.Event()
         self.unique_key = unique_key
         self.task_type = task_type  # 任务类型，用于恢复
         self.task_parameters = task_parameters or {}  # 任务参数，用于恢复
@@ -193,6 +199,8 @@ class TaskManager:
 
     async def _emit_task_event(self, task: Task, is_success: bool, message: str = "") -> None:
         """发出通用任务结果，通知失败不改变任务终态。"""
+        # 历史终态和耗时已确定。只等已发出的那一次请求结束，防止晚到的编辑覆盖终态。
+        await self._close_progress(task)
         if self._task_event_callback is not None:
             try:
                 await self._task_event_callback(task, is_success, message)
@@ -342,6 +350,8 @@ class TaskManager:
                         task.task_id, task.recovery_state()
                     )
 
+            task.progress_closed.clear()
+            task.last_update_time = 0.0
             progress_callback = self._get_progress_callback(task)
             # why：在协程启动前注入 session_factory 到 ContextVar，让任务内所有
             # TaskProfiler.flush 调用自动使用独立 session 写入 task_perf_events，
@@ -352,7 +362,11 @@ class TaskManager:
 
             running_task = asyncio.create_task(actual_coroutine)
             task.running_coro_task = running_task
-            return await running_task
+            try:
+                return await running_task
+            finally:
+                task.progress_closed.set()
+                task.pending_progress = None
 
     async def _run_task_wrapper(self, task: Task, queue_type: str = "download", timeout: Optional[float] = None):
         """
@@ -481,6 +495,8 @@ class TaskManager:
             self.logger.error(f"任务 '{task.title}' (ID: {task.task_id}) 执行失败: {traceback.format_exc()}")
             await self._emit_task_event(task, False, error_message.splitlines()[-1])
         finally:
+            # 限流、取消、异常退出也要回收本轮发送器，不能带到下一次重试。
+            await self._close_progress(task, cancel=True)
             if paused_for_rate_limit:
                 stats['outcome'] = 'paused'
             async with self._lock:
@@ -961,6 +977,38 @@ class TaskManager:
                         await self._emit_task_event(task, False, message)
             raise
 
+    async def _close_progress(self, task: Task, *, cancel: bool = False) -> None:
+        """丢弃未发送的进度，回收任务管理器拥有的发送器。"""
+        task.progress_closed.set()
+        task.pending_progress = None
+        sender, task.progress_sender = task.progress_sender, None
+        if sender is not None:
+            if cancel:
+                sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+
+    async def _send_progress(self, task: Task) -> None:
+        """按任务串行合并通知；短任务只发终态，完成信号立即打断节流等待。"""
+        while not task.progress_closed.is_set():
+            try:
+                async with asyncio.timeout(_PROGRESS_NOTIFY_INTERVAL):
+                    await task.progress_closed.wait()
+                return
+            except TimeoutError:
+                pass
+            if task.progress_closed.is_set() or not task.pause_event.is_set():
+                continue
+            pending, task.pending_progress = task.pending_progress, None
+            if pending is None or self._task_progress_callback is None:
+                continue
+            try:
+                async with asyncio.timeout(10):
+                    await self._task_progress_callback(task, *pending)
+            except TimeoutError:
+                self.logger.warning('任务进度通知超时 (ID: %s)，跳过本次推送', task.task_id)
+            except Exception as exc:
+                self.logger.debug('任务进度通知失败 (ID: %s): %s', task.task_id, exc)
+
     def _get_progress_callback(self, task: Task) -> Callable:
         """为特定任务创建一个可暂停的回调闭包。"""
         async def pausable_callback(progress: int, description: str, status: Optional[TaskStatus] = None):
@@ -968,10 +1016,21 @@ class TaskManager:
             # 如果事件被清除 (cleared)，.wait() 将会阻塞，直到事件被重新设置 (set)。
             await task.pause_event.wait()
 
-            now = time.time()
+            # 先更新内存快照，避免较慢的旧数据库写入在返回时覆盖后续进度。
+            if progress >= 100:
+                task.pending_progress = None
+            elif self._task_progress_callback is not None and not task.progress_closed.is_set():
+                task.pending_progress = (int(progress), description)
+                if task.progress_sender is None:
+                    # 与任务业务会话隔离，避免继承分集下载许可或数据库事务上下文。
+                    task.progress_sender = asyncio.create_task(
+                        self._send_progress(task), name=f'progress:{task.task_id}', context=Context(),
+                    )
+
+            now = time.monotonic()
             # 只在状态改变、首次、完成或距离上次更新超过0.5秒时才更新数据库
             is_status_change = status is not None
-            force_update = progress == 0 or progress >= 100 or is_status_change
+            force_update = not task.last_update_time or progress >= 100 or is_status_change
 
             # 使用锁来防止并发更新 last_update_time
             async with task.update_lock:
@@ -988,19 +1047,6 @@ class TaskManager:
                     )
             except Exception as e:
                 self.logger.error(f"任务进度更新失败 (ID: {task.task_id}): {e}", exc_info=False)
-
-            # 进度未完成时触发 TG 进度通知（TG 会 edit 已有消息，其他渠道跳过进度推送）
-            # 加超时保护：通知推送不应阻塞任务执行（TG 代理不可达时可能卡住）
-            if self._task_progress_callback is not None and progress < 100:
-                try:
-                    await asyncio.wait_for(
-                        self._task_progress_callback(task, int(progress), description),
-                        timeout=10  # 最多等10秒，超时则跳过本次通知
-                    )
-                except asyncio.TimeoutError:
-                    self.logger.warning(f"任务进度通知超时 (ID: {task.task_id})，跳过本次推送")
-                except Exception as e:
-                    self.logger.debug(f"任务进度通知失败 (ID: {task.task_id}): {e}")
 
         return pausable_callback
 

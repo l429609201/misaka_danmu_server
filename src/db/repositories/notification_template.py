@@ -158,6 +158,7 @@ class NotificationTemplateRepository:
 {% if provider %}**来源**: {{ provider }}{% endif %}
 {% if comment_count %}**弹幕数**: {{ comment_count }}{% endif %}
 {% if added_count %}**新增**: {{ added_count }}{% endif %}
+{% if locked_skipped_count %}**锁定跳过**: {{ locked_skipped_count }} 集{% endif %}
 {% if duration %}**耗时**: {{ duration }}秒{% endif %}
 {% if error %}**错误**: {{ error }}{% endif %}""",
             },
@@ -169,6 +170,7 @@ class NotificationTemplateRepository:
 {% if trigger_name %}**触发**: {{ trigger_name }}{% endif %}
 {% if comment_count %}**获取弹幕**: {{ comment_count }}{% endif %}
 {% if added_count %}**新增**: {{ added_count }}{% endif %}
+{% if locked_skipped_count %}**锁定跳过**: {{ locked_skipped_count }} 集{% endif %}
 {% if success_count %}**成功**: {{ success_count }}{% endif %}
 {% if failed_count %}**失败**: {{ failed_count }}{% endif %}
 {% if duration %}**耗时**: {{ duration }}秒{% endif %}

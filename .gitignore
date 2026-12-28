@@ -24,6 +24,9 @@ src/scrapers/*
 !src/scrapers/base.py
 .augment/rules/rule-name.md
 tests/*
+!tests/test_episode_locks.py
+!tests/test_progress_delivery.py
+!tests/test_gamer_chunks.py
 !tests/test_control_*.py
 !tests/test_mcp_domains.py
 !tests/test_ai_domains.py

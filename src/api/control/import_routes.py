@@ -594,6 +594,9 @@ async def xml_import(
     db = get_database_service()
     async with db.transaction():
         source_info = await db.source.get_anime_source_info(payload.sourceId)
+        # XML 强制覆盖也不能绕过分集锁。
+        if source_info and payload.episodeIndex in await db.episode.get_locked_indices(payload.sourceId):
+            raise HTTPException(status_code=409, detail="该分集弹幕已锁定，请先解锁再导入。")
     if not source_info:
         raise HTTPException(status_code=404, detail=f"数据源 ID: {payload.sourceId} 未找到。")
 
@@ -652,6 +655,9 @@ async def url_import(
     db = get_database_service()
     async with db.transaction():
         source_info = await db.source.get_anime_source_info(payload.sourceId)
+        # 只检查目标来源，不影响其他来源相同集号的导入。
+        if source_info and payload.episodeIndex in await db.episode.get_locked_indices(payload.sourceId):
+            raise HTTPException(status_code=409, detail="该分集弹幕已锁定，请先解锁再导入。")
     if not source_info:
         raise HTTPException(status_code=404, detail=f"数据源 ID: {payload.sourceId} 未找到。")
 

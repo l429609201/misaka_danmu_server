@@ -22,6 +22,7 @@ from src.workflows.import_completion import finish_generic_import
 from src.workflows.import_episode_fetch import fetch_import_episodes
 from src.workflows.import_episode_selection import select_import_episodes
 from src.workflows.import_failover import import_failover_episode
+from src.workflows.import_locks import filter_import_episodes, find_import_source
 from src.workflows.generic_import_preparation import prepare_generic_import
 from src.workflows.source_refresh_import import select_missing_source_episodes
 
@@ -135,14 +136,14 @@ async def generic_import_task(
             await profiler.flush()
         raise TaskSuccess(final_message, result=counts.model_dump())
 
-    # 集号映射及已有弹幕检查由 Workflow 负责，任务仅记录提前结束。
+    # 先按源站目录映射选集，再按实际入库坐标检查锁和已有弹幕。
     if selectedEpisodes is not None:
         try:
             episodes = await select_import_episodes(
                 episodes, selectedEpisodes, source_selected_episodes,
-                provider, mediaId, season, tmdbId,
+                season, tmdbId,
             )
-        except (ImportCandidateRejected, TaskSuccess):
+        except ImportCandidateRejected:
             await profiler.flush()
             raise
 
@@ -157,8 +158,16 @@ async def generic_import_task(
             await profiler.flush()
             raise
 
-    # 首集验证和建库保持同一业务边界，任务只处理暂停和性能记录。
+    # 补缺已排除全部已有集；普通导入须先排除锁定集再选择验证对象。
     try:
+        if only_missing_source_id is None:
+            existing_source_id = await find_import_source(
+                provider, mediaId, title_to_use, season_to_use, title_recognition_manager, preassignedAnimeId,
+            )
+            episodes = await filter_import_episodes(
+                episodes, existing_source_id, counts, title=title_to_use,
+                recognition=title_recognition_manager, selected=selectedEpisodes is not None,
+            )
         anime_id, source_id, image_download_failed, first_comments = await prepare_generic_import(
             {
                 "provider": provider, "mediaId": mediaId,
@@ -182,7 +191,7 @@ async def generic_import_task(
             retry_after_seconds=exc.retry_after_seconds,
             message=f"速率受限，将在 {exc.retry_after_seconds:.0f} 秒后自动重试...",
         ) from exc
-    except ImportCandidateRejected:
+    except (ImportCandidateRejected, TaskSuccess):
         await profiler.flush()
         raise
 
@@ -220,11 +229,17 @@ async def generic_import_task(
              failed_episodes_count, failed_episodes_details),
             is_incremental_refresh, incremental_refresh_source_id,
             mediaServerEpisodeId, currentEpisodeIndex, source_id, image_download_failed,
+            locked_skipped_count=counts.locked_skipped_count,
         )
     finally:
         await profiler.flush()
     # 部分分集失败时不能把零净增通知成追更无变化。
-    raise TaskSuccess(final_message, result={**counts.model_dump(), "failed_count": failed_episodes_count})
+    result = {**counts.model_dump(), "failed_count": failed_episodes_count,
+              "skipped_count": len(skipped_episodes_indices) + counts.locked_skipped_count}
+    # 下载后才被锁定时也要明确标记跳过，避免将已获取但未写入的弹幕通知成成功入库。
+    if counts.locked_skipped_count and not successful_episodes_indices and not failed_episodes_count:
+        result['skipped'] = True
+    raise TaskSuccess(final_message, result=result)
 
 
 async def edited_import_task(
@@ -253,4 +268,3 @@ async def edited_import_task(
         # 任务入口负责性能记录收尾，业务流程不持有任务会话。
         await profiler.flush()
     raise TaskSuccess(message, result=counts.model_dump())
-

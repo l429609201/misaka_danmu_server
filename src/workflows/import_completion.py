@@ -14,6 +14,7 @@ async def finish_generic_import(
     is_incremental_refresh: bool, incremental_refresh_source_id: Optional[int],
     media_server_episode_id: Optional[str], episode_index: Optional[int],
     source_id: int, image_download_failed: bool,
+    locked_skipped_count: int = 0,
 ) -> str:
     """提交收尾状态，全部失败时抛出业务失败，否则返回完成文案。"""
     total, successful, skipped, failed_count, failed_details = result
@@ -36,13 +37,15 @@ async def finish_generic_import(
             logger.info("源 ID %s 追更成功，已重置失败计数", incremental_refresh_source_id)
     if refresh_failed:
         details = "\n".join(f"第{index}集: {error}" for index, error in sorted(failed_details.items()))
-        raise TaskFailed("导入完成，但所有分集弹幕获取失败。\n失败详情:\n" + details)
+        prefix = (f"已跳过锁定集 {locked_skipped_count} 集，其余分集弹幕获取失败。"
+                  if locked_skipped_count else "导入完成，但所有分集弹幕获取失败。")
+        raise TaskFailed(prefix + "\n失败详情:\n" + details)
 
-    if media_server_episode_id and episode_index is not None and source_id:
+    if media_server_episode_id and episode_index is not None and source_id and (successful or skipped):
         try:
             async with db.transaction():
                 episode = await db.episode.get_by_source_and_index(source_id, episode_index)
-                if episode:
+                if episode and not episode.danmakuLocked:
                     await db.episode.update_media_server_id(episode.id, media_server_episode_id)
         except Exception as exc:
             logger.warning("写入媒体服务 Episode ID 失败: %s", exc)
@@ -54,6 +57,8 @@ async def finish_generic_import(
     if skipped:
         ranges = format_episode_ranges(skipped, separator=", ")
         parts.append(f"跳过集: < {ranges} > (已有弹幕)")
+    if locked_skipped_count:
+        parts.append(f"已跳过锁定集 {locked_skipped_count} 集")
     message = "导入完成，" + "；".join(parts) + "。"
     if failed_count > 0:
         message += f" {failed_count} 个分集因网络或解析错误获取失败。"

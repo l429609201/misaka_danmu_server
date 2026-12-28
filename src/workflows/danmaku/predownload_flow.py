@@ -15,7 +15,7 @@ from src.schemas.media_types import is_movie_type
 from src.services.scraper_manager import ScraperManager
 from src.services.task_manager import TaskManager
 from src.utils.diagnostics import telemetry
-from src.utils.diagnostics.task_exceptions import TaskSuccess, TaskFailed
+from src.utils.diagnostics.task_exceptions import DanmakuLocked, TaskSuccess, TaskFailed
 from src.services.service_container import get_database_service
 from src.services.config_service import ConfigService
 from src.rate_limiter import RateLimiter
@@ -147,6 +147,12 @@ async def predownload_next_episode_flow(
                 current_episode.sourceId, next_episode_index
             )
 
+            # 即使本地文件缺失或零条，锁定也优先于预下载补齐。
+            if next_episode and next_episode.danmakuLocked:
+                telemetry.record('fallback', **trace, triggerReason='locked')
+                logger.info('预下载跳过: 下一集 %s 弹幕已锁定', next_episode.id)
+                return None
+
             # 7. 如果下一集已存在且有弹幕,跳过
             if next_episode and next_episode.commentCount > 0:
                 telemetry.record('fallback', **trace, triggerReason='already_saved')
@@ -184,10 +190,13 @@ async def predownload_next_episode_flow(
                         current = await db.source.get_by_provider_and_media(anime_id, provider, media_id)
                         changed = not current or current.id != source_id or current.isFinished
                         existing = None if changed else await db.episode.get_by_source_and_index(source_id, next_episode_index)
+                        locked_id = existing.id if existing and existing.danmakuLocked else None
                         already_saved = existing and (existing.commentCount or 0) > 0
                     if changed:
                         telemetry.record('fallback', **trace, triggerReason='source_changed')
                         raise TaskSuccess('源已变更或完结，跳过预下载', result={'skipped': True})
+                    if locked_id is not None:
+                        raise DanmakuLocked(locked_id)
                     if already_saved:
                         telemetry.record('fallback', **trace, triggerReason='already_saved')
                         raise TaskSuccess('下一集已有弹幕，跳过预下载', result={'skipped': True})
@@ -237,6 +246,13 @@ async def predownload_next_episode_flow(
 
                     await progress_callback(30, f"正在下载弹幕: {episode_title}...")
 
+                    # 分集解析也会发起网络请求，其间可能新增或锁定目标集。
+                    async with db.transaction():
+                        target = await db.episode.get_by_source_and_index(source_id, next_episode_index)
+                        locked_id = target.id if target and target.danmakuLocked else None
+                    if locked_id is not None:
+                        raise DanmakuLocked(locked_id)
+
                     # 预下载使用后备流控（不消耗全局配额）
                     await rate_limiter.check_fallback("search", provider)
 
@@ -275,6 +291,12 @@ async def predownload_next_episode_flow(
                         'episode_range': str(next_episode_index), 'skipped': not added_count,
                     })
 
+                except DanmakuLocked as exc:
+                    telemetry.record('fallback', **trace, triggerReason='locked')
+                    raise TaskSuccess('下一集弹幕已锁定，跳过预下载', result={
+                        'skipped': True, 'locked_skipped_count': 1, 'comment_count': 0,
+                        'success_count': 0, 'episode_range': str(next_episode_index),
+                    }) from exc
                 except TaskSuccess:
                     raise
                 except Exception as e:

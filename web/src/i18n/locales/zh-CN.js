@@ -2455,6 +2455,19 @@ export default {
 
   // 分集列表页面
   episodePage: {
+    all: '全部分集', locked: '已锁定', unlocked: '未锁定', lockStatus: '弹幕锁定状态',
+    lock: '锁定弹幕', unlock: '解锁弹幕', lockSelected: '锁定所选', unlockSelected: '解锁所选',
+    lockSummary: '本源已锁定 {{lockedCount}} / {{sourceTotal}} 集',
+    lockHint: '自动刷新、批量刷新和重新导入会跳过已锁定的弹幕，仍可手动编辑和校时。单独解锁不会立即刷新。',
+    lockResult: '已锁定 {{updated}} 集，{{unchanged}} 集未变化。',
+    unlockResult: '已解锁 {{updated}} 集，{{unchanged}} 集未变化。现有弹幕保留至下次刷新。',
+    lockFailed: '更改弹幕锁定状态失败：{{error}}',
+    unlockRefresh: '解锁并刷新',
+    reloadList: '刷新列表',
+    unlockRefreshConfirm: '“{{title}}”的弹幕已锁定。刷新可能覆盖现有弹幕。新弹幕写入成功后才会解锁，失败则保留锁定。是否继续？',
+    deleteLocked: '所选分集中有 {{count}} 集已锁定。锁定不阻止删除，这些分集也会被删除。',
+    deleteLockWarning: '弹幕锁定不阻止删除。已锁定的分集也会被删除。',
+    skipLocked: '已锁定的弹幕将跳过刷新。',
     invalidAnimeId: '无效的作品ID',
     fetchDetailFailed: '获取剧集详情失败',
     colEpisodeName: '剧集名',
@@ -2506,7 +2519,7 @@ export default {
     selectRefreshFirst: '请先选择要刷新的分集',
     refreshBatchTitle: '批量刷新分集',
     refreshBatchConfirm: '您确定要刷新选中的 {{count}} 个分集的弹幕吗？',
-    refreshBatchHint: '此操作将在后台提交 {{count}} 个刷新任务。',
+    refreshBatchHint: '所选分集中有 {{count}} 集已锁定。批量刷新会跳过已锁定的弹幕，不会解锁。',
     refreshBatchSubmitted: '批量刷新任务已提交。',
     refreshBatchSubmitFailed: '提交批量刷新任务失败:{{error}}',
     // 任务提示

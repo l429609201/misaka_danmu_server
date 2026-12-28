@@ -55,7 +55,7 @@ def empty_template_variables() -> Dict[str, Any]:
         "season", "episode", "episode_range", "episode_count", "media_type",
         "year", "media_id", "tmdb_id", "provider", "source", "trigger_name",
         "search_term", "search_type", "comment_count", "added_count",
-        "success_count", "failed_count", "message", "duration", "error",
+        "success_count", "failed_count", "locked_skipped_count", "message", "duration", "error",
         "finished_at", "webhook_source", "image_url", "task_title",
         "progress_bar", "description",
     ), "")

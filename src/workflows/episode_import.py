@@ -5,6 +5,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from src.rate_limiter import RateLimiter
 from src.schemas.import_schemas import DanmakuEpisodeCreate, ImportCounts
 from src.utils.diagnostics.error_message import extract_short_error_message
+from src.utils.diagnostics.task_exceptions import DanmakuLocked
 from src.utils.parsing.filename_parser import format_episode_ranges
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import iter_episode_comments
@@ -67,6 +68,11 @@ async def import_episodes_iteratively(
             total_added += added
             successful.append(stored_index)
             logger.info(f"分集 '{episode.title}' 写入 {added} 条弹幕并已提交")
+        except DanmakuLocked as exc:
+            # 预检后仍可能被锁定，不能将用户主动保护的分集计为下载失败。
+            if counts is not None:
+                counts.locked_skipped_count += 1
+            logger.info('分集 %s 已锁定，跳过导入', exc.episode_id)
         except Exception as exc:
             failed_count += 1
             failures[episode.episodeIndex] = f"写入数据库失败: {extract_short_error_message(exc)}"

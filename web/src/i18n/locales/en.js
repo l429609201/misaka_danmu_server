@@ -2194,6 +2194,19 @@ export default {
 
   // Episode list page
   episodePage: {
+    all: 'All episodes', locked: 'Locked', unlocked: 'Unlocked', lockStatus: 'Danmaku lock',
+    lock: 'Lock danmaku', unlock: 'Unlock danmaku', lockSelected: 'Lock selected', unlockSelected: 'Unlock selected',
+    lockSummary: 'Locked in this source: {{lockedCount}} / {{sourceTotal}}',
+    lockHint: 'Automatic refreshes, batch refreshes and reimports skip locked danmaku. You can still edit and adjust timing. Unlocking alone does not refresh danmaku.',
+    lockResult: 'Locked: {{updated}}. Unchanged: {{unchanged}}.',
+    unlockResult: 'Unlocked: {{updated}}. Unchanged: {{unchanged}}. Existing danmaku will remain until the next refresh.',
+    lockFailed: 'Failed to change danmaku lock: {{error}}',
+    unlockRefresh: 'Unlock and refresh',
+    reloadList: 'Reload list',
+    unlockRefreshConfirm: 'Danmaku for “{{title}}” is locked. Refreshing may overwrite existing danmaku. The lock is removed only after new danmaku is saved. If the refresh fails, the lock stays in place. Continue?',
+    deleteLocked: 'Locked episodes selected: {{count}}. Locks do not prevent deletion. These episodes will also be deleted.',
+    deleteLockWarning: 'Danmaku locks do not prevent deletion. Locked episodes will also be deleted.',
+    skipLocked: 'The refresh will skip locked danmaku.',
     invalidAnimeId: 'Invalid title ID', fetchDetailFailed: 'Failed to get episode details',
     colEpisodeName: 'Episode Name', colEpisodeIndex: 'Ep', colCommentCount: 'Danmaku', colFetchedAt: 'Fetched At',
     colOfficialLink: 'Official Link', btnJump: 'Go', colAction: 'Actions',
@@ -2211,7 +2224,7 @@ export default {
     refreshEpisodeTitle: 'Refresh Episode', refreshSingleConfirm: "Are you sure to refresh danmaku for episode '{{title}}'?",
     refreshStarted: 'Refresh task started.', refreshStartFailed: 'Failed to start refresh task: {{error}}', selectRefreshFirst: 'Please select episodes to refresh first',
     refreshBatchTitle: 'Batch Refresh Episodes', refreshBatchConfirm: 'Are you sure to refresh danmaku for the selected {{count}} episodes?',
-    refreshBatchHint: 'This will submit {{count}} refresh tasks in the background.', refreshBatchSubmitted: 'Batch refresh tasks submitted.',
+    refreshBatchHint: 'Locked episodes selected: {{count}}. Batch refresh skips locked danmaku without unlocking it.', refreshBatchSubmitted: 'Batch refresh tasks submitted.',
     refreshBatchSubmitFailed: 'Failed to submit batch refresh tasks: {{error}}',
     taskTipTitle: 'Notice', taskSubmitted: 'Task submitted', goTaskManager: 'Go to Task Manager to check progress?',
     enterUrl: 'Please enter URL', urlSourceMismatch: 'URL source ({{provider}}) does not match current source ({{source}})',

@@ -1,49 +1,54 @@
-"""后备流程的 3 种缓存写入（纯写，走统一缓存 src/core/cache.py）
+"""匹配后备弹幕和整季缓存编排；锁定分集只允许向轮询方发布本地结果。"""
 
-这些函数只负责"写"后备下载产生的缓存，供后续请求快速命中：
-1. 弹幕缓存        —— API 请求时快速返回，不必等任务完成
-2. 整季基准缓存    —— 连续播放时，下一集请求命中此缓存触发后备下载
-3. 整季匹配缓存    —— 跨流程复用，避免 /match 接口重复搜索
-
-设计约束（方案C）：
-- get_cache_service() 契约允许返回 None（core/cache.py:502）。本模块是"纯写"场景，
-  backend 为 None 时采取 no-op 降级（跳过写入），不做 DB 回退——因为写缓存丢失
-  仅影响"快速命中"这一优化，下次请求会重新触发下载/搜索，不影响正确性。
-  （"读缓存"若丢回退会改变数据可见性，故读操作一律放 db/crud/fallback.py，不在此处。）
-
-⚠️ 缓存键必须与现有读取端完全一致（否则写入的缓存读不到）。以下键格式
-均对照 src/api/dandan/comments.py 的真实写入/读取代码核实：
-- 弹幕缓存：   前缀 COMMENTS_FETCH_CACHE_PREFIX + f"comments_{episodeId}"
-               → "comments_fetch_comments_{episodeId}"，TTL 300（comments.py:682）
-- 整季基准：   无前缀 + f"fallback_episode_{baseId}"
-               → "fallback_episode_{baseId}"，TTL 10800（comments.py:665，注意空前缀）
-- 整季匹配：   前缀 FALLBACK_SEARCH_CACHE_PREFIX + f"match_season_{title}_{season}"
-               → "fallback_search_match_season_{title}_{season}"，TTL 3600（comments.py:713）
-"""
-
-import json
 import logging
-from typing import Any, Optional
-
-# C4 注意：避免循环导入，cache_service 改为延迟导入（在函数内部 import）
+from typing import Any
 
 from src.schemas.dandan.constants import (
     COMMENTS_FETCH_CACHE_PREFIX,
     COMMENTS_FETCH_CACHE_TTL,
+    EPISODE_MAPPING_TTL,
     FALLBACK_SEARCH_CACHE_PREFIX,
+    FALLBACK_SEARCH_CACHE_TTL,
 )
-
-from .id_mapping import encode_series_base_id
+from src.services.cache_service import get_cache_service
+from src.services.danmaku_service import DanmakuService
+from src.services.service_container import get_database_service
+from src.utils.diagnostics.task_exceptions import TaskSuccess
+from src.utils.fallback.id_mapping import encode_series_base_id
+from src.workflows.dandan.helpers import set_db_cache
 
 logger = logging.getLogger(__name__)
 
 # 缓存 region（与 helpers 旧封装一致，统一用 "default"）
 _CACHE_REGION = "default"
 
-# 整季基准缓存 TTL：3 小时（对照 comments.py:665）
-SERIES_FALLBACK_CACHE_TTL = 10800
-# 整季匹配缓存 TTL：1 小时（对照 comments.py:713）
-MATCH_SEASON_CACHE_TTL = 3600
+
+async def locked_episode_id(anime_id: int, provider: str, media_id: str, index: int) -> int | None:
+    """按真实来源和入库集号查锁，不能用预测的虚拟编号或源站集号代替。"""
+    db = get_database_service()
+    async with db.transaction():
+        source = await db.source.get_by_provider_and_media(anime_id, provider, media_id)
+        episode = await db.episode.get_by_source_and_index(source.id, index) if source else None
+        return episode.id if episode and episode.danmakuLocked else None
+
+
+async def read_locked_comments(episode_id: int, virtual_id: int) -> list[dict]:
+    """并发等待者也要拿到本地结果；文件缺失时用空列表覆盖残留的后备缓存。"""
+    db = get_database_service()
+    async with db.transaction():
+        episode = await db.episode.get_by_id(episode_id)
+        path = episode.danmakuFilePath if episode else None
+    stored = await DanmakuService(db).fetch_comments(episode_id, file_path=path) if path else []
+    await set_db_cache(None, COMMENTS_FETCH_CACHE_PREFIX, f'comments_{virtual_id}', stored, COMMENTS_FETCH_CACHE_TTL)
+    return stored
+
+
+def locked_skip_result(index: int) -> TaskSuccess:
+    """锁定跳过不计下载成功，避免触发入库通知。"""
+    return TaskSuccess('分集弹幕已锁定，跳过后备下载并沿用本地结果', result={
+        'skipped': True, 'locked_skipped_count': 1, 'comment_count': 0,
+        'success_count': 0, 'episode_range': str(index),
+    })
 
 
 def _to_serializable(value: Any) -> Any:
@@ -63,9 +68,6 @@ async def _safe_set(key: str, value: Any, ttl: int) -> bool:
     Returns:
         True 表示已写入；False 表示 backend 不可用或写入失败（已降级/记日志）。
     """
-    # C4 注意：避免循环导入，cache_service 延迟导入
-    from src.services.cache_service import get_cache_service
-
     backend = get_cache_service()
     if backend is None:
         logger.debug(f"缓存后端不可用，跳过写入（no-op 降级）: {key}")
@@ -92,7 +94,7 @@ async def write_episode_comment_cache(
 
 
 async def write_series_fallback_cache(
-    real_anime_id: int, source_order: int, info: dict, ttl: int = SERIES_FALLBACK_CACHE_TTL
+    real_anime_id: int, source_order: int, info: dict, ttl: int = EPISODE_MAPPING_TTL
 ) -> bool:
     """写入整季基准缓存，供连续播放时下一集请求命中并触发后备下载。
 
@@ -110,7 +112,7 @@ async def write_series_fallback_cache(
 
 
 async def write_match_season_cache(
-    pure_title: str, season: int, info: dict, ttl: int = MATCH_SEASON_CACHE_TTL
+    pure_title: str, season: int, info: dict, ttl: int = FALLBACK_SEARCH_CACHE_TTL
 ) -> bool:
     """写入整季匹配缓存，供后续 /match 请求直接命中（避免重新搜索）。
 

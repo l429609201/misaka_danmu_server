@@ -4,7 +4,7 @@ import json
 import logging
 from typing import Any, Callable
 
-from src.services._native import danmaku, filenames, fusion, mapping, matching, playback, runtime
+from src.services._native import danmaku, filenames, fusion, grouped, mapping, matching, playback, runtime
 from src.services.payload_parser_service import parse_payload
 from src.utils.danmaku.progress import Progress, counted, run_with_progress
 from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
@@ -33,6 +33,7 @@ class RustAccelerationService:
     episode_mappings = staticmethod(runtime.tracked('episode_mappings')(mapping.episode_mappings))
     extract_season_episode_batch = staticmethod(runtime.tracked('extract_season_episode_batch')(filenames.extract_season_episode_batch))
     parse_payload = staticmethod(parse_payload)
+    convert_grouped = staticmethod(grouped.convert_grouped)
     parse_filename = staticmethod(runtime.tracked('parse_filename')(filenames.parse_filename))
 
     def __init__(self) -> None:

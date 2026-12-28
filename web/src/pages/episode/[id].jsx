@@ -10,6 +10,7 @@ import {
   manualImportEpisode,
   refreshEpisodeDanmaku,
   refreshEpisodesBulk,
+  setEpisodeDanmakuLock,
   resetEpisode,
   sortEpisodes,
   validateImportUrl,
@@ -46,6 +47,9 @@ import {
   CheckCircleOutlined,
   ExclamationCircleOutlined,
   LinkOutlined,
+  LockOutlined,
+  UnlockOutlined,
+  ReloadOutlined,
   ToolOutlined,
   LoadingOutlined,
   ClockCircleOutlined,
@@ -83,7 +87,16 @@ export const EpisodeDetail = () => {
   const [loading, setLoading] = useState(true)
   const [animeDetail, setAnimeDetail] = useState({})
   const [episodeList, setEpisodeList] = useState([])
+  const [lockFilter, setLockFilter] = useState('all')
+  const danmakuLocked = lockFilter === 'all' ? undefined : lockFilter === 'locked'
+  const [lockStats, setLockStats] = useState({ lockedCount: 0, sourceTotal: 0 })
+  const [lockBusy, setLockBusy] = useState(false)
+  const [reloadVersion, setReloadVersion] = useState(0)
+  const detailRequest = useRef(0)
   const [selectedRows, setSelectedRows] = useState([])
+  const selectedLocked = selectedRows.filter(row => row.danmakuLocked).length
+  const selectedIds = new Set(selectedRows.map(row => row.episodeId))
+  const pageSelected = episodeList.length > 0 && episodeList.every(row => selectedIds.has(row.episodeId))
   const [rangeOpen, setRangeOpen] = useState(false)
   const [rangeText, setRangeText] = useState('')
   const [rangeBusy, setRangeBusy] = useState(false)
@@ -93,7 +106,7 @@ export const EpisodeDetail = () => {
     setRangeOpen(false)
     setRangeBusy(false)
     return () => { rangeRequest.current++ }
-  }, [id, animeId])
+  }, [id, animeId, lockFilter])
 
   const selectByRange = async () => {
     const ranges = parseEpisodeRanges(rangeText)
@@ -104,7 +117,7 @@ export const EpisodeDetail = () => {
       // 仅操作当前来源，跨页按集号匹配，全部取齐后才更新已有选择。
       let rows = episodeList
       if (episodeList.length < pagination.total) {
-        const res = await getEpisodes({ sourceId: Number(id), page: 1, pageSize: pagination.total })
+        const res = await getEpisodes({ sourceId: Number(id), page: 1, pageSize: pagination.total, danmakuLocked })
         rows = res.data.list
         if (!Array.isArray(rows) || rows.length < res.data.total) throw new Error('incomplete')
       }
@@ -197,6 +210,7 @@ export const EpisodeDetail = () => {
   }, [sourceInfo])
 
   const getDetail = async () => {
+    const request = ++detailRequest.current
     setLoading(true)
     try {
       // 如果 animeId 为 0 或无效，直接返回到库页面
@@ -214,11 +228,21 @@ export const EpisodeDetail = () => {
           sourceId: Number(id),
           page: pagination.current,
           pageSize: pagination.pageSize,
+          danmakuLocked,
         }),
         getAnimeSource({
           animeId: Number(animeId),
         }),
       ])
+      if (request !== detailRequest.current) return
+      const { total = 0, lockedCount = 0, sourceTotal = total } = episodeRes.data || {}
+      setLockStats({ lockedCount, sourceTotal })
+      // 锁状态变化可能使筛选结果的末页消失，回到最后一个有效页。
+      const lastPage = Math.max(1, Math.ceil(total / pagination.pageSize))
+      if (pagination.current > lastPage) {
+        setPagination(prev => ({ ...prev, current: lastPage, total }))
+        return
+      }
       setAnimeDetail(detailRes.data)
       setEpisodeList(episodeRes.data?.list || [])
       setPagination(prev => ({
@@ -231,14 +255,17 @@ export const EpisodeDetail = () => {
       })
       setLoading(false)
     } catch (error) {
+      if (request !== detailRequest.current) return
       messageApi.error(t('episodePage.fetchDetailFailed'))
       navigate(`/anime/${animeId}`)
     }
   }
 
   useEffect(() => {
+    setLastClickedIndex(null)
     getDetail()
-  }, [id, animeId, pagination.current, pagination.pageSize])
+    return () => { detailRequest.current++ }
+  }, [id, animeId, pagination.current, pagination.pageSize, lockFilter, reloadVersion])
 
   const sortChangedCount = useMemo(() => {
     const slots = getSortSlots(sortItems)
@@ -277,7 +304,7 @@ export const EpisodeDetail = () => {
     setSelectedRows([])
     setSortLoading(true)
     try {
-      const total = pagination.total || episodeList.length
+      const total = lockStats.sourceTotal || episodeList.length
       const res = await getEpisodes({ sourceId: Number(id), page: 1, pageSize: Math.max(total, 1) })
       setSortItems(sortByOriginalIndex(res.data?.list || []))
     } catch (error) {
@@ -320,7 +347,7 @@ export const EpisodeDetail = () => {
       messageApi.success(t('episodeSort.submitted'))
       exitSortMode()
       // 任务异步执行，稍等再刷新列表以展示新集数
-      setTimeout(getDetail, 2000)
+      setTimeout(() => setReloadVersion(version => version + 1), 2000)
     } catch (error) {
       messageApi.error(t('episodeSort.submitFailed', { error: error?.detail || error.message }))
     } finally {
@@ -344,17 +371,56 @@ export const EpisodeDetail = () => {
     goTask(task)
   }
 
+  // 状态由服务端返回，不能在本地推算 lockVersion；跨页选择也不能保留旧锁状态。
+  const reloadLocks = () => {
+    setSelectedRows([])
+    setReloadVersion(version => version + 1)
+  }
+
+  const changeLock = async (rows, locked) => {
+    if (lockBusy || !rows.length) return
+    setLockBusy(true)
+    try {
+      const { data } = await setEpisodeDanmakuLock({ episodeIds: rows.map(row => row.episodeId), locked })
+      messageApi.success(t(locked ? 'episodePage.lockResult' : 'episodePage.unlockResult', {
+        updated: data.updatedCount, unchanged: data.unchangedCount,
+      }))
+      reloadLocks()
+    } catch (error) {
+      messageApi.error(t('episodePage.lockFailed', { error: error.message }))
+      if (error.code === 409 || error.code === 404) reloadLocks()
+    } finally {
+      setLockBusy(false)
+    }
+  }
+
+  const renderLock = record => {
+    const locked = record.danmakuLocked
+    const action = t(locked ? 'episodePage.unlock' : 'episodePage.lock')
+    return (
+      <Tooltip title={action}>
+        <Button size="small" type={locked ? 'primary' : 'default'} aria-label={action}
+          icon={locked ? <LockOutlined /> : <UnlockOutlined />} disabled={lockBusy}
+          onClick={event => { event.stopPropagation(); changeLock([record], !locked) }}>
+          {t(locked ? 'episodePage.locked' : 'episodePage.unlocked')}
+        </Button>
+      </Tooltip>
+    )
+  }
+
   const columns = [
     {
       title: (
         <div className="flex items-center justify-center cursor-pointer" onClick={() => {
-          if (selectedRows.length === episodeList.length && episodeList.length > 0) {
-            setSelectedRows([])
+          // 全选仅切换当前页，不覆盖跨页或按集号选择的其他分集。
+          if (pageSelected) {
+            const pageIds = new Set(episodeList.map(row => row.episodeId))
+            setSelectedRows(selectedRows.filter(row => !pageIds.has(row.episodeId)))
           } else {
-            setSelectedRows(episodeList)
+            setSelectedRows([...selectedRows, ...episodeList.filter(row => !selectedIds.has(row.episodeId))])
           }
         }}>
-          {selectedRows.length === episodeList.length && episodeList.length > 0 ? (
+          {pageSelected ? (
             <div className="w-4 h-4 bg-pink-400 rounded flex items-center justify-center">
               <span className="text-white text-xs">✓</span>
             </div>
@@ -366,7 +432,7 @@ export const EpisodeDetail = () => {
       key: 'selection',
       width: 50,
       render: (_, record, index) => {
-        const isSelected = selectedRows.some(row => row.episodeId === record.episodeId)
+        const isSelected = selectedIds.has(record.episodeId)
         return (
           <div
             className="cursor-pointer flex items-center justify-center"
@@ -432,6 +498,12 @@ export const EpisodeDetail = () => {
       dataIndex: 'commentCount',
       key: 'commentCount',
       width: 80,
+    },
+    {
+      title: t('episodePage.lockStatus'),
+      key: 'danmakuLocked',
+      width: 128,
+      render: (_, record) => renderLock(record),
     },
 
     {
@@ -862,6 +934,7 @@ export const EpisodeDetail = () => {
       content: (
         <div>
           <Typography.Text>{t('episodePage.deleteSelectedConfirm', { count: selectedRows.length })}</Typography.Text>
+          {selectedLocked > 0 && <div className="text-red-500">{t('episodePage.deleteLocked', { count: selectedLocked })}</div>}
           <br />
           <Typography.Text>{t('episodePage.deleteBatchHint')}</Typography.Text>
           <div className="flex items-center gap-2 mt-3">
@@ -899,6 +972,7 @@ export const EpisodeDetail = () => {
       content: (
         <div>
           <Typography.Text>{t('episodePage.deleteSingleConfirm', { title: record.title })}</Typography.Text>
+          {record.danmakuLocked && <div className="text-red-500">{t('episodePage.deleteLocked', { count: 1 })}</div>}
           <br />
           <Typography.Text>{t('episodePage.deleteBatchHint')}</Typography.Text>
           <div className="flex items-center gap-2 mt-3">
@@ -929,20 +1003,26 @@ export const EpisodeDetail = () => {
   }
 
   const handleRefresh = record => {
+    const locked = record.danmakuLocked
     modalApi.confirm({
       title: t('episodePage.refreshEpisodeTitle'),
       zIndex: 1002,
-      content: <Typography.Text>{t('episodePage.refreshSingleConfirm', { title: record.title })}</Typography.Text>,
-      okText: t('common.confirm'),
+      content: <Typography.Text>{t(locked ? 'episodePage.unlockRefreshConfirm' : 'episodePage.refreshSingleConfirm', { title: record.title })}</Typography.Text>,
+      okText: t(locked ? 'episodePage.unlockRefresh' : 'common.confirm'),
+      okButtonProps: { danger: !!locked },
       cancelText: t('common.cancel'),
       onOk: async () => {
         try {
           const res = await refreshEpisodeDanmaku({
             id: record.episodeId,
+            ...(locked && { unlockAndRefresh: true, lockVersion: record.lockVersion }),
           })
-          messageApi.success(res.message || t('episodePage.refreshStarted'))
+          // 提交不是解锁成功，允许到任务详情查看执行结果。
+          if (locked) goTask(res)
+          else messageApi.success(res.data?.message || t('episodePage.refreshStarted'))
         } catch (error) {
           messageApi.error(t('episodePage.refreshStartFailed', { error: error.message }))
+          if (error.code === 409) reloadLocks()
         }
       },
     })
@@ -961,7 +1041,7 @@ export const EpisodeDetail = () => {
         <div>
           <Typography.Text>{t('episodePage.refreshBatchConfirm', { count: selectedRows.length })}</Typography.Text>
           <br />
-          <Typography.Text>{t('episodePage.refreshBatchHint', { count: selectedRows.length })}</Typography.Text>
+          <Typography.Text>{t('episodePage.refreshBatchHint', { count: selectedLocked })}</Typography.Text>
         </div>
       ),
       okText: t('common.confirm'),
@@ -970,7 +1050,7 @@ export const EpisodeDetail = () => {
         try {
           const episodeIds = selectedRows.map(row => row.episodeId)
           const res = await refreshEpisodesBulk({ episodeIds })
-          messageApi.success(res.message || t('episodePage.refreshBatchSubmitted'))
+          messageApi.success(res.data?.message || t('episodePage.refreshBatchSubmitted'))
         } catch (error) {
           messageApi.error(t('episodePage.refreshBatchSubmitFailed', { error: error.message }))
         }
@@ -1210,6 +1290,7 @@ export const EpisodeDetail = () => {
         errorMsg = error
       }
       messageApi.error(errorMsg)
+      if (!isEditing && error.code === 409) reloadLocks()
     } finally {
       setConfirmLoading(false)
       setEditOpen(false)
@@ -1368,9 +1449,21 @@ export const EpisodeDetail = () => {
         </div>
         {!sortMode && (
           <Space wrap className="mb-3">
+            <Select aria-label={t('episodePage.lockStatus')} value={lockFilter} disabled={lockBusy}
+              style={{ minWidth: 130 }} onChange={value => {
+                setLockFilter(value)
+                setPagination(prev => ({ ...prev, current: 1 }))
+              }} options={['all', 'locked', 'unlocked'].map(value => ({ value, label: t(`episodePage.${value}`) }))} />
+            <span>{t('episodePage.lockSummary', lockStats)}</span>
+            <Button icon={<ReloadOutlined />} disabled={lockBusy} onClick={reloadLocks}>{t('episodePage.reloadList')}</Button>
             <Button onClick={() => { setRangeText(''); setRangeOpen(true) }}>{t('episodePage.rangeSelect')}</Button>
             <span>{t('episodePage.rangeCount', { count: selectedRows.length })}</span>
             {!!selectedRows.length && <Button type="link" onClick={() => setSelectedRows([])}>{t('episodePage.rangeClear')}</Button>}
+            <Button icon={<LockOutlined />} disabled={lockBusy || !selectedRows.length}
+              onClick={() => changeLock(selectedRows, true)}>{t('episodePage.lockSelected')}</Button>
+            <Button icon={<UnlockOutlined />} disabled={lockBusy || !selectedRows.length}
+              onClick={() => changeLock(selectedRows, false)}>{t('episodePage.unlockSelected')}</Button>
+            <Typography.Text type="secondary">{t('episodePage.lockHint')}</Typography.Text>
             <Modal title={t('episodePage.rangeSelect')} open={rangeOpen} confirmLoading={rangeBusy}
               okText={t('episodePage.rangeAdd')} onOk={selectByRange} onCancel={() => { rangeRequest.current++; setRangeBusy(false); setRangeOpen(false) }}>
               <p>{t('episodePage.rangeHint')}</p>
@@ -1548,7 +1641,7 @@ export const EpisodeDetail = () => {
             tableProps={{ className: 'library-table', rowClassName: () => '' }}
             scroll={{ x: '100%' }}
             renderCard={(record) => {
-              const isSelected = selectedRows.some(row => row.episodeId === record.episodeId);
+              const isSelected = selectedIds.has(record.episodeId)
               const index = episodeList.findIndex(ep => ep.episodeId === record.episodeId);
               return (
                 <Card
@@ -1627,6 +1720,7 @@ export const EpisodeDetail = () => {
                                 {t('episodePage.commentCountCard', { count: record.commentCount || 0 })}
                               </span>
                             </span>
+                            {renderLock(record)}
                           </div>
                           {record.sourceUrl && isUrl(record.sourceUrl) && (
                             <div className="flex items-center gap-1">

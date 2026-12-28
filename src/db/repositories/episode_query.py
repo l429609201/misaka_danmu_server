@@ -39,6 +39,7 @@ class EpisodeQueryRepository:
             select(
                 Episode.id, Episode.episodeIndex, Episode.danmakuFilePath,
                 Episode.fetchedAt, Episode.commentCount, AnimeSource.providerName,
+                Episode.danmakuLocked, Episode.lockVersion,
                 Anime.id.label('animeId'), Anime.title.label('animeTitle'),
                 Anime.season, Anime.imageUrl, Anime.localImagePath,
             )
@@ -80,7 +81,8 @@ class EpisodeQueryRepository:
     async def list_by_anime_id_for_command(self, anime_id: int) -> List[Dict[str, Any]]:
         """按集数排序返回作品的分集快照，供播放器指令选择。"""
         stmt = (
-            select(Episode.id, Episode.title, Episode.episodeIndex, Episode.commentCount)
+            select(Episode.id, Episode.title, Episode.episodeIndex, Episode.commentCount,
+                   Episode.danmakuLocked, Episode.lockVersion)
             .join(AnimeSource, Episode.sourceId == AnimeSource.id)
             .where(AnimeSource.animeId == anime_id)
             .order_by(Episode.episodeIndex)
@@ -96,6 +98,7 @@ class EpisodeQueryRepository:
                 Episode.id.label("episodeId"),
                 Episode.title.label("episodeTitle"),
                 Episode.episodeIndex.label("episodeNumber"), Episode.commentCount,
+                Episode.danmakuLocked, Episode.lockVersion,
                 func.coalesce(Anime.title, "").label("animeTitle"),
                 AnimeSource.animeId,
             )
@@ -210,13 +213,16 @@ class EpisodeQueryRepository:
             "mediaId": source.mediaId,
             "sourceUrl": episode.sourceUrl,
             "danmakuFilePath": episode.danmakuFilePath,
+            "danmakuLocked": episode.danmakuLocked,
+            "lockVersion": episode.lockVersion,
         }
 
     async def get_episodes_by_source(
         self,
         source_id: int,
         page: int = 1,
-        page_size: int = 5000
+        page_size: int = 5000,
+        danmaku_locked: bool | None = None,
     ) -> Dict[str, Any]:
         """
         获取数据源的所有分集（分页）
@@ -227,21 +233,26 @@ class EpisodeQueryRepository:
             source_id: 数据源ID
             page: 页码（从1开始）
             page_size: 每页数量
+            danmaku_locked: 指定锁状态，默认不过滤
 
         Returns:
-            {"list": [...], "total": int, "page": int, "page_size": int}
+            total 为筛选后数量，sourceTotal 和 lockedCount 始终为整个来源的统计。
         """
-        # 查询总数
-        count_stmt = select(func.count()).select_from(Episode).where(Episode.sourceId == source_id)
-        total_result = await self._session.execute(count_stmt)
-        total = total_result.scalar_one()
+        # 同一次聚合取全源数量，避免筛选和翻页改变锁定统计。
+        count_stmt = select(
+            func.count(), func.count(case((Episode.danmakuLocked.is_(True), 1)))
+        ).where(Episode.sourceId == source_id)
+        source_total, locked_count = (await self._session.execute(count_stmt)).one()
+        total = source_total
+        stmt = select(Episode).where(Episode.sourceId == source_id)
+        if danmaku_locked is not None:
+            stmt = stmt.where(Episode.danmakuLocked.is_(danmaku_locked))
+            total = locked_count if danmaku_locked else source_total - locked_count
 
         # 查询分页数据
         offset = (page - 1) * page_size
         stmt = (
-            select(Episode)
-            .where(Episode.sourceId == source_id)
-            .order_by(Episode.episodeIndex)
+            stmt.order_by(Episode.episodeIndex)
             .limit(page_size)
             .offset(offset)
         )
@@ -257,11 +268,15 @@ class EpisodeQueryRepository:
                     "sourceUrl": ep.sourceUrl,
                     "danmakuFilePath": ep.danmakuFilePath,
                     "commentCount": ep.commentCount or 0,
+                    "danmakuLocked": ep.danmakuLocked,
+                    "lockVersion": ep.lockVersion,
                     "fetchedAt": ep.fetchedAt.isoformat() if ep.fetchedAt else None,
                 }
                 for ep in episodes
             ],
             "total": total,
+            "lockedCount": locked_count,
+            "sourceTotal": source_total,
             "page": page,
             "page_size": page_size,
         }
@@ -441,6 +456,8 @@ class EpisodeQueryRepository:
                 "episodeNumber": row.Episode.episodeIndex,
                 "animeTitle": row.animeTitle,
                 "commentCount": row.Episode.commentCount or 0,
+                "danmakuLocked": row.Episode.danmakuLocked,
+                "lockVersion": row.Episode.lockVersion,
             }
             for row in rows
         ]
@@ -618,6 +635,8 @@ class EpisodeQueryRepository:
                 AnimeSource.mediaId,
                 Episode.providerEpisodeId,
                 Episode.danmakuFilePath,
+                Episode.danmakuLocked,
+                Episode.lockVersion,
                 Episode.episodeIndex
             )
             .join(AnimeSource, Episode.sourceId == AnimeSource.id)

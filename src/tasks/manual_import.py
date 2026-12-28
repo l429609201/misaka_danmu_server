@@ -7,8 +7,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.schemas import BatchManualImportItem
 from src.rate_limiter import RateLimiter, RateLimitExceededError
 from src.services.scraper_manager import ScraperManager
+from src.services.service_container import get_database_service
 from src.utils.danmaku.progress import BatchProgress
-from src.utils.diagnostics.task_exceptions import TaskFailed, TaskPauseForRateLimit, TaskSuccess
+from src.utils.diagnostics.task_exceptions import DanmakuLocked, TaskFailed, TaskPauseForRateLimit, TaskSuccess
 from src.services.task_manager import TaskStatus
 # 单集及批量条目的业务直接交给 Workflow，任务只管理执行状态。
 from src.workflows.manual_import import execute_manual_import
@@ -35,6 +36,11 @@ async def manual_import_task(
             sourceId, animeId, title, episodeIndex, content, providerName,
             progress_callback, manager, rate_limiter, config_service, scraperProvider,
         )
+    except DanmakuLocked:
+        # 排队或下载期间锁定也属于跳过，不能发送导入成功通知。
+        raise TaskSuccess(f"第 {episodeIndex} 集弹幕已锁定，已跳过，请先解锁再导入。", result={
+            "skipped": True, "success_count": 0, "skipped_count": 1, "locked_skipped_count": 1,
+        }) from None
     except RateLimitExceededError as exc:
         raise TaskPauseForRateLimit(
             retry_after_seconds=exc.retry_after_seconds,
@@ -63,8 +69,13 @@ async def batch_manual_import_task(
     total_added_comments = 0
     failed_items = 0
     skipped_items = 0
+    locked_items = 0
 
     progress = BatchProgress(progress_callback, total_items, 5, 95)
+    # 预检一次读取整批锁，不在循环中逐集查询；限流重试后重新读取。
+    db = get_database_service()
+    async with db.transaction():
+        protected = await db.episode.get_locked_indices(sourceId)
     i = 0
     while i < total_items:
         item = items[i]
@@ -73,6 +84,12 @@ async def batch_manual_import_task(
         # 这提供了向后兼容性，并使 title 字段成为可选。
         item_desc = getattr(item, 'title', None) or f"第 {item.episodeIndex} 集"
         await progress.report(i, 0, f'正在处理: {item_desc}')
+        if item.episodeIndex in protected:
+            locked_items += 1
+            skipped_items += 1
+            await progress.report(i, 100, f'{item_desc} 已锁定，跳过导入')
+            i += 1
+            continue
 
         try:
             # 单条业务返回统计值，任务只负责批次进度和重试。
@@ -83,6 +100,10 @@ async def batch_manual_import_task(
             total_added_comments += added_count
             skipped_items += int(skipped)
             failed_items += int(empty)
+        except DanmakuLocked:
+            skipped_items += 1
+            locked_items += 1
+            logger.info("%s 弹幕已锁定，跳过导入", item_desc)
         except RuntimeError as e:
             # 保存 Workflow 已完成自身回滚及补偿，不操作任务管理器传入的会话。
             logger.error(f"运行时错误，跳过条目 '{item_desc}': {str(e)}")
@@ -91,6 +112,8 @@ async def batch_manual_import_task(
             logger.warning(f"批量导入任务因达到速率限制而暂停: {e}")
             await progress_callback(progress.current, f"速率受限，将在 {e.retry_after_seconds:.0f} 秒后自动重试...", status=TaskStatus.PAUSED)
             await asyncio.sleep(e.retry_after_seconds)
+            async with db.transaction():
+                protected = await db.episode.get_locked_indices(sourceId)
             await progress_callback(progress.current, f'正在重试: {item_desc}', status=TaskStatus.RUNNING)
             continue # 不增加 i，以便重试当前条目
         except Exception as e:
@@ -104,12 +127,14 @@ async def batch_manual_import_task(
     success_count = total_items - failed_items - skipped_items
     all_failed = failed_items > 0 and failed_items == total_items
     outcome = "失败" if all_failed else "完成"
+    lock_note = f"（其中 {locked_items} 个弹幕已锁定，请先解锁再导入）" if locked_items else ""
     final_message = (
         f"批量导入{outcome}。共处理 {total_items} 个条目，成功 {success_count} 个，"
-        f"跳过 {skipped_items} 个，失败 {failed_items} 个，{comment_part}。"
+        f"跳过 {skipped_items} 个{lock_note}，失败 {failed_items} 个，{comment_part}。"
     )
     if all_failed:
         raise TaskFailed(final_message)
     raise TaskSuccess(final_message, result={
         "success_count": success_count, "skipped_count": skipped_items, "failed_count": failed_items,
+        "locked_skipped_count": locked_items,
     })

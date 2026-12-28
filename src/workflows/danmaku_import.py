@@ -21,12 +21,21 @@ from src.services.service_container import get_database_service
 from src.services.cache_service import get_cache_service
 from src.utils.danmaku.progress import Progress
 from src.utils.diagnostics import telemetry
+from src.utils.diagnostics.task_exceptions import DanmakuLocked
 from src.utils.misc.common import handle_danmaku_likes
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.storage.path_template import generate_danmaku_path
 from src.workflows.danmaku_paths import select_write_path
 
 logger = logging.getLogger(__name__)
+
+
+def import_titles_match(title: Optional[str], candidate_title: Optional[str]) -> bool:
+    """下载预检与实际导入共用强标识命中后的标题校验。"""
+    incoming = ''.join(str(title or '').strip().lower().replace('：', ':').split())
+    existing = ''.join(str(candidate_title or '').strip().lower().replace('：', ':').split())
+    return incoming in existing or existing in incoming
+
 
 async def check_anime_existence(
     *, provider: str, media_id: str, title: Optional[str] = None,
@@ -51,9 +60,7 @@ async def check_anime_existence(
         if candidate is None:
             continue
         # 防止源站复用占位 ID 时把不同作品合并；空标题保持原有兼容语义。
-        incoming = "".join(str(title or "").strip().lower().replace("：", ":").split())
-        existing = "".join(str(candidate["title"] or "").strip().lower().replace("：", ":").split())
-        if incoming and existing and incoming not in existing and existing not in incoming:
+        if not import_titles_match(title, candidate["title"]):
             logger.warning("%s 命中但标题不一致，拒绝复用: 导入=%s, 库内=%s",
                            stage, title, candidate["title"])
             continue
@@ -126,6 +133,8 @@ async def save_danmaku_for_episode(
     create_episode: Optional[DanmakuEpisodeCreate] = None,
     import_if_increased: bool = False,
     progress_callback: Progress | None = None,
+    unlock_version: int | None = None,
+    resolved_provider_episode_id: str | None = None,
 ) -> int:
     """持锁建集并保存，返回写入总数；建集信息与已有分集 ID 必须二选一。
 
@@ -135,6 +144,8 @@ async def save_danmaku_for_episode(
     """
     if (episode_id is None) == (create_episode is None):
         raise ValueError("必须且只能提供分集 ID 或建集信息")
+    if unlock_version is not None and (create_episode is not None or not force or type(unlock_version) is not int):
+        raise ValueError('只有明确确认的单集刷新可以解锁')
     # 部分调用方（批量手动导入、本地弹幕导入）未传 config_service，导致 generate_danmaku_path
     # 读不到 customDanmakuPathEnabled 而退回数字 ID 路径（#462），点赞/来源标签配置也被忽略；
     # 统一回退到全局单例，保证所有入口按同一套存储配置落盘
@@ -166,7 +177,7 @@ async def save_danmaku_for_episode(
                     source = await db.source.get_by_id(create_episode.source_id)
                     if source is None or source.animeId != create_episode.anime_id:
                         raise ValueError("建集数据源不存在或不属于指定作品")
-                    if import_if_increased:
+                    if import_if_increased or create_episode.skip_existing:
                         # 查询、比较、建集与写入共用一把锁，不能使用锁外判重快照。
                         existing = await db.episode.get_for_import(
                             create_episode.source_id, create_episode.provider_episode_id,
@@ -174,6 +185,11 @@ async def save_danmaku_for_episode(
                         )
                         if existing is not None:
                             episode_id = existing.id
+                            states = await db.episode.get_lock_states([episode_id], for_update=True)
+                            if states[episode_id][0]:
+                                raise DanmakuLocked(episode_id)
+                            if create_episode.skip_existing:
+                                return 0
                             old_count = existing.commentCount or 0
                             if existing.danmakuFilePath and old_count > 0 and len(comments) <= old_count:
                                 logger.info("分集 %s 原始弹幕数量未增加（新:%s，旧:%s），跳过导入",
@@ -181,14 +197,6 @@ async def save_danmaku_for_episode(
                                 if update_fetch_time_on_skip:
                                     await db.episode.update_fetch_time(episode_id)
                                 return 0
-                    # 批量自定义导入的查重必须在锁内，避免检查后被其他请求抢先创建。
-                    if create_episode.skip_existing:
-                        existing = await db.episode.get_for_import(
-                            create_episode.source_id, create_episode.provider_episode_id,
-                            create_episode.episode_index,
-                        )
-                        if existing is not None:
-                            return 0
                     # 源站 ID 已命中时复用该记录，避免查重对象与实际写入对象不一致。
                     if episode_id is None:
                         episode_id = await db.episode.create_episode_if_not_exists(
@@ -200,6 +208,13 @@ async def save_danmaku_for_episode(
                             provider_episode_id=create_episode.provider_episode_id,
                             update_existing_title=create_episode.update_existing_title,
                         )
+                # 读取真实落盘目标并持行锁至提交；force 只能跳过数量比较，不能绕过锁。
+                states = await db.episode.get_lock_states([episode_id], for_update=True)
+                if episode_id not in states:
+                    raise ValueError(f'找不到ID为 {episode_id} 的分集')
+                locked, version = states[episode_id]
+                if (locked and unlock_version is None) or (unlock_version is not None and (not locked or version != unlock_version)):
+                    raise DanmakuLocked(episode_id)
                 episode = await db.danmaku_storage.get_by_id(episode_id)
                 if not episode:
                     raise ValueError(f"找不到ID为 {episode_id} 的分集")
@@ -216,6 +231,8 @@ async def save_danmaku_for_episode(
                     list(comments), fire_threshold, enabled=likes_fetch_enabled
                 )
                 new_comment_count = len(comments)
+                if not new_comment_count:
+                    return 0
                 old_comment_count = episode.commentCount or 0
                 # 原始数量判重已通过时，不再以点赞处理后的数量重复拒绝写入。
                 if not force and not import_if_increased and episode.danmakuFilePath and new_comment_count <= old_comment_count:
@@ -281,6 +298,12 @@ async def save_danmaku_for_episode(
                         episode_id=episode_id, danmaku_path=web_path,
                         comment_count=new_comment_count,
                     )
+                    # 解锁与文件补偿、元数据共享事务，失败时保留锁和旧文件。
+                    if unlock_version is not None:
+                        if await db.episode.set_danmaku_locked([episode_id], False) != 1:
+                            raise DanmakuLocked(episode_id)
+                    if resolved_provider_episode_id:
+                        await db.episode.update(episode_id, providerEpisodeId=resolved_provider_episode_id)
                     await db.episode.update_fetch_time(episode_id)
         except BaseException:
             # 已提交或提交结果未知时不能恢复旧文件，否则可能破坏已生效的数据。

@@ -21,6 +21,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zlib
+from contextlib import aclosing
 from contextvars import ContextVar
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -61,7 +62,7 @@ from src.services.config_service import ConfigService
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.p_fields import normalize_p_attr
 from src.utils.danmaku.progress import download_progress, parser_progress, run_with_progress
-from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments
+from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments, parsing_payload, process_comment_batch
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
 from src.utils.diagnostics.telemetry import download_early_stop, download_metric, download_timer
@@ -81,7 +82,7 @@ __all__ = [
     # 媒体类型（anime.type）常量与判断，来源统一经 .base 取用
     "MEDIA_TYPE_MOVIE", "MEDIA_TYPE_OVA", "MEDIA_TYPE_OTHER", "MEDIA_TYPE_SHORT_DRAMA", "MEDIA_TYPE_TV_SERIES", "MEDIA_TYPE_VARIETY", "is_movie_type", "is_series_type",
     "BaseScraper", "ProviderEpisodeInfo", "ProviderSearchInfo", "User",
-    "DOWNLOAD_CONCURRENCY", "iter_comment_segments",
+    "DOWNLOAD_CONCURRENCY", "iter_comment_segments", "aclosing",
     "download_early_stop", "download_metric", "download_timer",
     "ConfigService", "TransportManager", "RateLimitExceededError",
     "require_download_permission", "get_season_from_title", "track_performance",
@@ -409,6 +410,28 @@ class BaseScraper(ABC):
     provider_name: str
 
     supports_payload_progress = True
+    # 来源只传入同步转换函数，不接触线程池或并发控制。
+    process_comment_batch = staticmethod(process_comment_batch)
+
+    async def convert_grouped_response(self, response: httpx.Response, *, schema: dict) -> tuple[int, list[dict]] | None:
+        """对同一份大响应尝试原生分片；不支持的输入交回来源处理。"""
+        if type(response) is not httpx.Response or not isinstance(response.content, bytes):
+            return None
+        return await asyncio.to_thread(get_rust_acceleration_service().convert_grouped,
+                                       response.content, source=self.provider_name, schema=schema)
+
+    async def parse_compressed_segment(self, data: bytes, *, compression: str, decode: Callable) -> Any:
+        """一次线程切换完成受限解压和源专用解码，解析期间不占用下载名额。"""
+        parser = getattr(self, '_payload_parser', None) or get_rust_acceleration_service().parse_payload
+
+        def process() -> Any:
+            with download_timer('decodeMs'):
+                raw = parser(data, source=self.provider_name, format='bytes', compression=compression)
+            with download_timer('parseMs'):
+                return decode(raw)
+
+        async with parsing_payload(data):
+            return await asyncio.to_thread(process)
 
     async def parse_payload(self, data: bytes | str, *, format: str, operation: str = 'decode',
                             compression: str | None = None, schema: dict | None = None,
@@ -420,12 +443,13 @@ class BaseScraper(ABC):
         kwargs = dict(source=self.provider_name, format=format, operation=operation,
                       compression=compression, schema=schema, options=options)
         callback = progress_callback or parser_progress()
-        if callback is None:
-            return await asyncio.to_thread(parser, data, **kwargs)
-        label = f'解压 {compression} 数据' if compression else f'解析 {format.upper()} 数据'
-        return await run_with_progress(lambda work: parser(data, **kwargs, on_records=work),
-                                       callback, *progress_range, label,
-                                       sample=bool(compression or operation != 'decode' or (schema or {}).get('path')))
+        async with parsing_payload(data):
+            if callback is None:
+                return await asyncio.to_thread(parser, data, **kwargs)
+            label = f'解压 {compression} 数据' if compression else f'解析 {format.upper()} 数据'
+            return await run_with_progress(lambda work: parser(data, **kwargs, on_records=work),
+                                           callback, *progress_range, label,
+                                           sample=bool(compression or operation != 'decode' or (schema or {}).get('path')))
 
     async def parse_json_response(self, response: httpx.Response, *, progress_callback: Callable | None = None,
                                   progress_range: tuple[int, int] = (0, 100)) -> Any:
@@ -551,6 +575,10 @@ class BaseScraper(ABC):
         if not await self._should_log_responses():
             return
 
+        # 原始响应日志可能包含整集数据，避免在事件循环做全文解码与同步写入。
+        await asyncio.to_thread(self._write_raw_response, response_or_text, operation, context)
+
+    def _write_raw_response(self, response_or_text: Any, operation: str, context: dict) -> None:
         # 提取响应文本
         if isinstance(response_or_text, str):
             response_text = response_or_text
