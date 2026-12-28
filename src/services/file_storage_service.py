@@ -43,6 +43,7 @@ from uuid import uuid4
 from typing import AsyncIterator, Awaitable, List, Optional, Set, TypeVar
 
 from src.core.env import is_docker_environment as _is_docker_environment
+from src.services.danmaku_path_cache import invalidate_path_cache
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -631,6 +632,7 @@ class FileStorageService:
                     os.fsync(stream.fileno())
                 # 读者只能看到完整图片，写入失败不破坏原文件。
                 os.replace(temporary, path)
+                invalidate_path_cache(path)
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
@@ -712,6 +714,7 @@ class FileStorageService:
                     stream.flush()
                     os.fsync(stream.fileno())
                 os.replace(temporary, path)
+                invalidate_path_cache(path)
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
@@ -814,6 +817,8 @@ class FileStorageService:
             # why: 统一用 shutil.move 而非 Path.rename —— 后者跨文件系统会抛
             #      OSError(EXDEV)，自定义存储路径可能位于不同挂载点。
             shutil.move(str(src), str(target))
+            invalidate_path_cache(src)
+            invalidate_path_cache(target)
             return target
 
         try:
@@ -922,6 +927,7 @@ class FileStorageService:
         if not path.is_file():
             return False
         path.unlink()
+        invalidate_path_cache(path)
         return True
 
     # ==================== 同步删除入口 ====================
@@ -953,6 +959,7 @@ class FileStorageService:
                 return None
 
             fs_path.unlink(missing_ok=True)
+            invalidate_path_cache(fs_path)
             logger.debug(f"已删除文件: {fs_path}")
 
             if cleanup_empty_dirs:
@@ -994,6 +1001,7 @@ class FileStorageService:
                 if fs_path and fs_path.is_file():
                     affected_dirs.add(fs_path.parent)
                     fs_path.unlink(missing_ok=True)
+                    invalidate_path_cache(fs_path)
                     logger.debug(f"已删除文件: {fs_path}")
             except (ValueError, FileNotFoundError):
                 pass

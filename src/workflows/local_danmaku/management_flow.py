@@ -8,7 +8,7 @@ from typing import Any, Dict, List
 
 from src.services.database_service import DatabaseService
 from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
-from src.workflows.danmaku_paths import get_referenced_paths
+from src.workflows.danmaku_paths import is_path_referenced
 
 logger = logging.getLogger(__name__)
 
@@ -18,8 +18,8 @@ async def _cleanup_local_file(db: DatabaseService, path: Path) -> bool:
     fs = get_file_storage_service()
     try:
         async with db.transaction():
-            references = await get_referenced_paths()
-        if any(fs.same_file_path(path, other) for other in references):
+            referenced = await is_path_referenced(path)
+        if referenced:
             logger.info("本地弹幕文件仍有引用，保留：%s", path)
             return False
         # 本地源目录属于用户，不随弹幕项删除清理父目录。
