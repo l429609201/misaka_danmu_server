@@ -3,7 +3,6 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
-from time import monotonic
 from typing import Any
 
 Progress = Callable[[float, str], Awaitable[None]]
@@ -140,13 +139,12 @@ async def run_with_progress(func: Callable, callback: Progress, start: int, end:
 
 
 class DownloadProgress:
-    """来源负责分段比例；并发子解析只补充阶段，不争用分集百分比。"""
+    """仅转发来源的业务进度，不向解析线程传播回调。"""
 
     def __init__(self, callback: Progress) -> None:
         self.callback = callback
         self.lock = asyncio.Lock()
         self.percent = 0
-        self.last = 0.
         self.active = True
 
     async def report(self, percent: float, message: str) -> None:
@@ -154,34 +152,15 @@ class DownloadProgress:
         async with self.lock:
             if self.active:
                 self.percent = max(self.percent, min(percent, 99))
-                self.last = monotonic()
                 await self.callback(self.percent, message)
-
-    async def detail(self, _: float, message: str) -> None:
-        """高并发时合并短暂的子阶段，避免每段都触发持久化。"""
-        async with self.lock:
-            if self.active and monotonic() - self.last >= 0.5:
-                self.last = monotonic()
-                await self.callback(self.percent, message)
-
-
-_download: ContextVar[DownloadProgress | None] = ContextVar('source_progress', default=None)
 
 
 @contextmanager
 def download_progress(callback: Progress | None) -> Iterator[Progress | None]:
-    """仅当前下载及其分段继承进度，退出时解除作用域。"""
+    """下载完成后拒绝迟到的分段回调。"""
     scope = DownloadProgress(callback) if callback else None
-    token = _download.set(scope)
     try:
         yield scope.report if scope else None
     finally:
         if scope:
             scope.active = False
-        _download.reset(token)
-
-
-def parser_progress() -> Progress | None:
-    """显式区间优先；未指明区间时只更新描述。"""
-    scope = _download.get()
-    return scope.detail if scope and scope.active else None

@@ -840,6 +840,7 @@ export const ImportTask = () => {
                           <div style={{ display: 'flex', gap: '8px', flexShrink: 0 }}>
                             {diagnosticButton(item)}
                             <Tag
+                              style={{ display: 'inline-flex', alignItems: 'center' }}
                               color={
                                 item.status.includes('失败')
                                   ? 'red'
@@ -855,6 +856,7 @@ export const ImportTask = () => {
                               {item.status}
                             </Tag>
                             <Tag
+                              style={{ display: 'inline-flex', alignItems: 'center' }}
                               color={
                                 item.queueType === 'management'
                                   ? 'cyan'
@@ -863,7 +865,7 @@ export const ImportTask = () => {
                                     : 'geekblue'
                               }
                             >
-                              <span style={{ marginRight: '4px' }}>
+                              <span style={{ display: 'inline-flex', marginRight: '4px' }}>
                                 {getQueueIcon(item.queueType)}
                               </span>
                               {item.queueType === 'management'

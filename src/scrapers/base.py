@@ -21,7 +21,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zlib
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from abc import ABC, abstractmethod
 from collections import defaultdict
@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, Callable, ClassVar, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Callable, ClassVar, Dict, List, Mapping, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlsplit
 
 import aiohttp
@@ -61,7 +61,8 @@ from src.services.cache_service import get_cache_service
 from src.services.config_service import ConfigService
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.p_fields import normalize_p_attr
-from src.utils.danmaku.progress import download_progress, parser_progress, run_with_progress
+from src.utils.danmaku.progress import download_progress
+from src.utils.danmaku.request_gate import RequestGate
 from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments, parsing_payload, process_comment_batch
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
@@ -82,7 +83,7 @@ __all__ = [
     # 媒体类型（anime.type）常量与判断，来源统一经 .base 取用
     "MEDIA_TYPE_MOVIE", "MEDIA_TYPE_OVA", "MEDIA_TYPE_OTHER", "MEDIA_TYPE_SHORT_DRAMA", "MEDIA_TYPE_TV_SERIES", "MEDIA_TYPE_VARIETY", "is_movie_type", "is_series_type",
     "BaseScraper", "ProviderEpisodeInfo", "ProviderSearchInfo", "User",
-    "DOWNLOAD_CONCURRENCY", "iter_comment_segments", "aclosing",
+    "DOWNLOAD_CONCURRENCY", "iter_comment_segments", "aclosing", "RequestGate",
     "download_early_stop", "download_metric", "download_timer",
     "ConfigService", "TransportManager", "RateLimitExceededError",
     "require_download_permission", "get_season_from_title", "track_performance",
@@ -150,6 +151,8 @@ class BaseScraper(ABC):
         self._current_proxy_config: Optional[str] = None
         self._scraper_manager_ref: Optional[Any] = None
         self._api_lock = asyncio.Lock()
+        self._request_gate = RequestGate()
+        self._request_users: dict[int, int] = {}
         self._last_request_time: float = 0.0
         self._min_interval: float = 0.0
         self._client: Optional[httpx.AsyncClient] = None
@@ -337,23 +340,49 @@ class BaseScraper(ABC):
             self._client = await self._acquire_client(**self._client_defaults())
         return self._client
 
+    async def _retire_client(self, client: httpx.AsyncClient) -> None:
+        """切换代理时不关闭正在传输的客户端，由最后一个请求释放。"""
+        if not self._request_users.get(id(client)):
+            await client.aclose()
+
+    @asynccontextmanager
+    async def _paced_client(self, gate: RequestGate | None = None, interval: float | None = None) -> AsyncIterator[httpx.AsyncClient]:
+        """在调度期间保留当前客户端；互斥区只覆盖配置与初始化。"""
+        async with self._api_lock:
+            client = await self._ensure_client()
+            key = id(client)
+            self._request_users[key] = self._request_users.get(key, 0) + 1
+        try:
+            await (gate or self._request_gate).wait(self._min_interval if interval is None else interval)
+            yield client
+        finally:
+            self._request_users[key] -= 1
+            if not self._request_users[key]:
+                del self._request_users[key]
+                if client is not self.client:
+                    await client.aclose()
+
+    async def _wait_request_start(self) -> None:
+        """按来源共享单调时钟，只控制发起时刻，不占用响应等待时间。"""
+        await self._request_gate.wait(self._min_interval)
+
+    def _record_rate_limit(self, response: httpx.Response) -> None:
+        """仅影响后续调度，不重放已发送的请求。"""
+        if response.status_code == 429:
+            self._request_gate.defer(response.headers.get('Retry-After'), 2.0)
+
     async def _request_with_rate_limit(
         self, method: str, url: str, **kwargs
     ) -> httpx.Response:
         """
         所有搜索源发起 HTTP 请求的统一出口。
         """
-        client = await self._ensure_client()
-
+        # 共享客户端只在初始化时加锁，零间隔来源不能因为等待响应而被强制串行。
         async with self._api_lock:
-            if self._min_interval > 0:
-                elapsed = time.time() - self._last_request_time
-                if elapsed < self._min_interval:
-                    with download_timer('intervalWaitMs'):
-                        await asyncio.sleep(self._min_interval - elapsed)
-
-            response = await client.request(method, url, **kwargs)
-            self._last_request_time = time.time()
+            client = await self._ensure_client()
+        await self._wait_request_start()
+        response = await client.request(method, url, **kwargs)
+        self._record_rate_limit(response)
 
         await self._log_raw_response(response, f"{method} Request", url=url)
         return response
@@ -442,31 +471,16 @@ class BaseScraper(ABC):
         parser = getattr(self, '_payload_parser', None) or get_rust_acceleration_service().parse_payload
         kwargs = dict(source=self.provider_name, format=format, operation=operation,
                       compression=compression, schema=schema, options=options)
-        callback = progress_callback or parser_progress()
+        # 保留旧来源的回调形参，但工具层不再产生任务消息或启动进度轮询。
         async with parsing_payload(data):
-            if callback is None:
-                return await asyncio.to_thread(parser, data, **kwargs)
-            label = f'解压 {compression} 数据' if compression else f'解析 {format.upper()} 数据'
-            return await run_with_progress(lambda work: parser(data, **kwargs, on_records=work),
-                                           callback, *progress_range, label,
-                                           sample=bool(compression or operation != 'decode' or (schema or {}).get('path')))
+            return await asyncio.to_thread(parser, data, **kwargs)
 
     async def parse_json_response(self, response: httpx.Response, *, progress_callback: Callable | None = None,
                                   progress_range: tuple[int, int] = (0, 100)) -> Any:
         """保留自定义客户端解码行为；普通响应走统一解析通道。"""
         if type(response) is not httpx.Response:
-            callback = progress_callback or parser_progress()
-            start, end = progress_range
-            if callback:
-                if not 0 <= start < end <= 100:
-                    raise ValueError('进度区间无效')
-                await callback(start, '解析 JSON 数据')
-            result = response.json()
-            if callback:
-                await callback(end, 'JSON 解析结束')
-            return result
-        return await self.parse_payload(response.content, format='json', progress_callback=progress_callback,
-                                        progress_range=progress_range)
+            return response.json()
+        return await self.parse_payload(response.content, format='json')
 
     # (可选) 子类可覆盖此属性，设置在UI上显示的友好名称。
     # 如果未设置，前端将 fallback 到 provider_name。

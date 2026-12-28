@@ -6,13 +6,14 @@
 
 import logging
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional
 
 # 第三方依赖统一顶层导入，不通过局部导入隐藏依赖。
 from thefuzz import fuzz
 
 from src.schemas.metadata import MetadataDetailsResponse
-from src.schemas.search import ProviderSearchInfo
+from src.schemas.ui.search import ProviderSearchInfo
 from src.schemas.media_types import is_series_type
 from src.utils.parsing.season_mapper import (
     _build_title_alias_equivalence_map,
@@ -24,6 +25,49 @@ from src.utils.parsing.filename_parser import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _title_key(title: str | None) -> str:
+    # 保留数字、标点、剧场版及外传后缀，避免把同系列作品折叠到正传。
+    return ' '.join(unicodedata.normalize('NFKC', title or '').casefold().split())
+
+
+def _names(item: MetadataDetailsResponse) -> set[str]:
+    names = [item.title, getattr(item, 'nameEn', None), getattr(item, 'nameJp', None),
+             getattr(item, 'nameRomaji', None), *(getattr(item, 'aliasesCn', None) or []),
+             *(getattr(item, 'aliasesJp', None) or [])]
+    return {_title_key(name) for name in names if name and name.strip()}
+
+
+def _type_index(metadata: list, auxiliary: dict | None) -> dict[str, set[tuple[str, int | None]]]:
+    """一次索引全部标题和别名，保留冲突，禁止后写的同名结果覆盖前者。"""
+    index = {}
+    for result in metadata:
+        kind = 'tv_series' if result.type == 'tv' else result.type
+        if kind in ('movie', 'tv_series'):
+            for name in _names(result):
+                index.setdefault(name, set()).add((kind, getattr(result, 'year', None)))
+    for name, kind in (auxiliary or {}).items():
+        if name and kind in ('movie', 'tv_series', 'ambiguous'):
+            index.setdefault(_title_key(name), set()).add((kind, None))
+    return index
+
+
+def _local_type(item: ProviderSearchInfo, index: dict) -> str | None:
+    matches = index.get(_title_key(item.title), set())
+    year = getattr(item, 'year', None)
+    if year and any(y == year for _, y in matches):
+        matches = {(k, y) for k, y in matches if y is None or y == year}
+    elif year and any(y for _, y in matches):
+        return None
+    kinds = {kind for kind, _ in matches}
+    if len(kinds) != 1 or 'ambiguous' in kinds:
+        return None
+    kind = next(iter(kinds))
+    # 同名多集、季度与电影标记冲突时不自动判为电影。
+    if kind == 'movie' and ((getattr(item, 'episodeCount', None) or 0) > 1 or (item.season or 0) > 1):
+        return None
+    return kind
 
 
 async def _resolve_best_metadata_match(
@@ -47,10 +91,17 @@ async def _resolve_best_metadata_match(
         logger.info(f"○ AI季度映射: 唯一[{metadata_source}]匹配: {best.title} (类型: {best.type})")
         return best
 
-    # 快速路径：首个结果标题几乎完全匹配时直接采用，省一次 AI 调用
+    # 精确主标题或多语别名只命中一条时，优先于首条模糊匹配。
+    key = _title_key(search_title)
+    exact = [r for r in metadata_results if key and key in _names(r)]
+    if len(exact) == 1:
+        logger.info('元数据标题或别名唯一命中：%s，跳过 AI 选择', exact[0].title)
+        return exact[0]
+    if not ai_matcher:
+        return metadata_results[0]
 
     first_sim = fuzz.ratio(search_title.lower(), metadata_results[0].title.lower())
-    if first_sim >= 90:
+    if not exact and first_sim >= 90:
         best = metadata_results[0]
         logger.info(
             f"○ AI季度映射: 快速路径 [{metadata_source}]匹配: {best.title} (相似度{first_sim}%)"
@@ -61,20 +112,20 @@ async def _resolve_best_metadata_match(
         provider_results = [
             ProviderSearchInfo(
                 provider=metadata_source,
-                mediaId=getattr(r, 'tmdbId', None) or r.id,
+                mediaId=str(getattr(r, 'tmdbId', None) or r.id),
                 title=r.title,
                 type=r.type or "unknown",
                 season=1,
-                year=r.year,
-                imageUrl=r.imageUrl,
-                episodeCount=None,
+                year=getattr(r, 'year', None),
+                imageUrl=getattr(r, 'imageUrl', None),
+                episodeCount=getattr(r, 'episodeCount', None),
             )
             for r in metadata_results
         ]
         query_info = {"title": search_title, "season": None, "episode": None, "year": None, "type": None}
 
         selected_index = await ai_matcher.select_best_match(query_info, provider_results, {})
-        if selected_index is not None and 0 <= selected_index < len(metadata_results):
+        if type(selected_index) is int and 0 <= selected_index < len(metadata_results):
             best = metadata_results[selected_index]
             logger.info(
                 f"✓ AI季度映射: AI选择[{metadata_source}]匹配: {best.title} "
@@ -104,7 +155,7 @@ async def _fetch_seasons_info(
     Returns:
         季度信息列表；无法获取或季度数不足 2 时返回 None（调用方直接跳过修正）
     """
-    if prefetched_metadata_results:
+    if prefetched_metadata_results is not None:
         metadata_results = prefetched_metadata_results
         logger.info(
             f"✓ AI季度映射: 使用预取的[{metadata_source}]结果 ({len(metadata_results)} 个)"
@@ -268,6 +319,10 @@ async def ai_season_mapping_and_correction(
         title_alias_mapping = _build_title_alias_equivalence_map(tv_results, seasons_info, logger)
         corrected_results = []
 
+        season_answers = {}
+        candidates = [{'season_number': s.season_number, 'name': s.name or f'第{s.season_number}季',
+                       'aliases': s.aliases or []} for s in seasons_info]
+        season_names = {s['season_number']: s['name'] for s in candidates}
         for item in tv_results:
             item_title = item.title
 
@@ -295,17 +350,17 @@ async def ai_season_mapping_and_correction(
             # 策略3: AI 辅助，仅在算法落入模糊区间(阈值~75%)时才付出调用成本
             if best_method != "别名等价" and similarity_threshold <= best_confidence < 75 and ai_matcher:
                 try:
-                    candidates = [
-                        {"season": s.season_number, "name": s.name or f"第{s.season_number}季"}
-                        for s in seasons_info
-                    ]
-                    ai_result = await ai_matcher.select_best_season_for_title(item_title, candidates)
-                    if ai_result and ai_result.get('confidence', 0) > best_confidence:
-                        best_season = ai_result['season']
-                        best_confidence = ai_result['confidence']
-                        best_season_name = ai_result.get('name', f"第{best_season}季")
+                    # 同一轮多个来源返回相同标题时只问一次，空结果也复用。
+                    if item_title not in season_answers:
+                        season_answers[item_title] = None
+                        season_answers[item_title] = await ai_matcher.select_best_season_for_title(item_title, candidates)
+                    ai_result = season_answers[item_title]
+                    # 匹配器返回季号而非下标或带置信度的对象，不伪造模型分数。
+                    if type(ai_result) is int and ai_result in season_names:
+                        best_season = ai_result
+                        best_season_name = season_names[best_season]
                         best_method = "AI辅助"
-                        logger.debug(f"    🤖 AI辅助确认: S{best_season} ({best_season_name})")
+                        logger.debug(f"    季度匹配器确认: S{best_season} ({best_season_name})")
                 except Exception as e:
                     logger.debug(f"    AI辅助跳过: {e}")
 
@@ -353,6 +408,7 @@ async def ai_type_and_season_mapping_and_correction(
     metadata_source: str = "tmdb",
     prefetched_seasons_info: Optional[list] = None,
     user: Any = None,
+    auxiliary_types: dict[str, str] | None = None,
 ) -> Dict[str, Any]:
     """
     统一的 AI 类型与季度映射修正入口。
@@ -383,32 +439,57 @@ async def ai_type_and_season_mapping_and_correction(
         type_corrections: List[Dict[str, Any]] = []
         season_corrections: List[Dict[str, Any]] = []
 
-        # 1. 类型修正：只处理源站无法确定类型(None)的条目，已有明确类型的保持原值
-        log_lines.append("○ 开始类型修正...")
-        unknown_items = [item for item in search_results if item.type is None]
-        if unknown_items and ai_matcher is not None and hasattr(ai_matcher, "classify_media_types"):
-            payload = [
-                {
-                    "index": index,
-                    "title": item.title,
-                    "year": getattr(item, "year", None),
-                    "episodeCount": getattr(item, "episodeCount", None),
-                    "sourceType": getattr(item, "sourceType", None),
-                }
-                for index, item in enumerate(unknown_items)
-            ]
-            decided = await ai_matcher.classify_media_types(payload)
-            for index, media_type in decided.items():
-                item = unknown_items[index]
-                item.type = media_type
-                type_corrections.append({
-                    'item': item,
-                    'original_type': None,
-                    'corrected_type': media_type,
-                    'method': 'ai_classify',
-                })
-                log_lines.append(f"  ✓ 类型判定: '{item.title}' → {media_type}")
-        log_lines.append(f"✓ 类型修正完成: 修正了 {len(type_corrections)} 个结果的类型信息")
+        # 非预热入口复用原本季度阶段需要的查询。已预热的空结果也不能再次联网。
+        unknown = [item for item in search_results if item.type is None]
+        if unknown and prefetched_metadata_results is None and prefetched_seasons_info is None and metadata_manager:
+            try:
+                prefetched_metadata_results = await metadata_manager.search_cached(
+                    search_title, source=metadata_source, log=logger,
+                ) or []
+            except Exception as exc:
+                logger.warning('元数据查询失败，保留 AI 类型兜底：%s', exc)
+                prefetched_metadata_results = []
+        started = time.perf_counter()
+        index = _type_index(prefetched_metadata_results or [], auxiliary_types) if unknown else {}
+        pending = {}
+
+        def apply_type(item: ProviderSearchInfo, kind: str, method: str) -> None:
+            item.type = kind
+            if hasattr(item, 'typeDecision'):
+                item.typeSuggestion = kind
+                item.typeDecision = 'corrected'
+                item.typeDecisionReason = method
+            type_corrections.append({'item': item, 'original_type': None,
+                                     'corrected_type': kind, 'method': method})
+
+        for item in unknown:
+            kind = _local_type(item, index)
+            if kind:
+                apply_type(item, kind, 'metadata_exact_title')
+                continue
+            # 只合并实际提交给分类器的四项信息均一致的候选，不合并不同年份或不同集数。
+            key = (item.title, getattr(item, 'year', None), getattr(item, 'episodeCount', None),
+                   getattr(item, 'sourceType', None))
+            pending.setdefault(key, []).append(item)
+        local_count = len(type_corrections)
+        local_ms = (time.perf_counter() - started) * 1000
+        groups = list(pending.values())
+        started = time.perf_counter()
+        if groups and ai_matcher is not None and hasattr(ai_matcher, 'classify_media_types'):
+            payload = [dict(index=i, title=title, year=year, episodeCount=count, sourceType=source)
+                       for i, (title, year, count, source) in enumerate(pending)]
+            try:
+                decided = await ai_matcher.classify_media_types(payload)
+                for i, kind in decided.items():
+                    if type(i) is int and 0 <= i < len(groups) and kind in ('movie', 'tv_series'):
+                        for item in groups[i]:
+                            apply_type(item, kind, 'ai_classify')
+            except Exception as exc:
+                logger.warning('AI 类型判定失败，保留本地修正：%s', exc)
+        ai_ms = (time.perf_counter() - started) * 1000
+        log_lines.append(f'类型待判定 {len(unknown)}，元数据命中 {local_count}（{local_ms:.1f}ms），'
+                         f'剩余去重后 {len(groups)} 组，AI 修正 {len(type_corrections)-local_count}（{ai_ms:.1f}ms）')
+        started = time.perf_counter()
 
         # 2. 季度修正：仅对电视剧生效
         if any(item.type is None or is_series_type(item.type) for item in search_results):
@@ -431,6 +512,7 @@ async def ai_type_and_season_mapping_and_correction(
                 item.season = correction['corrected_season']
                 log_lines.append(f"  ✓ 季度修正应用: '{item.title}' → S{item.season}")
 
+        log_lines.append(f'季度映射耗时 {(time.perf_counter() - started) * 1000:.1f}ms')
         total_corrections = len(type_corrections) + len(season_corrections)
         log_lines.append(
             f"✓ 统一AI映射修正完成: 类型修正 {len(type_corrections)} 个, "
@@ -504,59 +586,26 @@ async def prefetch_metadata_for_correction(
         if not metadata_results:
             return {"metadata_results": [], "seasons_info": None, "best_match": None}
 
-        # ── 步骤 2：AI 选最佳匹配 ──
-        best_match = metadata_results[0]
-        if len(metadata_results) > 1 and ai_matcher:
-            # 快速路径：首个结果标题已高度相似，无需付出 AI 调用成本
-            first_similarity = fuzz.ratio(
-                search_title.lower(), metadata_results[0].title.lower()
-            )
-            if first_similarity >= 90:
-                log.info(
-                    f"预热步骤2 快速路径: 首个结果'{metadata_results[0].title}'"
-                    f"相似度{first_similarity}%，跳过AI选择"
-                )
-            else:
-                try:
-                    provider_results = [
-                        ProviderSearchInfo(
-                            provider=metadata_source,
-                            mediaId=getattr(r, 'tmdbId', None) or r.id,
-                            title=r.title,
-                            type=r.type or "unknown",
-                            season=1,
-                            year=r.year,
-                            imageUrl=r.imageUrl,
-                            episodeCount=None,
-                        )
-                        for r in metadata_results
-                    ]
-                    query_info = {
-                        "title": search_title, "season": None,
-                        "episode": None, "year": None, "type": None,
-                    }
-                    selected_index = await ai_matcher.select_best_match(
-                        query_info, provider_results, {}
-                    )
-                    if selected_index is not None and 0 <= selected_index < len(metadata_results):
-                        best_match = metadata_results[selected_index]
-                except Exception as e:
-                    # AI 选择失败不影响整体预热，退化为使用首个结果
-                    log.warning(f"预热步骤2 AI选匹配失败（退化为首个结果）: {e}")
-        _step2_ms = (time.perf_counter() - _start) * 1000
-        log.info(f"预热步骤2 AI选匹配: best='{best_match.title}' ({_step2_ms:.0f}ms)")
+        # 预热和常规季度查询必须使用相同的 AI 候选模型及选择规则。
+        step_start = time.perf_counter()
+        best_match = await _resolve_best_metadata_match(
+            search_title, metadata_results, ai_matcher, log, metadata_source,
+        )
+        log.info('预热步骤2 元数据选匹配: best=%s (%.0fms)', best_match.title,
+                 (time.perf_counter() - step_start) * 1000)
+        step_start = time.perf_counter()
 
         # ── 步骤 3：获取季度信息（仅电视剧）──
-        seasons_info = None
+        seasons_info = []
         tv_match = best_match if best_match.type == 'tv' else None
         if not tv_match:
             tv_match = next((r for r in metadata_results if r.type == 'tv'), None)
         if tv_match:
             try:
-                seasons_info = await metadata_manager.get_seasons(metadata_source, tv_match.id, user)
+                seasons_info = await metadata_manager.get_seasons(metadata_source, tv_match.id, user) or []
             except Exception as e:
                 log.warning(f"预热步骤3 获取季度失败（忽略）: {e}")
-        _step3_ms = (time.perf_counter() - _start) * 1000
+        _step3_ms = (time.perf_counter() - step_start) * 1000
         log.info(
             f"预热步骤3 获取季度: {len(seasons_info) if seasons_info else 0}季 ({_step3_ms:.0f}ms)"
         )

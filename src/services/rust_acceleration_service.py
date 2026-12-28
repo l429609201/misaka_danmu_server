@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from src.services._native import danmaku, filenames, fusion, grouped, mapping, matching, playback, runtime
 from src.services.payload_parser_service import parse_payload
-from src.utils.danmaku.progress import Progress, counted, run_with_progress
+from src.utils.danmaku.progress import Progress, counted
 from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
 from src.utils.danmaku.timing import scale_timestamp
 from src.utils.danmaku.xml_generator import generate_xml_from_comments
@@ -73,17 +73,7 @@ class RustAccelerationService:
     async def execute_async(self, operation: str, *args: Any, progress_callback: Progress | None = None,
                             progress_range: tuple[int, int] = (0, 100), **kwargs: Any) -> Any:
         """将整批转换和计算移出事件循环。"""
-        if progress_callback is not None:
-            labels = {'danmaku.generate_xml': '生成弹幕 XML', 'danmaku.merge': '去重与排序',
-                      'danmaku.filter': '过滤弹幕', 'danmaku.normalize_batch': '标准化弹幕'}
-            def compute(work: Any) -> Any:
-                if operation == 'source.parse_payload':
-                    kwargs.setdefault('on_records', work)
-                return self.execute(operation, *args, **kwargs)
-            pure_decode = (operation == 'source.parse_payload' and kwargs.get('payload_operation', 'decode') == 'decode'
-                           and not kwargs.get('compression') and not (kwargs.get('schema') or {}).get('path'))
-            return await run_with_progress(compute, progress_callback, *progress_range,
-                                           labels.get(operation, '处理数据'), sample=not pure_decode)
+        # 兼容旧的 progress_callback / progress_range 参数，任务进度只由业务调用方上报。
         return await asyncio.to_thread(self.execute, operation, *args, **kwargs)
 
     @runtime.tracked('generate_xml')

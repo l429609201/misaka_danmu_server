@@ -167,7 +167,7 @@ async def save_danmaku_for_episode(
     outcome = db.TransactionOutcome()
     # 进度可能触发暂停、通知和独立事务，禁止持文件锁或写事务等待这些操作。
     if progress_callback:
-        await progress_callback(96, f'准备生成并写入 XML，输入 {len(comments)} 条弹幕')
+        await progress_callback(96, f'正在保存 {len(comments)} 条弹幕')
     # 补偿属于同一次变更，必须在释放锁之前完成。
     async with fs.danmaku_mutation():
         try:
@@ -324,7 +324,7 @@ async def save_danmaku_for_episode(
     if counts is not None:
         counts.added_count += max(0, new_comment_count - old_comment_count)
     if progress_callback:
-        await progress_callback(99, f'已提交 XML 和分集记录，共 {new_comment_count} 条弹幕')
+        await progress_callback(99, f'已保存 {new_comment_count} 条弹幕')
     return new_comment_count
 
 

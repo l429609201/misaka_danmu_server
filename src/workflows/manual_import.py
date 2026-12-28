@@ -40,7 +40,6 @@ async def execute_manual_import(
         text = content.strip()
         if not text.startswith("<"):
             text = convert_text_danmaku_to_xml(text)
-        await progress_callback(20, "正在解析XML文件...")
         comments = parse_xml_content(clean_xml_string(text))
         if not comments:
             return "未从XML中解析出任何弹幕。"

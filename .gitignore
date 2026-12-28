@@ -25,6 +25,7 @@ src/scrapers/*
 .augment/rules/rule-name.md
 tests/*
 !tests/test_episode_locks.py
+!tests/test_metadata_mapping.py
 !tests/test_progress_delivery.py
 !tests/test_gamer_chunks.py
 !tests/test_control_*.py
@@ -69,8 +70,8 @@ docs/*
 web/scripts/*
 # 嵌套git仓库
 misaka-relay/
-# 原生计算组件独立维护，主仓只保留 Python 适配与回归。
-/rust/
+/rust/.github/workflows/
+/rust/target/
 !tests/test_native_acceleration.py
 !tests/test_native_runtime.py
 !tests/test_native_playback.py
