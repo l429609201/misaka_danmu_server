@@ -79,9 +79,11 @@ async def import_episodes_iteratively(
             logger.error(f"分集 '{episode.title}' 写入数据库失败: {exc}", exc_info=True)
 
     # 验证首集先提交，后续最多五集同时获取，写入仍按列表顺序逐集提交。
-    async for i, result in iter_episode_comments(
+    stream = iter_episode_comments(
         scraper, episodes, rate_limiter, progress_callback, first_episode_comments, is_fallback, fallback_type,
-    ):
+    )
+    del first_episode_comments
+    async for i, result in stream:
         episode = episodes[i]
         if isinstance(result, Exception):
             failed_count += 1
@@ -91,8 +93,10 @@ async def import_episodes_iteratively(
             else:
                 failures[episode.episodeIndex] = extract_short_error_message(result)
             logger.error("处理分集 %s 时发生错误: %s", episode.title, result)
+            del result
             continue
         await save_episode(episode, result)
+        del result
     if counts is not None:
         counts.episode_range = format_episode_ranges(successful, separator=",")
     return total_added, successful, skipped, failed_count, failures

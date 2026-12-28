@@ -1,0 +1,9 @@
+/target/
+/.venv/
+/dist/
+/resources/
+*.pyc
+__pycache__/
+*.so
+*.pyd
+*.whl

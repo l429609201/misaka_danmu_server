@@ -365,6 +365,8 @@ class TaskManager:
             try:
                 return await running_task
             finally:
+                # 暂停重排时不要通过已结束的 Task 保留异常堆栈及其中的整集数据。
+                task.running_coro_task = None
                 task.progress_closed.set()
                 task.pending_progress = None
 

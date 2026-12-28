@@ -189,6 +189,7 @@ class CacheConfig(BaseModel):
     redis_max_memory: str = "256mb"     # Redis 最大内存限制
     redis_socket_timeout: int = 30      # Redis socket 超时（秒）
     redis_socket_connect_timeout: int = 5  # Redis 连接超时（秒）
+    memory_comment_budget_mb: int = 32  # 本地弹幕播放缓存估算预算，0 表示不驻留
     memory_maxsize: int = 1024          # 内存缓存最大条目数
     memory_default_ttl: int = 600       # 内存缓存默认 TTL（秒），10分钟
 

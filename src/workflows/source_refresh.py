@@ -73,6 +73,9 @@ async def refresh_stored_source(
             logger.error("分集 %s (第%s集) 刷新失败: %s", episode_id, index, exc, exc_info=True)
             text = str(exc)
             failures.append((index, text[:50] + "..." if len(text) > 50 else text))
+        finally:
+            # 不把上一批最后一集的结果带入下一批网络等待。
+            del comments
     await progress_callback(98, "正在生成刷新报告...")
     comment_part = f"共获取 {added_total} 条弹幕" if added_total else "暂无新弹幕"
     outcome = "失败" if len(failures) == total else "完成"

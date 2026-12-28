@@ -1,0 +1,22 @@
+[package]
+name = "misaka-danmu-rust"
+version = "0.4.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "misaka_danmu_rust"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.27", features = ["abi3-py312"], optional = true }
+regex = { version = "1", optional = true }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"], optional = true }
+flate2 = { version = "1", optional = true }
+brotli = { version = "9", optional = true }
+roxmltree = { version = "0.21", optional = true }
+scraper = { version = "0.25", default-features = false, optional = true }
+prost-reflect = { version = "0.16", optional = true }
+
+[features]
+python = ["dep:pyo3", "pyo3/extension-module", "dep:regex", "dep:serde_json", "dep:flate2", "dep:brotli", "dep:roxmltree", "dep:scraper", "dep:prost-reflect"]

@@ -8,35 +8,25 @@
 """
 
 import logging
+from threading import Lock
 from typing import List, Dict, Any, Optional
 from opencc import OpenCC
 
 logger = logging.getLogger(__name__)
 
-# 全局转换器实例（避免重复创建）
-_converters = {
-    's2t': None,  # 简转繁
-    't2s': None,  # 繁转简
-}
+# 只允许项目使用的三套词典，避免来源实例重建或并发首次请求重复加载。
+_converters: dict[str, OpenCC] = {}
+_converter_lock = Lock()
 
 
-def _get_converter(mode: str) -> OpenCC:
-    """
-    获取转换器实例（懒加载 + 缓存）
-    
-    :param mode: 's2t' (简转繁) 或 't2s' (繁转简)
-    :return: OpenCC 转换器实例
-    """
-    global _converters
-    
-    if _converters[mode] is None:
-        try:
-            # 使用 OpenCC 标准配置名，避免 Python 实现自动补后缀后变成 .json.json。
-            _converters[mode] = OpenCC(mode)
-        except Exception as e:
-            logger.error(f"创建 OpenCC 转换器失败 (mode={mode}): {e}", exc_info=True)
-            raise
-    
+def get_converter(mode: str) -> OpenCC:
+    """按需加载共享繁简词典。使用方只做 convert，不切换实例配置。"""
+    if mode not in ('s2t', 't2s', 's2twp'):
+        raise ValueError('不支持的繁简转换模式')
+    if mode not in _converters:
+        with _converter_lock:
+            if mode not in _converters:
+                _converters[mode] = OpenCC(mode)
     return _converters[mode]
 
 
@@ -54,10 +44,10 @@ def convert_text(text: str, mode: int) -> str:
     try:
         if mode == 1:
             # 繁转简
-            converter = _get_converter('t2s')
+            converter = get_converter('t2s')
         elif mode == 2:
             # 简转繁
-            converter = _get_converter('s2t')
+            converter = get_converter('s2t')
         else:
             logger.warning(f"未知的转换模式: {mode}")
             return text
@@ -87,10 +77,10 @@ def convert_comments(
     try:
         if mode == 1:
             # 繁转简
-            converter = _get_converter('t2s')
+            converter = get_converter('t2s')
         elif mode == 2:
             # 简转繁
-            converter = _get_converter('s2t')
+            converter = get_converter('s2t')
         else:
             logger.warning(f"未知的转换模式: {mode}")
             return comments
@@ -163,7 +153,7 @@ def convert_title_t2s(title: str) -> str:
         return title
     
     try:
-        converter = _get_converter('t2s')
+        converter = get_converter('t2s')
         return converter.convert(title)
     except Exception as e:
         logger.debug(f"标题繁转简失败: {e}")
@@ -181,7 +171,7 @@ def convert_title_s2t(title: str) -> str:
         return title
     
     try:
-        converter = _get_converter('s2t')
+        converter = get_converter('s2t')
         return converter.convert(title)
     except Exception as e:
         logger.debug(f"标题简转繁失败: {e}")

@@ -1,6 +1,7 @@
 """分集下载编排：每批并发获取，按原顺序交付，保存仍由调用方串行完成。"""
 import asyncio
 import logging
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from time import monotonic
 from typing import Any, TypeVar
@@ -28,10 +29,10 @@ async def iter_episode_batches(
         indices = range(start, min(start + DOWNLOAD_CONCURRENCY, total))
         with share_segment_pool(), telemetry.batch_scope(start // DOWNLOAD_CONCURRENCY + 1):
             async with asyncio.TaskGroup() as group:
-                tasks = [group.create_task(one(i)) for i in indices]
-        for i, task in zip(indices, tasks, strict=True):
-            yield i, task.result()
-        del tasks
+                tasks = deque(group.create_task(one(i)) for i in indices)
+        # 消费一集就释放相应 Task，避免保存后仍持有全批结果及上一批尾集。
+        for i in indices:
+            yield i, tasks.popleft().result()
 
 
 async def iter_episode_comments(
@@ -94,6 +95,7 @@ async def iter_episode_comments(
             limited = result
         else:
             yield index + start, result
+        del result
         if limited is not None and (index + 1 == total - start or (index + 1) % DOWNLOAD_CONCURRENCY == 0):
             raise limited
 

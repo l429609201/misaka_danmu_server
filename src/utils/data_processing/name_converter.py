@@ -11,10 +11,7 @@ from typing import Any, Optional, Tuple
 
 from src.schemas import User
 from src.utils.parsing.filename_parser import is_chinese_title
-try:
-    from opencc import OpenCC
-except ImportError:
-    OpenCC = None
+from src.utils.misc.converter import get_converter
 
 # 服务由调用方注入，避免工具模块反向导入服务而形成循环依赖。
 
@@ -54,9 +51,9 @@ async def convert_to_chinese_title(
     # 如果已经是中文标题
     if is_chinese_title(title):
         # 检查繁体转简体
-        if t2s_enabled and OpenCC:
+        if t2s_enabled:
             try:
-                converter = OpenCC('t2s')
+                converter = get_converter('t2s')
                 converted = converter.convert(title)
                 if converted != title:
                     logger.info(f"? 繁体转简体: '{title}' → '{converted}'")

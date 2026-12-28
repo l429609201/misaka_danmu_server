@@ -67,6 +67,7 @@ from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segmen
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
 from src.utils.diagnostics.telemetry import download_early_stop, download_metric, download_timer
+from src.utils.misc.converter import get_converter
 from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
 from src.utils.parsing.episode_filter import COMMON_EPISODE_BLACKLIST_REGEX
 from src.utils.parsing.filename_parser import (
@@ -140,6 +141,9 @@ class BaseScraper(ABC):
     @logger.setter
     def logger(self, value: logging.Logger) -> None:
         self._logger = value
+
+    # 独立来源经基类复用同模式的只读词典。
+    get_converter = staticmethod(get_converter)
 
     def __init__(self, config_service: ConfigService, transport_manager: TransportManager):
         self.config_service = config_service

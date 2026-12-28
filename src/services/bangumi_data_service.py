@@ -8,11 +8,11 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, AsyncIterator, Dict, List, Optional
 
-from opencc import OpenCC
 from thefuzz import fuzz
 
 from src.services.service_container import get_database_service
 from src.utils import parse_search_keyword, normalize_title
+from src.utils.misc.converter import get_converter
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ def _normalize_title(s: Optional[str]) -> str:
     global _t2s_converter
     if _t2s_converter is None:
         try:
-            _t2s_converter = OpenCC("t2s")
+            _t2s_converter = get_converter("t2s")
         except Exception:
             _t2s_converter = False  # 标记不可用，后续跳过繁简转换
     text = s

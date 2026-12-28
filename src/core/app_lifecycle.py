@@ -17,7 +17,7 @@ from fastapi import FastAPI
 from src.core import settings
 from src.core.default_configs import get_default_configs
 # C4 完成：缓存层统一为 CacheService，init_cache_backend 和 CacheManager 已废弃
-from src.services.cache_service import init_cache_service, close_cache_service
+from src.services.cache_service import init_cache_service, close_cache_service, get_cache_service
 # C5/C6：配置层统一为 ConfigService，旧配置管理器命名已完全移除
 from src.services.config_service import init_config_service
 from src.services.rust_acceleration_service import RUST_ACCEL_KEY, RUST_DISABLED_KEY, get_rust_acceleration_service
@@ -168,11 +168,16 @@ async def _apply_tunnel_from_channels(app: FastAPI):
     )
 
 
-async def cleanup_task(app: FastAPI):
+async def cleanup_task(app: FastAPI) -> None:
     """定期清理过期缓存和 OAuth 状态。"""
     while True:
         try:
-            await asyncio.sleep(3600)  # 每小时清理一次
+            # 复用原有循环：内存每分钟回收，数据库和 OAuth 仍按小时清理。
+            for _ in range(60):
+                await asyncio.sleep(60)
+                cache = get_cache_service()
+                if cache is not None:
+                    cache.prune_expired_memory()
             db = get_database_service()
             async with db.transaction():
                 # Repository 使用事务上下文中的会话，不再传入已不存在的旧式 session 参数。

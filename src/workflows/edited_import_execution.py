@@ -22,12 +22,14 @@ async def execute_edited_import(
         title_recognition_manager, progress_callback, counts=counts,
     )
     # 前端已应用偏移，不再次向逐集编排传入识别词管理器。
-    total, successful, _, failed_count, failed_details = await import_episodes_iteratively(
+    download = import_episodes_iteratively(
         scraper=scraper, rate_limiter=rate_limiter,
         progress_callback=progress_callback, episodes=episodes,
         anime_id=anime_id, source_id=source_id,
         first_episode_comments=first_comments, config_service=config_service, counts=counts,
     )
+    del first_comments
+    total, successful, _, failed_count, failed_details = await download
     details = "\n".join(
         f"第{index}集: {error}" for index, error in sorted(failed_details.items())
     )

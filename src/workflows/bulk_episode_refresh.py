@@ -81,5 +81,9 @@ async def iter_bulk_refresh(
             continue
         except Exception as exc:
             logger.error('刷新分集 ID %s 时发生错误: %s', episode_id, exc, exc_info=True)
+        finally:
+            # 元组和解包后的列表都可能持有整集数据。
+            del result
+            comments = None
         await progress.report(i, 100, f'分集 ID {episode_id} 处理结束')
         yield episode_id, index, added, success

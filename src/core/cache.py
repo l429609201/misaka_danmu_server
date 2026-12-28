@@ -16,13 +16,15 @@
     DANMUAPI_CACHE__REDIS_URL=redis://localhost:6379
 """
 
-import json
-import time
-import logging
 import asyncio
-import hashlib
+import fnmatch
 import functools
+import hashlib
+import json
+import logging
+import time
 from abc import ABC, abstractmethod
+from sys import getsizeof
 from typing import Any, Optional, List, Callable, Union
 
 logger = logging.getLogger(__name__)
@@ -32,7 +34,6 @@ def _match_wildcard(pattern: str, text: str) -> bool:
     """简单通配符匹配，仅支持 * 匹配任意字符"""
     if pattern == "*":
         return True
-    import fnmatch
     return fnmatch.fnmatch(text, pattern)
 
 
@@ -108,77 +109,101 @@ class MemoryBackend(AsyncCacheBackend):
     使用 dict + 过期时间戳实现，轻量高效
     """
 
-    def __init__(self, maxsize: int = 1024, default_ttl: int = 600):
+    def __init__(self, maxsize: int = 1024, default_ttl: int = 600, *, comment_budget_mb: int = 32):
         self._store: dict[str, tuple[Any, float]] = {}  # key -> (value, expire_timestamp)
         self._maxsize = maxsize
         self._default_ttl = default_ttl
-        self._lock = asyncio.Lock()
+        # 仅限制能从本地 XML 恢复的播放缓存，不挤掉后备映射和搜索会话。
+        self._comment_budget = max(0, comment_budget_mb) * 1024 * 1024
+        self._comment_sizes: dict[str, int] = {}
+        self._comment_bytes = 0
+        self._next_sweep = 0.0
+
+    @staticmethod
+    def _estimate_comments(rows: list) -> int:
+        """均匀采样至多 32 条估算驻留大小，避免重复序列化或遍历整集。"""
+        count = min(len(rows), 32)
+        size = 0
+        for i in range(count):
+            row = rows[i * len(rows) // count]
+            size += getsizeof(row)
+            if isinstance(row, dict):
+                size += sum(getsizeof(value) for value in row.values())
+        return getsizeof(rows) + size * len(rows) // max(count, 1)
+
+    def _drop(self, key: str) -> bool:
+        self._comment_bytes -= self._comment_sizes.pop(key, 0)
+        return self._store.pop(key, None) is not None
+
+    def _sweep(self, now: float, *, force: bool = False) -> None:
+        # 缓存低于条数上限时同样清理未再次访问的过期值，不额外启动常驻任务。
+        if not force and now < self._next_sweep:
+            return
+        self._next_sweep = now + 30
+        for key in [k for k, (_, exp) in self._store.items() if 0 < exp <= now]:
+            self._drop(key)
+
+    def prune_expired(self) -> None:
+        """供已有清理循环调用，空闲时也释放过期对象。"""
+        self._sweep(time.time(), force=True)
 
     async def get(self, key: str, region: str = "default") -> Optional[Any]:
         full_key = self._make_key(region, key)
+        now = time.time()
+        self._sweep(now)
         entry = self._store.get(full_key)
         if entry is None:
             return None
         value, expire_at = entry
-        if expire_at > 0 and time.time() > expire_at:
-            del self._store[full_key]
+        if 0 < expire_at <= now:
+            self._drop(full_key)
             return None
+        if full_key in self._comment_sizes:
+            self._comment_sizes[full_key] = self._comment_sizes.pop(full_key)
         return value
 
     async def set(self, key: str, value: Any, ttl: int = 0, region: str = "default") -> None:
+        # 下列操作无 await，单事件循环内不会在容量检查与写入之间切换。
         full_key = self._make_key(region, key)
-        expire_at = (time.time() + ttl) if ttl > 0 else 0
-        async with self._lock:
-            # 超出容量时淘汰最早的条目
-            if full_key not in self._store and len(self._store) >= self._maxsize:
-                self._evict()
-            self._store[full_key] = (value, expire_at)
+        now = time.time()
+        self._sweep(now)
+        self._drop(full_key)
+        if self._maxsize <= 0:
+            return
+        size = 0
+        if region == 'default' and key.startswith('fetch_comments_') and isinstance(value, list):
+            size = self._estimate_comments(value)
+            if size > self._comment_budget:
+                return
+            while self._comment_bytes + size > self._comment_budget:
+                self._drop(next(iter(self._comment_sizes)))
+        if len(self._store) >= self._maxsize:
+            self._sweep(now, force=True)
+            if len(self._store) >= self._maxsize:
+                self._drop(next(iter(self._store)))
+        if size:
+            self._comment_sizes[full_key] = size
+            self._comment_bytes += size
+        self._store[full_key] = (value, now + ttl if ttl > 0 else 0)
 
     async def delete(self, key: str, region: str = "default") -> bool:
-        full_key = self._make_key(region, key)
-        return self._store.pop(full_key, None) is not None
+        return self._drop(self._make_key(region, key))
 
     async def exists(self, key: str, region: str = "default") -> bool:
         return await self.get(key, region) is not None
 
     async def clear(self, region: Optional[str] = None) -> int:
-        if region is None:
-            count = len(self._store)
-            self._store.clear()
-            return count
-        prefix = f"{region}:"
-        keys_to_delete = [k for k in self._store if k.startswith(prefix)]
-        for k in keys_to_delete:
-            del self._store[k]
-        return len(keys_to_delete)
+        prefix = f"{region}:" if region is not None else ''
+        keys = [k for k in self._store if k.startswith(prefix)]
+        for k in keys:
+            self._drop(k)
+        return len(keys)
 
     async def keys(self, pattern: str = "*", region: str = "default") -> List[str]:
+        self._sweep(time.time(), force=True)
         prefix = f"{region}:"
-        now = time.time()
-        result = []
-        for full_key, (_, expire_at) in list(self._store.items()):
-            if not full_key.startswith(prefix):
-                continue
-            if 0 < expire_at <= now:
-                continue
-            raw_key = full_key[len(prefix):]
-            if _match_wildcard(pattern, raw_key):
-                result.append(raw_key)
-        return result
-
-    def _evict(self):
-        """淘汰过期条目，如果没有过期的则淘汰最早插入的"""
-        now = time.time()
-        # 先清理过期的
-        expired = [k for k, (_, exp) in self._store.items() if 0 < exp <= now]
-        if expired:
-            for k in expired:
-                del self._store[k]
-            return
-        # 没有过期的，删最早的一个（FIFO）
-        if self._store:
-            oldest_key = next(iter(self._store))
-            del self._store[oldest_key]
+        return [k[len(prefix):] for k in self._store if k.startswith(prefix)
+                and _match_wildcard(pattern, k[len(prefix):])]
 
 
 # ==================== Redis 后端 ====================

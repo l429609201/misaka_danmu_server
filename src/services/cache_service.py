@@ -300,6 +300,11 @@ class CacheService:
             await self.set(key, value, ttl=ttl, region=region)
             return value
 
+    def prune_expired_memory(self) -> None:
+        """只清理进程内过期缓存，不访问远端后端。"""
+        if self._memory is not None:
+            self._memory.prune_expired()
+
     async def close(self) -> None:
         """关闭底层驱动连接（主要针对 Redis）。"""
         for driver in (self._memory, self._redis, self._database):
@@ -323,6 +328,7 @@ def _build_service(backend_type: str, session_factory, cache_config) -> CacheSer
     if backend_type == "memory":
         memory = MemoryBackend(
             maxsize=cache_config.memory_maxsize,
+            comment_budget_mb=getattr(cache_config, "memory_comment_budget_mb", 32),
             default_ttl=cache_config.memory_default_ttl,
         )
         logger.info(f"缓存服务: Memory (maxsize={cache_config.memory_maxsize})")
@@ -351,6 +357,7 @@ def _build_service(backend_type: str, session_factory, cache_config) -> CacheSer
             raise ValueError("Hybrid 缓存后端需要 session_factory")
         memory = MemoryBackend(
             maxsize=cache_config.memory_maxsize,
+            comment_budget_mb=getattr(cache_config, "memory_comment_budget_mb", 32),
             default_ttl=cache_config.memory_default_ttl,
         )
         database = DatabaseBackend(session_factory)

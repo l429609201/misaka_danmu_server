@@ -198,7 +198,7 @@ async def generic_import_task(
     # 处理所有分集（包括第一集）
     try:
         async with profiler.step("批量下载并写入弹幕"):
-            total_comments_added, successful_episodes_indices, skipped_episodes_indices, failed_episodes_count, failed_episodes_details = await import_episodes_iteratively(
+            download = import_episodes_iteratively(
                 scraper=scraper,
                 rate_limiter=rate_limiter,
                 progress_callback=progress_callback,
@@ -214,6 +214,10 @@ async def generic_import_task(
                 anime_title=title_to_use,  # 传递番剧标题（用于 partial_offset 规则匹配）
                 only_missing=only_missing_source_id is not None, counts=counts,
             )
+            # 首集交给下载流程后，外层任务不再保留整集弹幕直到全季结束。
+            del first_comments
+            (total_comments_added, successful_episodes_indices, skipped_episodes_indices,
+             failed_episodes_count, failed_episodes_details) = await download
     except RateLimitExceededError as e:
         # 单源配额已满，转为任务暂停，释放 worker 给其他源
         logger.warning(f"下载分集时触发单源流控，暂停任务等待重试: {e}")
