@@ -43,6 +43,7 @@ from src.schemas.performance import FLOW_FALLBACK_MATCH
 # 从零依赖异常模块导入，避免旧任务管理器路径及额外依赖链。
 from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
 from src.utils.diagnostics import telemetry
+from src.utils.danmaku.progress import progress_range
 from src.services.danmaku_service import DanmakuService
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.comments.output_flow import apply_output_config
@@ -429,7 +430,7 @@ async def _submit_download_task(
 
             # 下载前原子占额，故障转移换源时也必须重新获得对应许可。
             comments = await current_scraper.get_comments(
-                actual_episode_id, progress_callback=progress_callback, pool="match"
+                actual_episode_id, progress_callback=progress_range(progress_callback, 10, 59), pool="match"
             )
 
             if not comments:
@@ -461,6 +462,7 @@ async def _submit_download_task(
             await progress_callback(80, "保存弹幕...")
             added_count = await save_danmaku_for_episode(
                 None, comments, config_service, fire_threshold=current_scraper.likes_fire_threshold,
+                progress_callback=progress_callback,
                 create_episode=DanmakuEpisodeCreate(
                     anime_id=current_real_anime_id, source_id=source_id, episode_index=current_episode_number,
                     title=current_episode_title, url=current_episode_url, provider_episode_id=current_provider_episode_id,

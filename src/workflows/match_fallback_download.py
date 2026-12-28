@@ -7,6 +7,7 @@ from src.core import get_now
 from src.schemas.import_schemas import DanmakuEpisodeCreate
 from src.services.service_container import get_database_service
 from src.utils import parse_search_keyword
+from src.utils.danmaku.progress import progress_range
 from src.utils.diagnostics.task_exceptions import TaskFailed
 from src.utils.fallback.cache import (
     write_episode_comment_cache, write_series_fallback_cache, write_match_season_cache,
@@ -38,7 +39,7 @@ async def execute_match_fallback_download(
                 actual_id = scraper.format_episode_id_for_comments(parsed_id)
         except Exception as exc:
             logger.warning("URL 解析失败，尝试直接使用: %s", exc)
-    comments = await scraper.get_comments(actual_id, progress_callback=progress_callback, pool="match")
+    comments = await scraper.get_comments(actual_id, progress_callback=progress_range(progress_callback, 10, 59), pool="match")
     if not comments:
         # 恢复任务与实时任务一致；空响应未发生下载或入库，不能发成功通知。
         raise TaskFailed("未获取到弹幕，源站可能暂时不可用")
@@ -56,6 +57,7 @@ async def execute_match_fallback_download(
     # 新建分集与文件保存原子协调，不再直接操作任务 session 或旧保存服务。
     added = await save_danmaku_for_episode(
         None, comments, config_service, fire_threshold=scraper.likes_fire_threshold, force=True,
+        progress_callback=progress_callback,
         create_episode=DanmakuEpisodeCreate(
             anime_id=anime_id, source_id=source_id,
             episode_index=parameters["episode_number"], title=parameters["episode_title"],

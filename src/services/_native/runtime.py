@@ -7,6 +7,7 @@ from threading import Lock
 from time import perf_counter_ns
 from typing import Any, Callable
 
+from src.utils.danmaku.progress import current_work
 from src.utils.diagnostics import telemetry
 
 try:
@@ -24,7 +25,8 @@ else:
     _error = ''
 
 _enabled = False
-_operations = ('generate_xml', 'parse_xml', 'normalize_batch', 'sample_indices',
+_payload_ops = ('extract_json', 'extract_xml', 'extract_html', 'extract_embedded_json', 'extract_protobuf', 'convert_danmaku')
+_operations = _payload_ops + ('generate_xml', 'parse_xml', 'normalize_batch', 'sample_indices',
                'format_output', 'repeat_indices', 'filter_literals', 'candidate_masks',
                'merge_order', 'adjust_times', 'playback_pipeline', 'filter_regex',
                'normalize_search_titles', 'fallback_match_scores', 'episode_mappings',
@@ -97,7 +99,7 @@ def tracked(name: str) -> Callable:
     def decorate(fn: Callable) -> Callable:
         @wraps(fn)
         def wrapper(*args: Any, **kwargs: Any) -> Any:
-            provider = kwargs.get('source') if name in ('parse_danmaku_xml', 'decompress', 'decode_json') else None
+            provider = kwargs.get('source') if name in _payload_ops + ('parse_danmaku_xml', 'decompress', 'decode_json') else None
             call = _Call(name, perf_counter_ns(), provider=provider)
             token = _current.set(call)
             try:
@@ -151,6 +153,21 @@ def resolve(name: str, size: int | None = None, *, implementation: Callable | No
         def measured(*args: Any, **kwargs: Any) -> Any:
             call.entered = perf_counter_ns()
             try:
+                # 旧扩展没有计数器时保持原始签名，绝不因进度改变计算路径。
+                work = current_work()
+                if work and implementation is None:
+                    legacy = name in ('parse_danmaku_xml', 'generate_xml', 'normalize_batch', 'merge_order',
+                                      'filter_regex', 'filter_literals')
+                    extended = name in _payload_ops + ('decompress', 'decode_json')
+                    if legacy or (extended and getattr(_extension, 'PAYLOAD_PROGRESS', False)):
+                        factory = getattr(_extension, 'ProgressCounter', None)
+                        if factory:
+                            counter = factory()
+                            if name == 'decode_json':
+                                work.stage('扫描 JSON 输入', 0, 20)
+                            unit = '字节' if name in ('parse_danmaku_xml', 'decompress', 'decode_json') else '条'
+                            work.watch(counter, unit)
+                            kwargs['counter'] = counter
                 result = func(*args, **kwargs)
                 call.reason = 'hit' if result is not None else 'unsupported'
                 return result

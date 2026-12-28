@@ -260,6 +260,7 @@ async def predownload_next_episode_flow(
                     # 建集与保存交由统一 Workflow 持锁提交，不再调用已移除的仓储保存方法。
                     added_count = await save_danmaku_for_episode(
                         None, comments, config_service,
+                        progress_callback=progress_callback,
                         create_episode=DanmakuEpisodeCreate(
                             anime_id=anime_id, source_id=source_id,
                             episode_index=next_episode_index, title=episode_title,

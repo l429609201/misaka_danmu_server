@@ -7,6 +7,7 @@ from typing import Any
 from src.rate_limiter import RateLimitExceededError
 from src.schemas.import_schemas import ImportCounts
 from src.services.service_container import get_database_service
+from src.utils.danmaku.progress import BatchProgress, progress_range
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import iter_episode_batches
 
@@ -21,8 +22,7 @@ async def iter_bulk_refresh(
     db = get_database_service()
     limited: set[str] = set()
     total = len(episode_ids)
-    progress = 5
-    lock = asyncio.Lock()
+    progress = BatchProgress(progress_callback, total, 5, 95)
 
     async def fetch(i: int) -> tuple[int, list | None]:
         episode_id = episode_ids[i]
@@ -33,33 +33,35 @@ async def iter_bulk_refresh(
             return index, None
         provider = info['providerName']
         scraper = manager.get_scraper(provider)
+        download = progress_range(progress.item(i, f'{provider} 第 {index} 集'), 0, 89)
+        await download(0, '准备下载')
         while provider not in limited:
             try:
                 await rate_limiter.check(provider)
-                comments = await scraper.get_comments(info['providerEpisodeId'], pool='global')
+                comments = await scraper.get_comments(info['providerEpisodeId'], pool='global', progress_callback=download)
+                await download(100, '下载结束，等待处理')
                 return index, comments or []
             except RateLimitExceededError as exc:
                 if '全局速率限制' not in str(exc) and '__global__' not in str(exc):
                     limited.add(provider)
                     break
-                async with lock:
-                    await progress_callback(progress, f'全局流控等待中，{exc.retry_after_seconds:.0f} 秒后继续')
+                await download(0, f'全局流控等待中，{exc.retry_after_seconds:.0f} 秒后继续')
                 await asyncio.sleep(exc.retry_after_seconds + 1)
         return index, None
 
     async for i, result in iter_episode_batches(total, fetch):
         episode_id = episode_ids[i]
-        progress = 5 + (i + 1) * 90 // total
-        await progress_callback(progress, f'正在处理分集 {i + 1}/{total} (ID: {episode_id})...')
         index, added, success = episode_id, 0, False
         try:
             if isinstance(result, Exception):
                 raise result
             index, comments = result
             if comments:
+                await progress.report(i, 90, f'正在保存第 {index} 集弹幕')
                 counts.comment_count += len(comments)
                 added = await save_danmaku_for_episode(
                     episode_id, comments, config_service, force=True, update_fetch_time_on_skip=True, counts=counts,
+                    progress_callback=progress.item(i, f'第 {index} 集'),
                 )
                 success = True
             elif comments is not None:
@@ -68,4 +70,5 @@ async def iter_bulk_refresh(
                     await db.episode.update_fetch_time(episode_id)
         except Exception as exc:
             logger.error('刷新分集 ID %s 时发生错误: %s', episode_id, exc, exc_info=True)
+        await progress.report(i, 100, f'分集 ID {episode_id} 处理结束')
         yield episode_id, index, added, success

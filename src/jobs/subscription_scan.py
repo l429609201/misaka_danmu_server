@@ -14,6 +14,7 @@ import logging
 from typing import Any, Callable, Dict, List, Optional
 
 from src.utils.diagnostics.task_exceptions import TaskFailed, TaskSuccess
+from src.utils.danmaku.progress import progress_range
 from src.services.service_container import get_database_service
 from src.services.subscription_manager import SubscriptionManager
 from src.services.performance_service import profile_flow
@@ -124,7 +125,7 @@ class SubscriptionScanJob(BaseJob):
                 errors.append(f"订阅源不可用: {provider}")
                 continue
 
-            for cand in waiting:
+            for position, cand in enumerate(waiting):
                 external_id = cand["externalId"]
                 # 构建 item dict（展开 extraData，含 aid/cid/episodeIndex/parentTitle 等建库字段）
                 item = {
@@ -134,8 +135,13 @@ class SubscriptionScanJob(BaseJob):
                     **(cand.get("extraData") or {}),
                 }
                 try:
+                    # 目标内再按候选项分配进度，预留最后的状态写入阶段。
+                    span = 45 / len(targets)
+                    start = 50 + span * (target_idx + position / len(waiting))
                     await import_subscription_item(
-                        scraper, item, self.config_service, self.title_recognition_manager
+                        scraper, item, self.config_service, self.title_recognition_manager,
+                        progress_callback=progress_range(progress_callback, start, start + span / len(waiting),
+                                                         f'[{position + 1}/{len(waiting)}] '),
                     )
                     imported += 1
                 except Exception as e:
@@ -143,7 +149,7 @@ class SubscriptionScanJob(BaseJob):
                     errors.append(f"{provider}:{external_id}: {e}")
 
             await progress_callback(
-                50 + int((target_idx + 1) / len(targets) * 50),
+                50 + int((target_idx + 1) / len(targets) * 45),
                 f"已处理 {target_idx+1}/{len(targets)} 个目标，导入 {imported}/{total_candidates}"
             )
 
@@ -248,12 +254,16 @@ async def scan_and_import_target_task(
         build_item = {"provider": item.get("provider", provider), "externalId": item["externalId"],
                       **(item.get("extraData") or {})}
         try:
-            await import_subscription_item(scraper, build_item, config_service, title_recognition_manager)
+            await import_subscription_item(
+                scraper, build_item, config_service, title_recognition_manager,
+                progress_callback=progress_range(progress_callback, 10 + i * 85 / total,
+                                                 10 + (i + 1) * 85 / total, f'[{i + 1}/{total}] '),
+            )
             imported += 1
         except Exception as e:
             logger.error(f"导入候选项 {build_item.get('externalId')} 失败: {e}", exc_info=True)
             failed.append(str(e))
-        await progress_callback(10 + int((i + 1) / total * 85), f"已导入 {i+1}/{total}")
+        await progress_callback(10 + (i + 1) * 85 // total, f"已处理 {i+1}/{total}，成功导入 {imported} 项")
 
     async with db.transaction():
         await db.external_calendar.update_subscription_status(

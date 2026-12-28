@@ -60,6 +60,7 @@ from src.services.cache_service import get_cache_service
 from src.services.config_service import ConfigService
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.p_fields import normalize_p_attr
+from src.utils.danmaku.progress import download_progress, parser_progress, run_with_progress
 from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
@@ -407,20 +408,41 @@ class BaseScraper(ABC):
     # 每个子类都必须覆盖这个类属性
     provider_name: str
 
+    supports_payload_progress = True
+
     async def parse_payload(self, data: bytes | str, *, format: str, operation: str = 'decode',
                             compression: str | None = None, schema: dict | None = None,
-                            options: dict | None = None) -> Any:
+                            options: dict | None = None, progress_callback: Callable | None = None,
+                            progress_range: tuple[int, int] = (0, 100)) -> Any:
         """按格式和操作解析源响应；整条处理链只切换一次工作线程。"""
         # 独立实例（例如离线测试）未经过管理器时也使用相同服务。
         parser = getattr(self, '_payload_parser', None) or get_rust_acceleration_service().parse_payload
-        return await asyncio.to_thread(parser, data, source=self.provider_name, format=format,
-                                       operation=operation, compression=compression, schema=schema, options=options)
+        kwargs = dict(source=self.provider_name, format=format, operation=operation,
+                      compression=compression, schema=schema, options=options)
+        callback = progress_callback or parser_progress()
+        if callback is None:
+            return await asyncio.to_thread(parser, data, **kwargs)
+        label = f'解压 {compression} 数据' if compression else f'解析 {format.upper()} 数据'
+        return await run_with_progress(lambda work: parser(data, **kwargs, on_records=work),
+                                       callback, *progress_range, label,
+                                       sample=bool(compression or operation != 'decode' or (schema or {}).get('path')))
 
-    async def parse_json_response(self, response: httpx.Response) -> Any:
-        """仅接管标准 HTTPX 字节响应，不覆写其他客户端自定义的解码行为。"""
+    async def parse_json_response(self, response: httpx.Response, *, progress_callback: Callable | None = None,
+                                  progress_range: tuple[int, int] = (0, 100)) -> Any:
+        """保留自定义客户端解码行为；普通响应走统一解析通道。"""
         if type(response) is not httpx.Response:
-            return response.json()
-        return await self.parse_payload(response.content, format='json')
+            callback = progress_callback or parser_progress()
+            start, end = progress_range
+            if callback:
+                if not 0 <= start < end <= 100:
+                    raise ValueError('进度区间无效')
+                await callback(start, '解析 JSON 数据')
+            result = response.json()
+            if callback:
+                await callback(end, 'JSON 解析结束')
+            return result
+        return await self.parse_payload(response.content, format='json', progress_callback=progress_callback,
+                                        progress_range=progress_range)
 
     # (可选) 子类可覆盖此属性，设置在UI上显示的友好名称。
     # 如果未设置，前端将 fallback 到 provider_name。
@@ -682,11 +704,16 @@ class BaseScraper(ABC):
         *, pool: str = "global",
     ) -> Optional[List[dict]]:
         """统一业务下载入口，委托流控核心占额后执行源内下载。"""
-        # 基类只负责转发，避免与流控核心重复占额或递归调用。
-        return await get_rate_limiter().download_comments(
-            self.provider_name, episode_id, progress_callback=progress_callback,
-            pool=pool,
-        )
+        # 在分集边界绑定回调；许可和配额仍由流控核心独占处理。
+        with download_progress(progress_callback) as report:
+            if report:
+                await report(0, f'{self.provider_name}：正在请求弹幕')
+            comments = await get_rate_limiter().download_comments(
+                self.provider_name, episode_id, progress_callback=report, pool=pool,
+            )
+        if progress_callback and isinstance(comments, list):
+            await progress_callback(100, f'{self.provider_name}：处理结束，共 {len(comments)} 条弹幕')
+        return comments
 
     @abstractmethod
     async def fetch_comments(self, episode_id: str, progress_callback: Optional[Callable] = None) -> Optional[List[dict]]:
@@ -854,7 +881,7 @@ class BaseScraper(ABC):
         """
         raise NotImplementedError(f"{self.provider_name} 未实现 scan_subscription_target")
 
-    async def fetch_subscription_item_comments(self, item: Dict[str, Any]) -> List[dict]:
+    async def fetch_subscription_item_comments(self, item: Dict[str, Any], progress_callback: Optional[Callable] = None) -> List[dict]:
         """对某个订阅候选项获取弹幕；默认委托给 get_comments。
 
         item 至少包含定位弹幕所需的 episodeId/cid 等字段（存于 extraData）。

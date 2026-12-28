@@ -5,12 +5,14 @@ from src.schemas import BatchManualImportItem
 from src.schemas.import_schemas import DanmakuEpisodeCreate
 from src.utils import clean_xml_string
 from src.utils.danmaku.custom_xml import convert_text_danmaku_to_xml, parse_xml_content
+from src.utils.danmaku.progress import Progress, progress_range
 from src.workflows.danmaku_import import save_danmaku_for_episode
 
 
 async def import_manual_item(
     source_id: int, anime_id: int, provider: str, item: BatchManualImportItem,
     title: str, manager: Any, rate_limiter: Any, scraper_provider: Optional[str],
+    *, progress_callback: Progress | None = None,
 ) -> Tuple[int, bool, bool]:
     """返回新增数量、是否已存在及是否无弹幕，不吞掉下载或保存异常。"""
     # 批量 URL 每条可能来自不同平台，优先使用条目平台，再兼容合集任务的统一平台。
@@ -36,13 +38,17 @@ async def import_manual_item(
             raise ValueError("无法解析ID")
         episode_id = scraper.format_episode_id_for_comments(provider_id)
         await rate_limiter.check(effective_provider)
-        comments = await scraper.get_comments(episode_id)
+        download = progress_range(progress_callback, 0, 89) if progress_callback else None
+        comments = await scraper.get_comments(episode_id, progress_callback=download)
         source_url = content
     if not comments:
         return 0, False, True
     # 查重与写入共用保存层的锁，避免预查询后的并发重复建集。
+    if progress_callback:
+        await progress_callback(90, '正在保存弹幕')
     added = await save_danmaku_for_episode(
         None, comments, fire_threshold=10, force=True,
+        progress_callback=progress_callback,
         create_episode=DanmakuEpisodeCreate(
             anime_id=anime_id, source_id=source_id, episode_index=item.episodeIndex,
             title=title, url=source_url, provider_episode_id=episode_id,

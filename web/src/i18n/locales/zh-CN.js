@@ -251,6 +251,8 @@ export default {
     },
     operations: {
       decompress: '数据解压', decode_json: 'JSON 解码', parse_danmaku_xml: '来源弹幕 XML 解析',
+      extract_json: 'JSON 字段提取', extract_xml: 'XML 字段提取', extract_html: 'HTML 字段提取',
+      extract_embedded_json: '内嵌 JSON 提取', extract_protobuf: 'Protobuf 字段提取', convert_danmaku: '弹幕批量转换',
       normalize_search_titles: '搜索标题归一化', candidate_masks: '候选标题预筛选',
       fallback_match_scores: '后备匹配评分', episode_mappings: '分集映射',
       parse_filename: '文件名解析', extract_season_episode_batch: '批量提取季号与集号',

@@ -18,13 +18,15 @@ from src.services.service_container import (
     get_rate_limiter,
 )
 from src.services.config_service import get_config_service
+from src.utils.danmaku.progress import Progress
 from src.workflows.comments.output_flow import apply_output_config
 from src.workflows.dandan.helpers import get_db_cache, set_db_cache
 
 logger = logging.getLogger(__name__)
 
 
-async def get_external_comments_from_url(url: str, token: str, chConvert: int = 0) -> CommentsResponse:
+async def get_external_comments_from_url(url: str, token: str, chConvert: int = 0, *,
+                                         progress_callback: Progress | None = None) -> CommentsResponse:
     """
     从外部URL获取弹幕
 
@@ -60,7 +62,8 @@ async def get_external_comments_from_url(url: str, token: str, chConvert: int = 
 
                 episode_id_for_comments = scraper.format_episode_id_for_comments(provider_episode_id)
                 # 外部 URL 同样消耗普通池额度，不提供旁路下载。
-                comments_data = await scraper.get_comments(episode_id_for_comments)
+                # 普通播放请求不创建后台任务；有任务上下文时透传下载回调。
+                comments_data = await scraper.get_comments(episode_id_for_comments, progress_callback=progress_callback)
 
                 # 修正：使用 scraper.provider_name 修复未定义的 'provider' 变量
                 if not comments_data:

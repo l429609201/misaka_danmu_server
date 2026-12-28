@@ -6,6 +6,7 @@ from time import monotonic
 from typing import Any, TypeVar
 
 from src.rate_limiter import RateLimiter, RateLimitExceededError
+from src.utils.danmaku.progress import BatchProgress
 from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, share_segment_pool
 from src.utils.diagnostics import telemetry
 
@@ -41,18 +42,7 @@ async def iter_episode_comments(
     """返回原始位置而非集号，避免同集号不同记录错配。"""
     total = len(episodes)
     logger.info('下载 %d 个分集，分集和独立分段并发上限均为 %d', total, DOWNLOAD_CONCURRENCY)
-    fractions = [0.] * total
-    lock = asyncio.Lock()
-    done = 0.
-
-    async def report(i: int, percent: float, description: str) -> None:
-        nonlocal done
-        # 进度回调可能写同一个任务会话，必须串行；重试和乱序完成不能回退进度。
-        async with lock:
-            value = max(fractions[i], min(100., percent))
-            done += value - fractions[i]
-            fractions[i] = value
-            await progress_callback(30 + int(done * 0.6 / total), f'[{i + 1}/{total}] {description}')
+    report = BatchProgress(progress_callback, total, 30, 90).report
 
     async def fetch(i: int) -> list | None:
         episode = episodes[i]

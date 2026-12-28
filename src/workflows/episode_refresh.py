@@ -54,13 +54,10 @@ async def refresh_one_episode(
         episodeId=provider_episode_id, url="",
     )
 
-    async def download_progress(percent: int, description: str) -> None:
-        """将下载阶段进度映射到刷新进度区间。"""
-        await progress_callback(30 + percent * 0.65, description)
-
+    # 并发下载工具已经映射到 30–90%，不再进行第二次缩放。
     async with profiler.step("下载弹幕"):
         results = await download_episode_comments_concurrent(
-            scraper, [episode], rate_limiter, download_progress,
+            scraper, [episode], rate_limiter, progress_callback,
         )
     comments = results[0][1] if results else None
     if not comments:
@@ -69,6 +66,7 @@ async def refresh_one_episode(
     async with profiler.step("写入XML文件"):
         added = await save_danmaku_for_episode(
             episode_id, comments, config_service,
+            progress_callback=progress_callback,
             force=True, update_fetch_time_on_skip=True,
         )
     return f"刷新完成，写入 {added} 条弹幕。" if added > 0 else "刷新完成，该分集暂无新弹幕。"

@@ -1,8 +1,10 @@
 """订阅扫描产生的候选项导入流程。"""
 
+from inspect import signature
 from typing import Any, Dict
 
 from src.services.service_container import get_database_service
+from src.utils.danmaku.progress import Progress, progress_range
 from src.workflows.danmaku_import import save_danmaku_for_episode
 
 
@@ -36,6 +38,7 @@ async def persist_subscription_scan_result(
 async def import_subscription_item(
     scraper: Any, item: Dict[str, Any],
     config_service: Any, title_recognition_manager: Any = None,
+    *, progress_callback: Progress | None = None,
 ) -> None:
     """先拉取弹幕，再短事务建库，最后交由弹幕持久化流程写入文件。"""
     title = item.get("parentTitle") or item.get("animeTitle") or "未知订阅作品"
@@ -44,9 +47,18 @@ async def import_subscription_item(
     episode_index = int(item.get("episodeIndex") or 1)
     provider = item.get("provider")
     parent_id = item.get("parentExternalId") or item.get("externalId")
-    comments = await scraper.fetch_subscription_item_comments(item)
+    fetch = scraper.fetch_subscription_item_comments
+    # 独立来源可以滞后升级；不能捕获下载中的 TypeError 再发一次请求。
+    if progress_callback:
+        await progress_callback(0, f'正在下载 {title} 第 {episode_index} 集')
+    if progress_callback and 'progress_callback' in signature(fetch).parameters:
+        comments = await fetch(item, progress_callback=progress_range(progress_callback, 0, 85))
+    else:
+        comments = await fetch(item)
     if not comments:
         raise ValueError("未获取到弹幕")
+    if progress_callback:
+        await progress_callback(90, f'正在保存 {title} 第 {episode_index} 集')
     clean_media_id = parent_id.replace("collection:", "").replace("video:", "") if parent_id else parent_id
     episode_id = (item.get("externalId") or "").replace("video:", "").replace("collection:", "")
     db = get_database_service()
@@ -69,4 +81,4 @@ async def import_subscription_item(
             anime_id, source_id, episode_index,
             item.get("animeTitle") or f"第{episode_index}集", None, episode_id,
         )
-    await save_danmaku_for_episode(episode_db_id, comments, config_service)
+    await save_danmaku_for_episode(episode_db_id, comments, config_service, progress_callback=progress_callback)

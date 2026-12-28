@@ -19,6 +19,7 @@ from src.services.config_service import get_config_service
 from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
 from src.services.service_container import get_database_service
 from src.services.cache_service import get_cache_service
+from src.utils.danmaku.progress import Progress
 from src.utils.diagnostics import telemetry
 from src.utils.misc.common import handle_danmaku_likes
 from src.services.rust_acceleration_service import get_rust_acceleration_service
@@ -124,6 +125,7 @@ async def save_danmaku_for_episode(
     update_fetch_time_on_skip: bool = False,
     create_episode: Optional[DanmakuEpisodeCreate] = None,
     import_if_increased: bool = False,
+    progress_callback: Progress | None = None,
 ) -> int:
     """持锁建集并保存，返回写入总数；建集信息与已有分集 ID 必须二选一。
 
@@ -152,6 +154,9 @@ async def save_danmaku_for_episode(
     fs = get_file_storage_service()
     backups: Dict[Path, Optional[str]] = {}
     outcome = db.TransactionOutcome()
+    # 进度可能触发暂停、通知和独立事务，禁止持文件锁或写事务等待这些操作。
+    if progress_callback:
+        await progress_callback(96, f'准备生成并写入 XML，输入 {len(comments)} 条弹幕')
     # 补偿属于同一次变更，必须在释放锁之前完成。
     async with fs.danmaku_mutation():
         try:
@@ -295,6 +300,8 @@ async def save_danmaku_for_episode(
     # 事务提交后才计入新增，覆盖写入时不能把旧弹幕重复计数。
     if counts is not None:
         counts.added_count += max(0, new_comment_count - old_comment_count)
+    if progress_callback:
+        await progress_callback(99, f'已提交 XML 和分集记录，共 {new_comment_count} 条弹幕')
     return new_comment_count
 
 

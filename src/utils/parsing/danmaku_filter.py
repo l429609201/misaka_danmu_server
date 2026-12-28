@@ -7,6 +7,8 @@ import logging
 import re
 from typing import List, Dict, Any
 
+from src.utils.danmaku.progress import counted
+
 logger = logging.getLogger(__name__)
 
 
@@ -84,7 +86,7 @@ def apply_blacklist_filter(comments_data: List[Dict[str, Any]], patterns_text: s
     filtered_comments = []
     blocked_count = 0
 
-    for comment in comments_data:
+    for comment in counted(comments_data):
         message = comment.get('m', '')
         is_blocked = False
 

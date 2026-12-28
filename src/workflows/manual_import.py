@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 from src.schemas.import_schemas import DanmakuEpisodeCreate
 from src.utils import clean_xml_string
 from src.utils.danmaku.custom_xml import convert_text_danmaku_to_xml, parse_xml_content
+from src.utils.danmaku.progress import progress_range
 from src.workflows.danmaku_import import save_danmaku_for_episode
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ async def execute_manual_import(
                 logger.debug("URL 标题获取失败，使用分集默认标题", exc_info=True)
         final_title = final_title or f"第 {episode_index} 集"
         await rate_limiter.check(effective_provider)
-        comments = await scraper.get_comments(episode_id, progress_callback=progress_callback)
+        comments = await scraper.get_comments(episode_id, progress_callback=progress_range(progress_callback, 20, 89))
         if not comments:
             return "未找到任何弹幕。"
         source_url = content
@@ -61,6 +62,7 @@ async def execute_manual_import(
     # 网络和解析结束后才进入保存事务，不借用任务会话。
     added = await save_danmaku_for_episode(
         None, comments, config_service, fire_threshold=10, force=True,
+        progress_callback=progress_callback,
         create_episode=DanmakuEpisodeCreate(
             anime_id=anime_id, source_id=source_id, episode_index=episode_index,
             title=final_title, url=source_url, provider_episode_id=episode_id,

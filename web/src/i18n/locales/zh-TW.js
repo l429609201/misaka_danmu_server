@@ -251,6 +251,8 @@ export default {
     },
     operations: {
       decompress: '資料解壓縮', decode_json: 'JSON 解碼', parse_danmaku_xml: '來源彈幕 XML 解析',
+      extract_json: 'JSON 欄位擷取', extract_xml: 'XML 欄位擷取', extract_html: 'HTML 欄位擷取',
+      extract_embedded_json: '內嵌 JSON 擷取', extract_protobuf: 'Protobuf 欄位擷取', convert_danmaku: '彈幕批次轉換',
       normalize_search_titles: '搜尋標題正規化', candidate_masks: '候選標題預先篩選',
       fallback_match_scores: '備用比對評分', episode_mappings: '分集對應',
       parse_filename: '檔名解析', extract_season_episode_batch: '批次擷取季號與集號',

@@ -38,6 +38,9 @@ tests/*
 !tests/test_native_fusion_opt.py
 !tests/test_native_boundaries.py
 !tests/test_native_payload.py
+!tests/test_download_progress.py
+!tests/test_progress_sources.py
+!tests/test_payload_progress.py
 !tests/test_segments_*.py
 !tests/test_episode_concurrency.py
 !tests/test_download_notifications.py

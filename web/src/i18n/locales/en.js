@@ -251,6 +251,8 @@ export default {
     },
     operations: {
       decompress: 'Data decompression', decode_json: 'JSON decoding', parse_danmaku_xml: 'Provider danmaku XML parsing',
+      extract_json: 'JSON field extraction', extract_xml: 'XML field extraction', extract_html: 'HTML field extraction',
+      extract_embedded_json: 'Embedded JSON extraction', extract_protobuf: 'Protobuf field extraction', convert_danmaku: 'Batch danmaku conversion',
       normalize_search_titles: 'Search title normalization', candidate_masks: 'Candidate title screening',
       fallback_match_scores: 'Fallback match scoring', episode_mappings: 'Episode mapping',
       parse_filename: 'Filename parsing', extract_season_episode_batch: 'Batch season and episode extraction',

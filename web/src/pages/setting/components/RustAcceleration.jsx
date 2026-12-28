@@ -9,7 +9,8 @@ const { Text } = Typography
 
 // 仅用于分类和排序，实际展示项由后端能力及统计决定。
 const operationGroups = {
-  payload: ['decompress', 'decode_json', 'parse_danmaku_xml'],
+  payload: ['decompress', 'decode_json', 'parse_danmaku_xml', 'extract_json', 'extract_xml', 'extract_html',
+    'extract_embedded_json', 'extract_protobuf', 'convert_danmaku'],
   search: ['normalize_search_titles', 'candidate_masks', 'fallback_match_scores', 'episode_mappings'],
   filenames: ['parse_filename', 'extract_season_episode_batch'],
   data: ['parse_xml', 'generate_xml', 'normalize_batch', 'density'],

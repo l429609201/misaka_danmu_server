@@ -4,7 +4,9 @@ import json
 import logging
 from typing import Any, Callable
 
-from src.services._native import danmaku, filenames, fusion, mapping, matching, payload, playback, runtime
+from src.services._native import danmaku, filenames, fusion, mapping, matching, playback, runtime
+from src.services.payload_parser_service import parse_payload
+from src.utils.danmaku.progress import Progress, counted, run_with_progress
 from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
 from src.utils.danmaku.timing import scale_timestamp
 from src.utils.danmaku.xml_generator import generate_xml_from_comments
@@ -30,7 +32,7 @@ class RustAccelerationService:
     fallback_match_scores = staticmethod(runtime.tracked('fallback_match_scores')(matching.fallback_match_scores))
     episode_mappings = staticmethod(runtime.tracked('episode_mappings')(mapping.episode_mappings))
     extract_season_episode_batch = staticmethod(runtime.tracked('extract_season_episode_batch')(filenames.extract_season_episode_batch))
-    parse_payload = staticmethod(payload.parse_payload)
+    parse_payload = staticmethod(parse_payload)
     parse_filename = staticmethod(runtime.tracked('parse_filename')(filenames.parse_filename))
 
     def __init__(self) -> None:
@@ -67,8 +69,20 @@ class RustAccelerationService:
             kwargs['operation'] = kwargs.pop('payload_operation')
         return self._operations[operation](*args, **kwargs)
 
-    async def execute_async(self, operation: str, *args: Any, **kwargs: Any) -> Any:
+    async def execute_async(self, operation: str, *args: Any, progress_callback: Progress | None = None,
+                            progress_range: tuple[int, int] = (0, 100), **kwargs: Any) -> Any:
         """将整批转换和计算移出事件循环。"""
+        if progress_callback is not None:
+            labels = {'danmaku.generate_xml': '生成弹幕 XML', 'danmaku.merge': '去重与排序',
+                      'danmaku.filter': '过滤弹幕', 'danmaku.normalize_batch': '标准化弹幕'}
+            def compute(work: Any) -> Any:
+                if operation == 'source.parse_payload':
+                    kwargs.setdefault('on_records', work)
+                return self.execute(operation, *args, **kwargs)
+            pure_decode = (operation == 'source.parse_payload' and kwargs.get('payload_operation', 'decode') == 'decode'
+                           and not kwargs.get('compression') and not (kwargs.get('schema') or {}).get('path'))
+            return await run_with_progress(compute, progress_callback, *progress_range,
+                                           labels.get(operation, '处理数据'), sample=not pure_decode)
         return await asyncio.to_thread(self.execute, operation, *args, **kwargs)
 
     @runtime.tracked('generate_xml')
@@ -91,7 +105,7 @@ class RustAccelerationService:
     def normalize_batch(self, comments: list) -> list[str]:
         """批量标准化九段弹幕属性。"""
         attrs = danmaku.normalize_batch(comments)
-        return attrs if attrs is not None else [normalize_p_attr(item.get('p', '')) for item in comments]
+        return attrs if attrs is not None else [normalize_p_attr(item.get('p', '')) for item in counted(comments)]
 
     @runtime.tracked('sample_indices')
     def sample(self, comments: list, target: int) -> list:
@@ -174,7 +188,7 @@ class RustAccelerationService:
                 return [comments[i] for i in order]
         if deduplicate:
             unique = {}
-            for c in comments:
+            for c in counted(comments):
                 unique.setdefault(f"{c['t']:.1f}_{c['m']}", c)
             comments = list(unique.values())
         return sorted(comments, key=lambda c: c['t'])

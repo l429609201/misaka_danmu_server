@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.schemas import BatchManualImportItem
 from src.rate_limiter import RateLimiter, RateLimitExceededError
 from src.services.scraper_manager import ScraperManager
+from src.utils.danmaku.progress import BatchProgress
 from src.utils.diagnostics.task_exceptions import TaskFailed, TaskPauseForRateLimit, TaskSuccess
 from src.services.task_manager import TaskStatus
 # 单集及批量条目的业务直接交给 Workflow，任务只管理执行状态。
@@ -63,41 +64,40 @@ async def batch_manual_import_task(
     failed_items = 0
     skipped_items = 0
 
+    progress = BatchProgress(progress_callback, total_items, 5, 95)
     i = 0
     while i < total_items:
         item = items[i]
-        progress = 5 + int(((i + 1) / total_items) * 90) if total_items > 0 else 95
         # 修正：使用 getattr 安全地访问可能不存在的 'title' 属性，
         # 以修复当请求体中的项目不包含 title 字段时引发的 AttributeError。
         # 这提供了向后兼容性，并使 title 字段成为可选。
         item_desc = getattr(item, 'title', None) or f"第 {item.episodeIndex} 集"
-        await progress_callback(progress, f"正在处理: {item_desc} ({i+1}/{total_items})")
+        await progress.report(i, 0, f'正在处理: {item_desc}')
 
         try:
             # 单条业务返回统计值，任务只负责批次进度和重试。
             added_count, skipped, empty = await import_manual_item(
                 sourceId, animeId, providerName, item, item_desc,
-                manager, rate_limiter, scraperProvider,
+                manager, rate_limiter, scraperProvider, progress_callback=progress.item(i, item_desc),
             )
             total_added_comments += added_count
             skipped_items += int(skipped)
             failed_items += int(empty)
-            i += 1 # 成功处理，移动到下一个
         except RuntimeError as e:
             # 保存 Workflow 已完成自身回滚及补偿，不操作任务管理器传入的会话。
             logger.error(f"运行时错误，跳过条目 '{item_desc}': {str(e)}")
             failed_items += 1
-            i += 1
-            continue
         except RateLimitExceededError as e:
             logger.warning(f"批量导入任务因达到速率限制而暂停: {e}")
-            await progress_callback(progress, f"速率受限，将在 {e.retry_after_seconds:.0f} 秒后自动重试...", status=TaskStatus.PAUSED)
+            await progress_callback(progress.current, f"速率受限，将在 {e.retry_after_seconds:.0f} 秒后自动重试...", status=TaskStatus.PAUSED)
             await asyncio.sleep(e.retry_after_seconds)
+            await progress_callback(progress.current, f'正在重试: {item_desc}', status=TaskStatus.RUNNING)
             continue # 不增加 i，以便重试当前条目
         except Exception as e:
             logger.error(f"处理批量导入条目 '{item_desc}' 时失败: {e}", exc_info=True)
             failed_items += 1
-            i += 1 # 处理失败，移动到下一个
+        await progress.report(i, 100, f'{item_desc} 处理结束')
+        i += 1
 
     comment_part = f"共获取 {total_added_comments} 条弹幕" if total_added_comments > 0 else "暂无弹幕数据"
     # 已存在是有效的幂等结果，不计为新增成功，也不算失败。
@@ -113,4 +113,3 @@ async def batch_manual_import_task(
     raise TaskSuccess(final_message, result={
         "success_count": success_count, "skipped_count": skipped_items, "failed_count": failed_items,
     })
-
