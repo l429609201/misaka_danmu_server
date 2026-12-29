@@ -4134,6 +4134,15 @@ export default {
     hint: '輸入標題後點擊「開始除錯」，查看匹配過程的每一步',
   },
 
+  guide: {
+    title: '快速開始', review: '查看待設定項目', configure: '前往設定', recheck: '儲存後重新檢查並繼續',
+    done: '已設定', pending: '待設定', later: '稍後再說', finish: '完成',
+    token: '建立 Token', domain: '自訂位址（選用）', sources: '載入彈幕源', fallback: '後備功能（推薦）',
+    tokenHint: '新增並啟用播放器專用的 Token。設定位址後，在此複製介面位址到播放器。請勿公開分享完整連結。',
+    domainHint: '填寫播放器可存取的服務根位址，例如 http://192.168.1.10:7768，不要附加介面路徑或 Token。留空時複製連結會使用目前存取位址。',
+    sourcesHint: '在資源倉庫點選「載入資源」，或離線上傳資源包。依提示載入後，至少啟用一個線上彈幕源。',
+    fallbackHint: '本機庫沒有結果時，後備匹配會自動搜尋並匯入彈幕；後備搜尋會回傳線上候選供手動選擇。可依需求啟用任一項，並檢查 Token 授權。僅使用本機庫可保持關閉。',
+  },
   healthOverview: {
     title: '系統健康總覽',
     tabHealth: '健康概覽',

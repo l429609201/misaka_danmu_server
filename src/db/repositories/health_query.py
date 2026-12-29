@@ -3,12 +3,12 @@
 from datetime import datetime
 from typing import Dict
 
-from sqlalchemy import func, inspect, select
+from sqlalchemy import func, inspect, or_, select
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..orm_models import (
-    Anime, AnimeSource, CacheData, MediaItem,
+    Anime, AnimeSource, ApiToken, CacheData, MediaItem,
     Episode, MediaServer, MetadataSource, NotificationChannel,
     ScheduledTask, Scraper, TaskHistory,
 )
@@ -50,6 +50,20 @@ class HealthQueryRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def get_setup_flags(self, now: datetime) -> Dict[str, bool]:
+        """只查询是否存在记录，不加载密钥，也不对大表做全量计数。"""
+        valid_token = select(1).select_from(ApiToken).where(
+            ApiToken.isEnabled.is_(True),
+            or_(ApiToken.expiresAt.is_(None), ApiToken.expiresAt >= now),
+        ).exists()
+        # 禁用或过期的令牌也代表已配置过；默认源和启动任务不作为使用痕迹。
+        existing = or_(*(
+            select(1).select_from(model).exists()
+            for model in (ApiToken, Anime, AnimeSource, Episode, MediaItem, MediaServer)
+        ))
+        result = await self._session.execute(select(valid_token.label("token"), (~existing).label("fresh")))
+        return dict(result.mappings().one())
 
     async def get_config_counts(self) -> Dict[str, int]:
         """使用独立标量子查询统计配置，避免多表联接导致计数放大。"""

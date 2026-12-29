@@ -4140,6 +4140,15 @@ Singer 2024 => {[rules=extra|pure version|preview|behind the scenes]}`,
     hint: 'Enter a title and click "Run Debug" to see every step of the matching process',
   },
 
+  guide: {
+    title: 'Quick start', review: 'Review setup', configure: 'Open settings', recheck: 'After saving, recheck and continue',
+    done: 'Configured', pending: 'Not configured', later: 'Maybe later', finish: 'Done',
+    token: 'Create a token', domain: 'Custom address (optional)', sources: 'Load sources', fallback: 'Fallback (recommended)',
+    tokenHint: 'Add and enable a player token. After setting the address, copy the API link here into your player. Keep the full link private.',
+    domainHint: 'Enter the server address your player can reach, e.g. http://192.168.1.10:7768, without an API path or token. Leave blank to use the current origin when copying links.',
+    sourcesHint: 'Choose Load Resources or upload an offline package. Follow the prompts and enable at least one online source.',
+    fallbackHint: 'When the library has no result, match fallback searches and imports automatically. Search fallback returns online choices. Enable either option and check token permissions, or leave both off for local-only use.',
+  },
   healthOverview: {
     title: 'System Health',
     tabHealth: 'Overview',

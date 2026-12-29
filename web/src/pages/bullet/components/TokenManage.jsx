@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { Domain } from './Domain'
 import { Token } from './Token'
+import { SetupHint } from '@/pages/home/components/SetupGuide'
 import { Ua } from './Ua'
 import { getCustomDomain } from '../../../apis'
 import { useTranslation } from 'react-i18next'
@@ -23,7 +24,9 @@ export const TokenManage = () => {
 
   return (
     <>
+      <SetupHint step="token" />
       <Token domain={domain} />
+      <SetupHint step="domain" />
       <Domain domain={domain} onDomainChange={handleDomainChange} />
       <Ua />
       <p>

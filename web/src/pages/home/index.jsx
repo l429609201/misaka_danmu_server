@@ -1,3 +1,4 @@
 import { Dashboard } from './components/Dashboard'
+import { SetupReminder } from './components/SetupGuide'
 
-export const Home = () => <Dashboard />
+export const Home = () => <><SetupReminder /><Dashboard /></>
