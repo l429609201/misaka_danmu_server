@@ -948,12 +948,20 @@ def parse_filename(filename: str) -> Optional[ParseResult]:
                         en_name=en_name, **meta),
             name, explicit_coordinates=True
         )
-    # ── 阶段C 梯队3: 中文集数（第N集/话/話/期/回），国内最常见 ──
+    # ── 阶段C 梯队3: 中文集数或独立的 E07 / EP07 ──
     # 季号可能出现在标题里（如"凡人修仙传 第二季 第3集"），交由 extract_season_from_title 提取
     m = re.search(
         r'(?P<title>.+?)[\s._-]*第\s*(?P<episode>\d{1,4})\s*[集话話期回]',
         name
     )
+    if not m:
+        # 独立集标记必须有左分隔符和完整右边界，避免把 WALL-E、CODE07 等标题拆开。
+        # 复用下方季度提取逻辑，未标季时由 _post_correct 补第一季。
+        m = re.search(
+            r'^(?P<title>.+?)(?:[\s._-]+|[\[（(【])EP?(?P<episode>\d{1,4})'
+            r'(?:v\d{1,2})?(?=$|[\s._\[\]()（）【】-])',
+            name, re.IGNORECASE,
+        )
     if m:
         title = m.group('title')
         title = _clean_brackets_and_metadata(title)
