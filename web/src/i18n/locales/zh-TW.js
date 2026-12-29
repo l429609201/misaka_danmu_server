@@ -3618,7 +3618,7 @@ export default {
 
     // Domain.jsx - 自訂網域
     domainTitle: '自訂網域設定',
-    domainDesc: '設定後，複製按鈕將自動拼接 "http(s)://網域(ip):連接埠(port)/api/v1/Token值" 格式的完整URL。注意：通知渠道的「圖片傳送模式 - 外鏈模式」也依賴此處的網域，該模式要求這裡填寫的必須是公網可存取的 HTTPS 網域（http、內網位址、區域網路 IP 均不生效，此時會自動降級為海報模式）。',
+    domainDesc: '未填寫時，複製按鈕只複製所選 Token。設定後，複製按鈕將自動拼接 "http(s)://網域(ip):連接埠(port)/api/v1/Token值" 格式的完整URL。注意：通知渠道的「圖片傳送模式 - 外鏈模式」也依賴此處的網域，該模式要求這裡填寫的必須是公網可存取的 HTTPS 網域（http、內網位址、區域網路 IP 均不生效，此時會自動降級為海報模式）。',
     domainPlaceholder: '請輸入自訂網域（外鏈模式需填 https:// 公網網域）',
     domainSave: '修改',
     domainProbe: '驗證公網存取',
@@ -4135,11 +4135,11 @@ export default {
   },
 
   guide: {
-    title: '快速開始', review: '查看待設定項目', configure: '前往設定', recheck: '儲存後重新檢查並繼續',
+    title: '快速開始', review: '查看待設定項目', configure: '前往設定', recheck: '檢查進度',
     done: '已設定', pending: '待設定', later: '稍後再說', finish: '完成',
     token: '建立 Token', domain: '自訂位址（選用）', sources: '載入彈幕源', fallback: '後備功能（推薦）',
-    tokenHint: '新增並啟用播放器專用的 Token。設定位址後，在此複製介面位址到播放器。請勿公開分享完整連結。',
-    domainHint: '填寫播放器可存取的服務根位址，例如 http://192.168.1.10:7768，不要附加介面路徑或 Token。留空時複製連結會使用目前存取位址。',
+    tokenHint: '點選「新增 Token」，建立並啟用播放器專用的 Token。請勿公開分享 Token 或完整介面位址。',
+    domainHint: '留空時，複製按鈕只複製所選 Token。填寫並儲存播放器可存取的服務位址後，複製內容為「位址/api/v1/Token」。請勿附加介面路徑或 Token。',
     sourcesHint: '在資源倉庫點選「載入資源」，或離線上傳資源包。依提示載入後，至少啟用一個線上彈幕源。',
     fallbackHint: '本機庫沒有結果時，後備匹配會自動搜尋並匯入彈幕；後備搜尋會回傳線上候選供手動選擇。可依需求啟用任一項，並檢查 Token 授權。僅使用本機庫可保持關閉。',
   },

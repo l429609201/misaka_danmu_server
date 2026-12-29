@@ -3624,7 +3624,7 @@ Singer 2024 => {[rules=extra|pure version|preview|behind the scenes]}`,
 
     // Domain.jsx - Custom domain
     domainTitle: 'Custom Domain Settings',
-    domainDesc: 'Once set, the copy button will automatically build the full URL in the format "http(s)://domain(ip):port/api/v1/TokenValue". Note: the notification channel option "Image Sending Mode - URL Link" also relies on this domain, and that mode requires a publicly reachable HTTPS domain here (http, intranet addresses and LAN IPs will not work and fall back to Poster mode).',
+    domainDesc: 'Leave blank to copy only the selected token. Once set, the copy button will automatically build the full URL in the format "http(s)://domain(ip):port/api/v1/TokenValue". Note: the notification channel option "Image Sending Mode - URL Link" also relies on this domain, and that mode requires a publicly reachable HTTPS domain here (http, intranet addresses and LAN IPs will not work and fall back to Poster mode).',
     domainPlaceholder: 'Enter custom domain (URL Link mode requires an https:// public domain)',
     domainSave: 'Update',
     domainProbe: 'Verify Public Access',
@@ -4141,11 +4141,11 @@ Singer 2024 => {[rules=extra|pure version|preview|behind the scenes]}`,
   },
 
   guide: {
-    title: 'Quick start', review: 'Review setup', configure: 'Open settings', recheck: 'After saving, recheck and continue',
+    title: 'Quick start', review: 'Review setup', configure: 'Open settings', recheck: 'Check progress',
     done: 'Configured', pending: 'Not configured', later: 'Maybe later', finish: 'Done',
     token: 'Create a token', domain: 'Custom address (optional)', sources: 'Load sources', fallback: 'Fallback (recommended)',
-    tokenHint: 'Add and enable a player token. After setting the address, copy the API link here into your player. Keep the full link private.',
-    domainHint: 'Enter the server address your player can reach, e.g. http://192.168.1.10:7768, without an API path or token. Leave blank to use the current origin when copying links.',
+    tokenHint: 'Add and enable a player token. Keep the token and the full API URL private.',
+    domainHint: 'Leave blank to copy only the selected token. Save a server address your player can reach to copy address/api/v1/token instead. Enter only the address, without the API path or token.',
     sourcesHint: 'Choose Load Resources or upload an offline package. Follow the prompts and enable at least one online source.',
     fallbackHint: 'When the library has no result, match fallback searches and imports automatically. Search fallback returns online choices. Enable either option and check token permissions, or leave both off for local-only use.',
   },

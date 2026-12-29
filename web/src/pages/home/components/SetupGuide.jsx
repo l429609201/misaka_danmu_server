@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState } from 'react'
-import { Alert, Button, Space, Spin, Tag } from 'antd'
+import { Alert, Button, Space, Spin, Tag, Tour } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { useAtomValue } from 'jotai'
@@ -96,18 +96,50 @@ export function SetupGuide() {
   </div>
 }
 
-// 目标锚点与操作提示放在一起，避免跳转后用户找不到下一步。
+// 路由切换、异步表单加载完成后再定位，避免遮罩落在骨架屏或隐藏的标签页上。
 export function SetupHint({ step }) {
   const { hash, pathname, search } = useLocation()
   const navigate = useNavigate()
-  const { setTab } = useHealthCenter()
+  const { tab, setTab } = useHealthCenter()
   const { t } = useTranslation()
-  if (hash !== `#setup-${step}`) return null
-  return <div id={`setup-${step}`} className="my-4">
-    <Alert showIcon type="info" closable onClose={() => navigate(pathname + search, { replace: true })}
-      message={`${t('guide.title')} · ${t(`guide.${step}`)}`}
-      description={<>{t(`guide.${step}Hint`)}<div className="mt-2">
-        <Button size="small" onClick={() => setTab('setup')}>{t('guide.recheck')}</Button>
-      </div></>} />
-  </div>
+  const active = !tab && hash === `#setup-${step}`
+  const [target, setTarget] = useState(null)
+  useEffect(() => {
+    if (!active) return
+    let timer
+    let attempts = 0
+    const locate = () => {
+      const el = document.querySelector(`[data-setup="${step}"]`)
+      if (!el?.getClientRects().length) {
+        // 加载失败时停止轮询，回到清单让用户重试。
+        if (++attempts >= 100) {
+          navigate(pathname + search, { replace: true })
+          setTab('setup')
+        } else timer = setTimeout(locate, 150)
+        return
+      }
+      el.scrollIntoView({ block: 'center', behavior: 'instant' })
+      setTarget(el)
+    }
+    // 等上一页弹窗退出并释放滚动锁。
+    timer = setTimeout(locate, 350)
+    return () => { clearTimeout(timer); setTarget(null) }
+  }, [active, step, setTab, navigate, pathname, search])
+  if (!active || !target) return null
+  const index = steps.indexOf(step)
+  const close = () => navigate(pathname + search, { replace: true })
+  const go = key => navigate(`${routes[key]}#setup-${key}`, { replace: true })
+  // 低于表单弹窗层级，点击新增 Token 或加载资源后仍可继续操作。
+  return <Tour open zIndex={980} onClose={close} disabledInteraction={false}
+    gap={{ offset: 6, radius: 8 }} scrollIntoViewOptions={{ block: 'center', behavior: 'instant' }}
+    steps={[{ target, title: `${index + 1}/${steps.length} · ${t(`guide.${step}`)}`,
+      description: t(`guide.${step}Hint`), style: { width: 'min(360px, 92vw)' } }]}
+    actionsRender={() => <Space size={6} wrap>
+      {index > 0 && <Button size="small" onClick={() => go(steps[index - 1])}>{t('common.prev')}</Button>}
+      {index < steps.length - 1 && <Button size="small" type="primary" onClick={() => go(steps[index + 1])}>{t('common.next')}</Button>}
+      <Button size="small" type={step === 'fallback' ? 'primary' : 'link'} onClick={() => {
+        close()
+        setTab('setup')
+      }}>{t('guide.recheck')}</Button>
+    </Space>} />
 }

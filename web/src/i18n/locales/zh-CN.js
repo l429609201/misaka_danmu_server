@@ -4167,7 +4167,7 @@ export default {
 
     // Domain.jsx - 自定义域名
     domainTitle: '自定义域名设置',
-    domainDesc: '设置后，复制按钮将自动拼接 "http(s)://域名(ip):端口(port)/api/v1/Token值" 格式的完整URL。注意：通知渠道的「图片发送模式 - 外链模式」也依赖此处的域名，该模式要求这里填写的必须是公网可访问的 HTTPS 域名（http、内网地址、局域网 IP 均不生效，此时会自动降级为海报模式）。',
+    domainDesc: '未填写时，复制按钮只复制所选 Token。设置后，复制按钮将自动拼接 "http(s)://域名(ip):端口(port)/api/v1/Token值" 格式的完整URL。注意：通知渠道的「图片发送模式 - 外链模式」也依赖此处的域名，该模式要求这里填写的必须是公网可访问的 HTTPS 域名（http、内网地址、局域网 IP 均不生效，此时会自动降级为海报模式）。',
     domainPlaceholder: '请输入自定义域名（外链模式需填 https:// 公网域名）',
     domainSave: '修改',
     domainProbe: '验证公网访问',
@@ -4692,11 +4692,11 @@ export default {
   // ==================== 新增18功能 i18n ====================
 
   guide: {
-    title: '快速开始', review: '查看待配置项', configure: '前往设置', recheck: '保存后重新检查并继续',
+    title: '快速开始', review: '查看待配置项', configure: '前往设置', recheck: '检查进度',
     done: '已配置', pending: '待配置', later: '稍后再说', finish: '完成',
     token: '创建 Token', domain: '自定义地址（可选）', sources: '加载弹幕源', fallback: '后备功能（推荐）',
-    tokenHint: '点击「添加Token」，创建并启用播放器专用的 Token。设置好地址后，在这里复制接口地址到播放器。请勿公开分享完整链接。',
-    domainHint: '填写播放器能访问的服务根地址，例如 http://192.168.1.10:7768，不要附加接口路径或 Token。留空时复制链接会使用当前访问地址。',
+    tokenHint: '点击「添加Token」，创建并启用播放器专用的 Token。请勿公开分享 Token 或完整接口地址。',
+    domainHint: '留空时，复制按钮只复制所选 Token。填写并保存播放器可访问的服务地址后，复制内容为「地址/api/v1/Token」。这里只填服务地址，不要附加接口路径或 Token。',
     sourcesHint: '在资源仓库点击「加载资源」，或离线上传资源包。按页面提示完成加载后，至少启用一个在线弹幕源。',
     fallbackHint: '本地库没有结果时，后备匹配会自动搜索并导入弹幕；后备搜索会返回在线候选供手动选择。可按需开启任一项，并检查 Token 授权。仅使用本地库可保持关闭。',
   },

@@ -2092,7 +2092,7 @@ export const Scrapers = () => {
             <div className="mb-2 text-sm text-gray-600">
               {t('scrapers.resourceRepoDesc')}
             </div>
-            <div className={`flex gap-2 ${isMobile ? 'flex-col' : 'flex-row'}`}>
+            <div data-setup="sources" className={`flex gap-2 ${isMobile ? 'flex-col' : 'flex-row'}`}>
               <Input
                 placeholder={t('scrapers.repoUrlPlaceholder')}
                 value={resourceRepoUrl}
