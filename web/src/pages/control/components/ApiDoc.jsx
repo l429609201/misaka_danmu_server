@@ -10,9 +10,9 @@ export const ApiDoc = () => {
         title={t('control.apiDocTitle')}
         extra={
           <Button
-            onClick={() => {
-              window.open('/api/control/docs', '_blank', 'noopener,noreferrer')
-            }}
+            href="/api/control/docs"
+            target="_blank"
+            rel="noopener noreferrer"
           >
             {t('control.apiDocLink')}
           </Button>
@@ -20,18 +20,6 @@ export const ApiDoc = () => {
       >
         <SearchExamples />
         <DomainExamples />
-        <div className="w-full mt-4">
-          <iframe
-            title={t('control.apiDocTitle')}
-            loading="lazy"
-            className="w-full"
-            style={{
-              height: `calc(100vh - 300px)`,
-              backgroundColor: '#fff9fb',
-            }}
-            src="/api/control/docs"
-          ></iframe>
-        </div>
       </Card>
     </div>
   )

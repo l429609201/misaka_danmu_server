@@ -16,7 +16,7 @@ from src.api.control.gateway import OPERATIONS
 from src.utils.misc.swagger_cn import get_swagger_ui_html_cn
 
 
-_GUIDE = """点击 **Authorize（授权）** 填写 X-API-KEY。展开下方 POST，在请求体的 **Examples（示例）** 中选择动作，替换示例数据后执行。参数写在 JSON 里，不用拼查询串。
+_GUIDE = """点击 **Authorize（授权）** 填写 X-API-KEY。展开下方 POST，在请求体的 **Examples（示例）** 中选择动作，在参数表单里填写或选择，核对自动生成的 JSON 后再执行。可选项留空不发送。
 
 ### 搜索与导入：选一条流程即可
 - **只搜索，不入库**：`/api/control/search` 选 `media`，按 `data.results` 的标题、年份和 provider 选源。`library.search` 只查已入库作品。
@@ -57,6 +57,8 @@ def _document_actions(domain: str, post: dict) -> None:
     """为同一 POST 的各个动作生成可切换的请求体，保留九个真实入口。"""
     media = post['requestBody']['content']['application/json']
     examples = media['examples'] = {}
+    # 扩展字段保留各动作独立的 JSON Schema，避免同名参数跨动作混用类型。
+    schemas = post['x-action-schemas'] = {}
     rows = ['在请求体下拉框选择动作。`—` 表示无需该类参数。', '',
             '动作 | 用途 | 必填参数 | 可选参数 | 成功状态', '---|---|---|---|---']
     # 默认先展示只读请求，避免打开调试页就预填写操作。
@@ -64,6 +66,7 @@ def _document_actions(domain: str, post: dict) -> None:
         if key != domain:
             continue
         fields = op.model.model_fields
+        schemas[action] = op.model.model_json_schema(by_alias=False)
         required = [name for name, field in fields.items() if field.is_required()]
         optional = [name for name in fields if name not in required]
         args = {name: _VALUES[name] for name in required if name in _VALUES}
@@ -144,7 +147,11 @@ def register_control_api_docs(app: FastAPI) -> None:
     @app.get("/api/control/docs", include_in_schema=False)
     async def custom_swagger_ui_html() -> HTMLResponse:
         """提供一个使用本地静态资源、部分汉化的 Swagger UI 页面。"""
-        return get_swagger_ui_html_cn(
+        page = get_swagger_ui_html_cn(
             openapi_url="/api/control/openapi.json",
             title="Misaka Danmaku 外部控制 API 文档",
         )
+        # 只增强外部控制文档，其他 Swagger 页保持原样。
+        assets = ('<link rel="stylesheet" href="/static/swagger-ui/control-form.css">'
+                  '<script src="/static/swagger-ui/control-form.js"></script>')
+        return HTMLResponse(page.body.decode().replace('</body>', assets + '</body>'))
