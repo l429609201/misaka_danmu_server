@@ -3,8 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Modal, Drawer, Button, Tooltip, message, Empty, Switch, Segmented, Input } from 'antd'
 import { CopyOutlined, ExportOutlined, ClearOutlined, VerticalAlignBottomOutlined, SearchOutlined, PauseOutlined, CaretRightOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
-import Cookies from 'js-cookie'
-import { fetchEventSource } from '@microsoft/fetch-event-source'
+import { subscribeSSE } from '../apis/sse'
 import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../store'
 
@@ -18,34 +17,32 @@ export default function RealtimeLogModal({ open, onClose }) {
   const followRef = useRef(true)
   const [logLevel, setLogLevel] = useState('INFO')
   const [searchText, setSearchText] = useState('')
-  const abortRef = useRef(null)
+  const unsubscribeRef = useRef(null)
   const containerRef = useRef(null)
   const [messageApi, contextHolder] = message.useMessage()
   const isMobile = useAtomValue(isMobileAtom)
 
   useEffect(() => {
     if (!open || paused) return
-    const token = Cookies.get('danmu_token')
-    if (!token) { messageApi.error(t('realtimeLog.notLoggedIn')); return }
-
-    const ctrl = new AbortController()
-    abortRef.current = ctrl
-
-    fetchEventSource('/api/ui/logs/stream', {
-      signal: ctrl.signal,
-      headers: { Authorization: `Bearer ${token}` },
-      onopen: async (res) => { if (res.ok) setConnected(true); else throw new Error(`${t('realtimeLog.connectFailed')}: ${res.status}`) },
+    const unsubscribe = subscribeSSE('/api/ui/logs/stream', {
+      onopen: () => {
+        // 自动重连也会重放快照，避免重复显示。
+        setLogs([])
+        setUnread(0)
+        setConnected(true)
+      },
       onmessage: (event) => {
         const msg = event.data.trim()
         if (!msg) return
         setLogs(prev => [...prev, msg].slice(-600))
         if (!followRef.current) setUnread(prev => prev + 1)
       },
-      onerror: (err) => { setConnected(false); throw err },
-    }).catch(e => { if (e.name !== 'AbortError') console.error('SSE错误:', e) })
+      onerror: () => setConnected(false),
+    })
+    unsubscribeRef.current = unsubscribe
 
-    return () => { ctrl.abort(); abortRef.current = null; setConnected(false) }
-  }, [open, paused, messageApi, t])
+    return () => { unsubscribe(); unsubscribeRef.current = null; setConnected(false) }
+  }, [open, paused])
 
   useEffect(() => {
     followRef.current = autoScroll
@@ -59,7 +56,7 @@ export default function RealtimeLogModal({ open, onClose }) {
   }, [logs, autoScroll])
 
   const handleClose = () => {
-    abortRef.current?.abort()
+    unsubscribeRef.current?.()
     setLogs([])
     setConnected(false)
     setPaused(false)

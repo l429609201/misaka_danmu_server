@@ -1,11 +1,10 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Modal, Button, Tag, Spin, Badge, Typography, Divider, Alert, Card, Progress, Row, Col, Statistic, Switch } from 'antd'
 import { SyncOutlined, RocketOutlined, CheckCircleOutlined, CloseCircleOutlined, HistoryOutlined, CloudServerOutlined, GithubOutlined } from '@ant-design/icons'
 import { checkAppUpdate, getDockerStatus, restartService } from '../apis'
 import { useMessage } from '../MessageContext'
-import { fetchEventSource } from '@microsoft/fetch-event-source'
-import Cookies from 'js-cookie'
+import { openEventStream, subscribeSSE } from '../apis/sse'
 import ReleaseHistoryModal from './ReleaseHistoryModal'
 import { MyIcon } from './MyIcon'
 import ReactMarkdown from 'react-markdown'
@@ -63,30 +62,12 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
   const [useGithubSource, setUseGithubSource] = useState(() => {
     return localStorage.getItem('updateSource') === 'github'
   })
-  const statsAbortController = useRef(null)
   const messageApi = useMessage()
 
-  // 启动 Docker Stats SSE 连接
-  const startStatsSSE = useCallback(() => {
-    const token = Cookies.get('danmu_token')
-    if (!token) return
-
-    // 清理之前的连接
-    if (statsAbortController.current) {
-      statsAbortController.current.abort()
-    }
-    statsAbortController.current = new AbortController()
-
-    fetchEventSource('/api/ui/docker/stats', {
-      signal: statsAbortController.current.signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      onopen: async response => {
-        if (!response.ok) {
-          console.error('Docker Stats SSE 连接失败:', response.status)
-        }
-      },
+  // 由弹窗生命周期控制订阅，关闭后即使状态请求晚到也不会新建连接。
+  useEffect(() => {
+    if (!open || !dockerStatus?.socketAvailable) return
+    return subscribeSSE('/api/ui/docker/stats', {
       onmessage: event => {
         try {
           const data = JSON.parse(event.data)
@@ -96,33 +77,16 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
         }
       },
       onerror: error => {
+        setDockerStats(null)
         console.error('Docker Stats SSE 错误:', error)
       },
-    }).catch(error => {
-      if (error.name !== 'AbortError') {
-        console.error('Docker Stats SSE 流错误:', error)
-      }
     })
-  }, [])
-
-  // 停止 Docker Stats SSE 连接
-  const stopStatsSSE = useCallback(() => {
-    if (statsAbortController.current) {
-      statsAbortController.current.abort()
-      statsAbortController.current = null
-    }
-  }, [])
+  }, [open, dockerStatus?.socketAvailable])
 
   // 加载更新信息和 Docker 状态
   useEffect(() => {
-    if (open) {
-      loadData()
-    } else {
-      // 关闭弹窗时停止 SSE
-      stopStatsSSE()
-    }
-    return () => stopStatsSSE()
-  }, [open, stopStatsSSE])
+    if (open) loadData()
+  }, [open])
 
   const loadData = async () => {
     setLoading(true)
@@ -133,11 +97,6 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
       ])
       setUpdateInfo(updateRes.data)
       setDockerStatus(dockerRes.data)
-
-      // 如果 Docker 已连接，启动 SSE 获取实时统计信息
-      if (dockerRes.data?.socketAvailable) {
-        startStatsSSE()
-      }
     } catch (error) {
       console.error('加载数据失败:', error)
     } finally {
@@ -162,18 +121,16 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
     setUpdateProgress(0)
     setCountdown(null)
 
-    const token = Cookies.get('danmu_token')
-
+    // 此 GET 会启动更新；断开或切换标签页均不能自动再次执行。
+    let finished = false
     try {
       const source = useGithubSource ? 'github' : 'docker'
-      await fetchEventSource(`/api/ui/update/stream?source=${source}`, {
-        method: 'GET',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-        },
+      await openEventStream(`/api/ui/update/stream?source=${source}`, {
         onmessage(event) {
+          if (finished) return
           try {
             const data = JSON.parse(event.data)
+            finished = ['DONE', 'UP_TO_DATE', 'ERROR'].includes(data.event)
             // 下载进度消息（"下载中: X / Y"）原地替换最后一条同类消息，避免刷屏。
             // 其他消息（阶段提示、错误等）正常追加新行。
             const isProgressMsg = typeof data.status === 'string' && data.status.startsWith('下载中:')
@@ -260,16 +217,12 @@ export const VersionModal = ({ open, onClose, currentVersion }) => {
             console.error('解析更新消息失败:', e)
           }
         },
-        onerror(err) {
-          console.error('更新流错误:', err)
-          setUpdateError(t('versionModal.connectionInterrupted'))
-          setUpdating(false)
-        },
         onclose() {
-          setUpdating(false)
+          if (!finished) throw new Error(t('versionModal.connectionInterrupted'))
         }
       })
     } catch (error) {
+      if (finished) return
       console.error('更新失败:', error)
       setUpdateError(error.message || t('versionModal.updateFailed'))
       setUpdating(false)

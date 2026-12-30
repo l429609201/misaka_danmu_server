@@ -1,5 +1,6 @@
 """弹幕拆分与合并编排，沿用前端字段与历史时间处理规则。"""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from math import isfinite
@@ -13,7 +14,7 @@ from src.services.file_storage_service import get_file_storage_service, wait_for
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.parsing.xml_repair import repair_danmaku_xml
 from src.utils.storage.path_template import generate_danmaku_path
-from src.workflows.danmaku_paths import cleanup_unreferenced_paths, select_write_path
+from src.workflows.danmaku_paths import ReferenceRows, cleanup_unreferenced_paths, read_reference_rows, select_write_path
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class DanmakuEditWriteContext:
         self.obsolete: set[Path] = set()
         self.written: set[Path] = set()
         self.affected_episodes: set[int] = set()
+        self._references: ReferenceRows | None = None
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[None, None]:
@@ -51,6 +53,8 @@ class DanmakuEditWriteContext:
                     logger.error("弹幕编辑事务结果未知，保留文件待核查：%s", list(self.backups))
                 raise
             finally:
+                # 不把事务中未提交的变化用于清理、补偿或下一次编辑。
+                self._references = None
                 # 已提交后的取消仍须完成收尾，且不能误入恢复旧文件的分支。
                 if outcome.status == "committed":
                     await wait_for_settlement(self._after_commit())
@@ -114,21 +118,23 @@ class DanmakuEditWriteContext:
         episode = await self.db.episode.get_by_id_with_relations(episode_id)
         if episode is None:
             raise ValueError("目标分集已不存在")
-        old_path = self.fs.resolve_fs_path(episode.danmakuFilePath)
+        old_path = await asyncio.to_thread(self.fs.resolve_fs_path, episode.danmakuFilePath)
         if episode.danmakuFilePath and old_path is None:
             raise ValueError("原弹幕路径无法解析，拒绝修改")
-        old_path = self.fs.canonical_path(old_path) if old_path else None
-        path = await select_write_path(path, episode_id)
+        old_path = await asyncio.to_thread(self.fs.canonical_path, old_path) if old_path else None
+        if self._references is None:
+            self._references = await read_reference_rows(self.db)
+        path = await select_write_path(path, episode_id, self._references)
         # 共享目标已分离；无归属的现有文件仍不能因模板碰撞而被覆盖。
-        if self.fs.path_occupied(path) and (
-            old_path is None or not self.fs.same_file_path(path, old_path)
+        if await asyncio.to_thread(self.fs.path_occupied, path) and (
+            old_path is None or not await asyncio.to_thread(self.fs.same_file_path, path, old_path)
         ):
             raise ValueError(f"目标弹幕文件已存在：{path}")
         await self.fs.write_with_backup(path, content, self.backups)
-        if not await self.db.episode.update_danmaku_info(
-            episode_id, self.fs.to_web_path(path), comment_count,
-        ):
+        stored = self.fs.to_web_path(path)
+        if not stored or not await self.db.episode.update_danmaku_info(episode_id, stored, comment_count):
             raise ValueError("目标分集已不存在")
+        self._references[0][episode_id] = stored
         self.written.add(path)
         self.affected_episodes.add(episode_id)
         if old_path:
@@ -153,6 +159,12 @@ class DanmakuEditWriteContext:
             self.obsolete.add(path.absolute())
         if not await self.db.episode.delete(episode.id):
             raise ValueError("源分集已不存在")
+        self.forget_reference(episode.id)
+
+    def forget_reference(self, episode_id: int) -> None:
+        """同一编辑事务中删除分集后，释放该分集的路径引用。"""
+        if self._references is not None:
+            self._references[0].pop(episode_id, None)
 
 
 def retime_xml(root: ElementTree.Element, transform: Callable[[float], float]) -> tuple[str, int]:

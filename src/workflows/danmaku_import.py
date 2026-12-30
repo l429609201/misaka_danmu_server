@@ -8,6 +8,7 @@
 - 调用 Utils 进行数据处理
 """
 
+import asyncio
 import logging
 from typing import List, Dict, Any, Optional
 from pathlib import Path
@@ -270,7 +271,7 @@ async def save_danmaku_for_episode(
 
                 if episode.danmakuFilePath:
                     web_path = episode.danmakuFilePath
-                    absolute_path = fs.resolve_fs_path(web_path)
+                    absolute_path = await asyncio.to_thread(fs.resolve_fs_path, web_path)
                     if absolute_path is None:
                         web_path, absolute_path = await generate_danmaku_path(
                             episode, config_service

@@ -2,13 +2,14 @@
 本地弹幕 - 管理 Workflow
 处理本地弹幕项的更新、删除等管理操作
 """
+import asyncio
 import logging
 from pathlib import Path
 from typing import Any, Dict, List
 
 from src.services.database_service import DatabaseService
 from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
-from src.workflows.danmaku_paths import get_referenced_paths
+from src.workflows.danmaku_paths import unreferenced_after_commit
 
 logger = logging.getLogger(__name__)
 
@@ -17,9 +18,7 @@ async def _cleanup_local_file(db: DatabaseService, path: Path) -> bool:
     """调用方持锁至收尾结束；仅清理本地项与分集均未引用的文件。"""
     fs = get_file_storage_service()
     try:
-        async with db.transaction():
-            references = await get_referenced_paths()
-        if any(fs.same_file_path(path, other) for other in references):
+        if not await unreferenced_after_commit(db, {path}):
             logger.info("本地弹幕文件仍有引用，保留：%s", path)
             return False
         # 本地源目录属于用户，不随弹幕项删除清理父目录。
@@ -62,7 +61,7 @@ async def delete_local_item_flow(
                 if item is None:
                     raise ValueError(f"本地弹幕项不存在: {item_id}")
                 if delete_file and item.filePath:
-                    file_path = fs.resolve_fs_path(item.filePath)
+                    file_path = await asyncio.to_thread(fs.resolve_fs_path, item.filePath)
                     if file_path is None:
                         logger.warning("本地项 %s 路径无法解析，保留文件", item_id)
                 await db.local_danmaku.delete(item_id)

@@ -1,13 +1,11 @@
 import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
-import { getLogs } from '../../../apis'
+import { subscribeSSE } from '../../../apis/sse'
 import { useState } from 'react'
 import { useRef } from 'react'
 import { Card, Tooltip, message, Button } from 'antd'
 import { ExportOutlined, CopyOutlined } from '@ant-design/icons'
 import dayjs from 'dayjs'
-import Cookies from 'js-cookie'
-import { fetchEventSource } from '@microsoft/fetch-event-source'
 import { useAtomValue } from 'jotai'
 import { isMobileAtom } from '../../../../store'
 
@@ -15,42 +13,24 @@ export const Logs = () => {
   const { t } = useTranslation()
   const [loading, setLoading] = useState(true)
   const [logs, setLogs] = useState([])
-  const abortControllerRef = useRef(null)
+  const unsubscribeRef = useRef(null)
   const [messageApi, contextHolder] = message.useMessage()
   const isMobile = useAtomValue(isMobileAtom)
   const [connected, setConnected] = useState(false)
 
   const connectSSE = () => {
     // 断开旧连接
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort()
-    }
-
-    const token = Cookies.get('danmu_token')
-    if (!token) {
-      messageApi.error(t('home.notLoggedIn'))
-      setLoading(false)
-      return
-    }
+    unsubscribeRef.current?.()
 
     setLoading(true)
     setConnected(false)
 
-    const abortController = new AbortController()
-    abortControllerRef.current = abortController
-
-    fetchEventSource('/api/ui/logs/stream', {
-      signal: abortController.signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      onopen: async response => {
-        if (response.ok) {
-          setLoading(false)
-          setConnected(true)
-        } else {
-          throw new Error(`${t('home.connectFailed')}: ${response.status}`)
-        }
+    unsubscribeRef.current = subscribeSSE('/api/ui/logs/stream', {
+      onopen: () => {
+        // 每次建立连接时服务端都会重放近期日志。
+        setLogs([])
+        setLoading(false)
+        setConnected(true)
       },
       onmessage: event => {
         const newLog = event.data.trim()
@@ -61,23 +41,13 @@ export const Logs = () => {
         console.error('SSE连接错误:', error)
         setConnected(false)
         setLoading(false)
-        throw error
       },
-    }).catch(error => {
-      if (error.name !== 'AbortError') {
-        console.error('SSE流错误:', error)
-        setConnected(false)
-      }
     })
   }
 
   useEffect(() => {
     connectSSE()
-    return () => {
-      if (abortControllerRef.current) {
-        abortControllerRef.current.abort()
-      }
-    }
+    return () => unsubscribeRef.current?.()
   }, [])
 
   const exportLogs = () => {

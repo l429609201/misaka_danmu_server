@@ -24,6 +24,7 @@ src/scrapers/*
 !src/scrapers/base.py
 .augment/rules/rule-name.md
 tests/*
+!tests/test_danmaku_references.py
 venv/*
 .pids/
 docs/*
