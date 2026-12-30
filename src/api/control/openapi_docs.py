@@ -66,7 +66,9 @@ def _document_actions(domain: str, post: dict) -> None:
         if key != domain:
             continue
         fields = op.model.model_fields
-        schemas[action] = op.model.model_json_schema(by_alias=False)
+        # Swagger 从整份 OpenAPI 文档解析 $ref；路径键中的斜杠按 JSON Pointer 转义。
+        ref_template = f'#/paths/~1api~1control~1{domain}/post/x-action-schemas/{action}/$defs/{{model}}'
+        schemas[action] = op.model.model_json_schema(by_alias=False, ref_template=ref_template)
         required = [name for name, field in fields.items() if field.is_required()]
         optional = [name for name in fields if name not in required]
         args = {name: _VALUES[name] for name in required if name in _VALUES}

@@ -9,11 +9,28 @@ from fastapi import FastAPI
 from src.api.control import control_router
 from src.api.control.openapi_docs import build_control_api_openapi, register_control_api_docs
 app = FastAPI()
-app.include_router(control_router, prefix='/api/control')
+app.include_router(control_router, prefix='/api/control', tags=['External Control API'])
 register_control_api_docs(app)
 page = asyncio.run(app.routes[-1].endpoint())
 print(json.dumps([page.body.decode(), build_control_api_openapi(app)]))
 `]))
+// 逐条验证所有动作引用，覆盖 Swagger 未展开时延迟解析的嵌套类型。
+let references = 0
+function checkPointers(value) {
+  if (!value || typeof value !== 'object') return
+  if (value.$ref) {
+    assert.ok(value.$ref.startsWith('#/'))
+    let target = specification
+    for (const part of value.$ref.slice(2).split('/')) {
+      target = target[part.replaceAll('~1', '/').replaceAll('~0', '~')]
+      assert.ok(target, value.$ref)
+    }
+    references++
+  }
+  Object.values(value).forEach(checkPointers)
+}
+for (const { post } of Object.values(specification.paths)) checkPointers(post['x-action-schemas'])
+console.log(`已验证 ${references} 条动作引用`)
 const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN })
 try {
   const page = await browser.newPage()
@@ -33,10 +50,17 @@ try {
     }
     return route.abort()
   })
-  await page.goto('https://mock.invalid/api/control/docs')
+  await page.goto('https://mock.invalid/api/control/docs#/External%20Control%20API/danmaku_operation')
+  // Swagger 将引用错误渲染为页面内容，不一定抛出 JS 异常。
+  const checkReferences = async () => {
+    const messages = await page.getByText(/Could not resolve reference:/).allTextContents()
+    assert.equal(messages.length, 0, messages.join('\n'))
+    assert.equal(await page.locator('.errors-wrapper:visible').count(), 0)
+  }
+  await page.locator('[data-path="/api/control/danmaku"]').first().waitFor()
   async function expand(domain) {
     const block = page.locator('.opblock').filter({ has: page.locator(`.opblock-summary-path[data-path="/api/control/${domain}"]`) })
-    await block.locator('.opblock-summary').click()
+    if (!await block.evaluate(el => el.classList.contains('is-open'))) await block.locator('.opblock-summary').click()
     await block.locator('.control-form').waitFor()
     return block
   }
@@ -57,6 +81,7 @@ try {
   await field(catalog, 'action').selectOption('detail')
   assert.deepEqual((await body(catalog)).arguments, { domain: 'task', action: 'detail' })
   const dm = await expand('danmaku')
+  await checkReferences()
   await select(dm, 'autoImport')
   await field(dm, 'season').fill('')
   assert.equal(await field(dm, 'season').evaluate(e => e.required), true)
@@ -80,5 +105,6 @@ try {
   }
   assert.equal(sent.length, 1)
   assert.deepEqual(errors, [])
+  await checkReferences()
   console.log('动作切换、级联选择、提交、条件必填和分集编辑通过')
 } finally { await browser.close() }
