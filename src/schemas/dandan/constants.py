@@ -45,4 +45,5 @@ SEARCH_TYPE_FALLBACK_MATCH = "fallback_match"  # 后备匹配搜索类型
 
 # 搜索会话使用冒号分隔，与旧后备弹幕缓存的下划线前缀不同；读写双方必须共用。
 FALLBACK_SEARCH_SESSION_PREFIX = "fallback_search"
+FALLBACK_BANGUMI_INDEX_PREFIX = 'fallback_bangumi:'
 FALLBACK_SEARCH_SESSION_TTL = 1800

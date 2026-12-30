@@ -31,6 +31,9 @@ from src.api.auth import get_current_user
 from src.schemas import ui_models
 from src.api.dependencies import get_config_service
 from src.workflows.assistant_code import get_assistant_code_workflow
+from src.workflows import assistant_pets as pets
+from src.workflows import assistant_personas as profiles
+from src.services.config_service import ConfigService
 from src.services.ai_service import get_ai_service
 from src.services.service_container import get_database_service
 from src.core.timezone import get_app_timezone, get_now
@@ -59,7 +62,7 @@ class ChatMessage(BaseModel):
 
 class ChatStreamRequest(BaseModel):
     messages: List[ChatMessage] = Field(default_factory=list, description="最近 N 轮对话")
-    persona: Optional[str] = Field(DEFAULT_PERSONA, description="人设 key")
+    persona: Optional[str] = Field(None, max_length=64, description="人设 key，省略跟随当前账号")
     codeRepair: bool = Field(False, description='本次管理员代码修复任务授权；不授权部署、重启或业务写操作')
     sessionId: Optional[str] = Field(None, description="会话 ID（用于断流恢复标记处理状态）")
 
@@ -84,11 +87,89 @@ class ToolExecuteRequest(BaseModel):
     approved: bool = Field(True, description="false 表示取消并作废确认")
 
 
+@router.get('/assistant/pets')
+async def pet_catalog(previews: bool = False, user: ui_models.User = Depends(get_current_user),
+                      config: ConfigService = Depends(get_config_service)) -> dict:
+    """读取共享形象库和当前账号的偏好。"""
+    catalog = await pets.catalog(config, user.id, previews)
+    key, active = (await profiles.load_book(user.id)).resolve()
+    # 形象刷新无需下发私人提示词。
+    catalog['persona'] = {'key': key, 'name': active.name if active else None, 'pet': active.pet if active else None}
+    return catalog
+
+
+@router.put('/assistant/pets/selection', status_code=204)
+async def select_pet(selection: pets.Selection, user: ui_models.User = Depends(get_current_user),
+                     config: ConfigService = Depends(get_config_service)) -> None:
+    """设置个人或全局形象，权限与后台助手设置一致。"""
+    try:
+        await pets.choose_pet(config, user.id, selection)
+    except ValueError as exc:
+        raise HTTPException(400, '所选形象不可用') from exc
+
+
+@router.get('/assistant/pets/{key}')
+async def get_pet(key: str, user: ui_models.User = Depends(get_current_user)) -> dict:
+    """获取一套形象的完整动作素材。"""
+    try:
+        return await pets.load_pet(key)
+    except ValueError as exc:
+        raise HTTPException(404, '形象不可用') from exc
+
+
+@router.post('/assistant/pets')
+async def save_pet(request: Request, key: Optional[str] = None,
+                   user: ui_models.User = Depends(get_current_user)) -> dict:
+    """限制上传体积后再解析，避免超大请求占用过多内存。"""
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > pets.MAX_BYTES + 4096:
+            raise HTTPException(413, '形象包过大')
+        body.extend(chunk)
+    try:
+        pack = pets.PetPack.model_validate_json(body)
+    except ValueError as exc:
+        raise HTTPException(400, '请检查名称、待机图和形象包大小') from exc
+    try:
+        return {'key': await pets.save_pet(pack, key)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, '形象写入失败') from exc
+
+
+@router.delete('/assistant/pets/{key}', status_code=204)
+async def delete_pet(key: str, user: ui_models.User = Depends(get_current_user),
+                     config: ConfigService = Depends(get_config_service)) -> None:
+    """移除未被设为全局默认的形象。"""
+    try:
+        await pets.remove_pet(config, key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @router.get("/assistant/personas", summary="获取御坂助手人设列表", include_in_schema=False)
 async def get_personas(
     _current_user: ui_models.User = Depends(get_current_user),
-):
-    return {"personas": list_personas(), "default": DEFAULT_PERSONA}
+) -> dict:
+    """兼容原人设列表，同时返回当前账号可编辑的定义。"""
+    try:
+        book = await profiles.load_book(_current_user.id, strict=True)
+    except OSError as exc:
+        raise HTTPException(500, '人设读取失败') from exc
+    return {'personas': list_personas() + [dict(key=p.key, name=p.name) for p in book.items],
+            'default': DEFAULT_PERSONA, **book.model_dump()}
+
+
+@router.put('/assistant/personas')
+async def update_personas(book: profiles.PersonaBook, user: ui_models.User = Depends(get_current_user)) -> dict:
+    """仅保存本账号的人设与可选形象绑定。"""
+    try:
+        return (await profiles.save_book(user.id, book)).model_dump()
+    except ValueError as exc:
+        raise HTTPException(409, '人设已更改，请重新加载') from exc
+    except OSError as exc:
+        raise HTTPException(500, '人设文件不可用') from exc
 
 
 @router.get("/assistant/status", summary="御坂助手对话是否可用", include_in_schema=False)
@@ -113,8 +194,10 @@ async def chat_stream(
     st = request.app.state
     session_factory = getattr(st, "db_session_factory", None)
     ai_service = getattr(st, "ai_service", None) or get_ai_service()
+    persona_key, active = (await profiles.load_book(current_user.id)).resolve(payload.persona)
     agent = AssistantAgent(
         config_service,
+        custom_style=active.prompt if active else None,
         session_factory=session_factory,
         on_metric_record=ai_service.persist_metric,
     )
@@ -122,7 +205,6 @@ async def chat_stream(
         {"role": m.role, "content": m.content, "images": m.images or []}
         for m in payload.messages
     ]
-    persona_key = payload.persona or DEFAULT_PERSONA
     # 写类工具执行所需的管理器（P3）
     context_extra = {
         "task_manager": getattr(st, "task_manager", None),

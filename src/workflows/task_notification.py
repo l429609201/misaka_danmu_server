@@ -8,10 +8,28 @@ from urllib.parse import unquote, urlsplit
 from typing import Any, Dict, Optional, Tuple
 
 from src.utils.parsing.filename_parser import format_episode_ranges
+from src.utils.diagnostics import telemetry
 from src.services.task_manager import Task
 from src.services.file_storage_service import CONFIG_DIR, get_file_storage_service
 
 logger = logging.getLogger(__name__)
+
+
+def is_fallback_download(kind: Optional[str], key: str) -> bool:
+    """按任务类型或历史去重键识别下载，不把纯搜索、匹配归入入库。"""
+    return kind in ("match_fallback_download", "download_comments", "predownload", "download_fallback") or key.startswith((
+        "match_fallback_comments_", "fallback_comments_", "fallback-download:", "predownload-",
+    ))
+
+
+def is_skipped_import(result: Dict[str, Any]) -> bool:
+    """只认明确的跳过或零写入结果；覆盖写入的净增长可以为零。"""
+    return (
+        result.get("skipped") is True
+        or result.get("success_count") == 0
+        or result.get("comment_count") == 0
+        or (result.get("episode_range") == "" and not result.get("success_count"))
+    )
 
 
 def _select_poster(local_path: Optional[str], remote_url: Optional[str]) -> str:
@@ -130,6 +148,11 @@ class TaskNotificationWorkflow:
             return None
 
         event = params.get("notification_event")
+        # 旧快照可能显式记录了父任务的后备事件，不能仅在事件缺省时纠正。
+        if event in ("download_fallback", "predownload") or (
+            event in (None, "match_fallback", "fallback_search") and is_fallback_download(kind, key)
+        ):
+            event = "import"
         if event is None:
             # media_server 是手动导入复用搜索处理器的旧标记，不是真正的 Webhook。
             source = params.get("webhookSource")
@@ -143,12 +166,10 @@ class TaskNotificationWorkflow:
                 event = "import_dispatch"
             elif kind == "incremental_refresh" or key.startswith("incremental-refresh:"):
                 event = "incremental_refresh"
-            elif kind in ("match_fallback_download", "download_comments") or key.startswith("match_fallback_comments_"):
+            elif kind == "match_fallback" or key.startswith("recent_fallback_"):
                 event = "match_fallback"
-            elif key.startswith("fallback-download:"):
-                event = "download_fallback"
-            elif kind == "predownload" or key.startswith("predownload-"):
-                event = "predownload"
+            elif kind == "fallback_search" or key.startswith("fallback-search:"):
+                event = "fallback_search"
             elif kind in ("tg_refresh", "refresh_episode", "full_refresh", "fill_missing") or key.startswith((
                 "refresh-episode-", "full-refresh-", "bulk-refresh-", "refresh-latest-", "fill-missing-",
             )):
@@ -168,8 +189,10 @@ class TaskNotificationWorkflow:
         if event in ("media_scan", "scheduled_task"):
             return event + ("_complete" if is_success else "_failed")
         if event in ("import", "auto_import", "webhook_import", "refresh", "incremental_refresh",
-                     "fallback_search", "download_fallback", "predownload", "match_fallback"):
+                     "fallback_search", "match_fallback"):
             result = getattr(task, "completion_result", {}) or {}
+            if is_success and event in ("import", "auto_import", "webhook_import") and is_skipped_import(result):
+                return None
             # 缺少计数不能推定为零；异常也不能冒充“暂无更新”。
             added = result.get("added_count")
             if (event == "incremental_refresh" and is_success and type(added) is int
@@ -181,9 +204,14 @@ class TaskNotificationWorkflow:
     async def emit_task_event(self, task: Task, is_success: bool, message: str = ""):
         """发射任务完成/失败的通知事件"""
         if not self.notifications:
+            telemetry.record('notification', sendOutcome='skipped', skipReason='disabled')
             return
         event_type = self.determine_event_type(task, is_success)
         if not event_type:
+            # 未映射的任务或无实际写入的导入，不应被诊断为投递失败。
+            result = getattr(task, 'completion_result', None)
+            skipped = is_success and isinstance(result, dict) and is_skipped_import(result)
+            telemetry.record('notification', sendOutcome='skipped', skipReason='no_write' if skipped else 'no_event')
             try:
                 if (is_success and (task.task_parameters or {}).get("notification_event") == "auto_import_dispatch"
                         and self.notifications.state.get_progress_messages(task.task_id)):
@@ -206,10 +234,11 @@ class TaskNotificationWorkflow:
             key = task.unique_key
             try:
                 async with self._db.transaction():
-                    if key.startswith("refresh-episode-"):
-                        # refresh-episode-{episodeId}：第三段是 episodeId
+                    if key.startswith(("refresh-episode-", "fallback-download:ep")):
+                        # 补弹幕任务复用单集刷新处理器，通知同样需要补齐来源和海报。
                         try:
-                            episode_id = int(key.split("-")[2])
+                            suffix = key.removeprefix("refresh-episode-").removeprefix("fallback-download:ep")
+                            episode_id = int(suffix.partition("-")[0])
                         except (ValueError, IndexError):
                             episode_id = None
                         if episode_id is not None:
@@ -346,7 +375,7 @@ class TaskNotificationWorkflow:
                 "source": params.get("provider", "") or params.get("providerName", ""),
                 "media_id": params.get("mediaId", "") or params.get("media_id", ""),
                 "tmdb_id": params.get("tmdbId", ""),
-                "media_type": params.get("type", "") or params.get("mediaType", ""),
+                "media_type": params.get("type") or params.get("mediaType") or params.get("media_type", ""),
                 "year": params.get("year"),
                 "finished_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
@@ -372,6 +401,7 @@ class TaskNotificationWorkflow:
                 "task_title": task.title,
                 "message": message,
                 "task_id": task.task_id,
+                "task_type": task.task_type,
                 "unique_key": task.unique_key or "",
                 "image_url": image_url,
                 "task_parameters": params,
@@ -380,4 +410,3 @@ class TaskNotificationWorkflow:
             })
         except Exception as e:
             self.logger.error(f"发射通知事件 {event_type} 失败: {e}")
-

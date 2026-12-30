@@ -1,4 +1,4 @@
-﻿import { Card, Form, Switch, Input, Button, Space, Tooltip, Select, Tag, InputNumber } from 'antd'
+import { Card, Form, Switch, Input, Button, Space, Tooltip, Select, Tag, InputNumber } from 'antd'
 import { useEffect, useState } from 'react'
 import { getMatchFallback, setMatchFallback, getMatchFallbackBlacklist, setMatchFallbackBlacklist, getMatchFallbackTokens, setMatchFallbackTokens, getPosterProxyTokens, setPosterProxyTokens, getTokenList, getSearchFallback, setSearchFallback, getConfig, setConfig } from '../../../apis'
 import { useMessage } from '../../../MessageContext'
@@ -187,7 +187,7 @@ export const MatchFallbackSetting = () => {
         <div className={isMobile ? "space-y-4" : ""} style={isMobile ? {} : { display: 'flex', gap: '16px', alignItems: 'flex-start' }}>
           {isMobile ? (
             <>
-              <div style={{ display: 'flex', gap: '16px', alignItems: 'flex-start', marginBottom: '16px' }}>
+              <div data-setup="fallback" style={{ display: 'flex', gap: '16px', alignItems: 'flex-start', marginBottom: '16px' }}>
                 <Form.Item
                   name="matchFallbackEnabled"
                   label={t('bullet.fallbackEnableMatch')}
@@ -315,25 +315,27 @@ export const MatchFallbackSetting = () => {
             </>
           ) : (
             <>
-              <Form.Item
-                name="matchFallbackEnabled"
-                label={t('bullet.fallbackEnableMatch')}
-                valuePropName="checked"
-                tooltip={t('bullet.fallbackEnableMatchTip')}
-                style={isMobile ? {} : { flex: 1 }}
-              >
-                <Switch />
-              </Form.Item>
+              <div data-setup="fallback" style={{ display: 'flex', gap: 16, flex: 2 }}>
+                <Form.Item
+                  name="matchFallbackEnabled"
+                  label={t('bullet.fallbackEnableMatch')}
+                  valuePropName="checked"
+                  tooltip={t('bullet.fallbackEnableMatchTip')}
+                  style={isMobile ? {} : { flex: 1 }}
+                >
+                  <Switch />
+                </Form.Item>
 
-              <Form.Item
-                name="searchFallbackEnabled"
-                label={t('bullet.fallbackEnableSearch')}
-                valuePropName="checked"
-                tooltip={t('bullet.fallbackEnableSearchTip')}
-                style={isMobile ? {} : { flex: 1 }}
-              >
-                <Switch />
-              </Form.Item>
+                <Form.Item
+                  name="searchFallbackEnabled"
+                  label={t('bullet.fallbackEnableSearch')}
+                  valuePropName="checked"
+                  tooltip={t('bullet.fallbackEnableSearchTip')}
+                  style={isMobile ? {} : { flex: 1 }}
+                >
+                  <Switch />
+                </Form.Item>
+              </div>
 
               <Form.Item
                 noStyle

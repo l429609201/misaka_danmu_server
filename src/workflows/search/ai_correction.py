@@ -18,6 +18,7 @@ async def correct_search_results(
     prefetched_metadata_results: Optional[Any] = None,
     prefetched_seasons_info: Optional[Any] = None,
     user: Any = None,
+    auxiliary_types: dict[str, str] | None = None,
 ) -> Dict[str, Any]:
     """组合统一 AI 映射能力，返回修正结果及统计信息。
 
@@ -34,6 +35,7 @@ async def correct_search_results(
         prefetched_metadata_results=prefetched_metadata_results,
         prefetched_seasons_info=prefetched_seasons_info,
         user=user,
+        auxiliary_types=auxiliary_types,
     )
 
 

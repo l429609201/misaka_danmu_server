@@ -52,7 +52,7 @@ async def match_fallback_download_task(
     """
     # 任务会话仅作为调度契约保留，业务流程自持短事务。
     try:
-        message = await execute_match_fallback_download(
+        added = await execute_match_fallback_download(
             {
                 "episodeId": episodeId, "real_anime_id": real_anime_id,
                 "provider": provider, "mediaId": mediaId,
@@ -70,4 +70,7 @@ async def match_fallback_download_task(
             retry_after_seconds=exc.retry_after_seconds,
             message=f"速率受限，将在 {exc.retry_after_seconds:.0f} 秒后自动重试...",
         ) from exc
-    raise TaskSuccess(message)
+    raise TaskSuccess(f'后备下载完成，共写入 {added} 条弹幕', result={
+        'comment_count': added, 'success_count': int(added > 0),
+        'episode_range': str(episode_number), 'skipped': not added,
+    })

@@ -12,13 +12,14 @@
  * 对话通过 SSE 接收增量消息，写操作通过服务端令牌确认卡单次执行。
  */
 import { useRef, useState, useCallback, useEffect, useMemo } from 'react'
-import { Drawer, Input, Button, Avatar, Dropdown, Collapse, message as antdMessage } from 'antd'
+import { Drawer, Input, Button, Dropdown, Collapse, message as antdMessage } from 'antd'
 import { SendOutlined, HistoryOutlined, PlusOutlined, DeleteOutlined, PaperClipOutlined, CopyOutlined, DownloadOutlined, LoadingOutlined, CheckCircleOutlined, CloseCircleOutlined, CloseOutlined, ToolOutlined, FullscreenOutlined, FullscreenExitOutlined } from '@ant-design/icons'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useTranslation } from 'react-i18next'
 import Cookies from 'js-cookie'
-import { AVATAR_IMG, getPetLabel } from './pet/petActions'
+import { getPetLabel } from './pet/petActions'
+import { PetPicker } from './pet/PetPicker'
 import { useAssistantChat } from './useAssistantChat'
 import { useAssistantSessions, createSessionId } from './useAssistantSessions'
 import { isSharedLibraryFileName } from './assistantCodePolicy'
@@ -99,7 +100,7 @@ function AssistantTimeline({ message, t, now, active }) {
   })
 }
 
-export function AssistantPanel({ open, onClose, machine, isMobile }) {
+export function AssistantPanel({ open, onClose, machine, isMobile, appearance }) {
   const { t } = useTranslation()
   // 欢迎语随语言变化（人设文案已 i18n）
   const WELCOME = useMemo(() => ({ role: 'bot', content: t('assistant.welcome') }), [t])
@@ -653,9 +654,9 @@ export function AssistantPanel({ open, onClose, machine, isMobile }) {
       closable={!isMobile}
       title={
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <Avatar className="assistant-title-avatar" src={AVATAR_IMG} size={36} />
+          <PetPicker appearance={appearance} />
           <div className="assistant-header-text" style={{ lineHeight: 1.2 }}>
-            <div style={{ fontWeight: 600 }}>{t('assistant.title')}</div>
+            <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{appearance.catalog?.persona?.name || t('assistant.title')}</div>
             <div className="assistant-header-status" style={{ fontSize: 12, opacity: 0.6 }}>{sending ? t('assistant.progressWaiting') : t('assistant.online')} · {getPetLabel(machine.state, t)}</div>
           </div>
         </div>

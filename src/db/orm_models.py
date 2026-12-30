@@ -4,7 +4,7 @@ from typing import Any, List, Optional
 
 from sqlalchemy import (
     BigInteger, Boolean, Column, DateTime, Enum, ForeignKey, Index, Integer,
-    String, TEXT, TypeDecorator, UniqueConstraint, DECIMAL, func
+    String, TEXT, TypeDecorator, UniqueConstraint, DECIMAL, false, func
 )
 from sqlalchemy.dialects.mysql import MEDIUMTEXT
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, validates
@@ -120,6 +120,9 @@ class Episode(Base):
     danmakuFilePath: Mapped[Optional[str]] = mapped_column("danmaku_file_path", String(1024))
     fetchedAt: Mapped[Optional[datetime]] = mapped_column("fetched_at", NaiveDateTime)
     commentCount: Mapped[int] = mapped_column("comment_count", Integer, default=0)
+    # 锁属于源内分集；版本用于识别下载期间先锁定再解锁的情况。
+    danmakuLocked: Mapped[bool] = mapped_column("danmaku_locked", Boolean, default=False, server_default=false())
+    lockVersion: Mapped[int] = mapped_column("lock_version", Integer, default=0, server_default="0")
     mediaServerEpisodeId: Mapped[Optional[str]] = mapped_column("media_server_episode_id", String(500))
 
     source: Mapped["AnimeSource"] = relationship(back_populates="episodes")

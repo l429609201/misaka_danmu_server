@@ -14,6 +14,8 @@ Docker 工具模块
 """
 
 import os
+import re
+import shlex
 import sys
 import signal
 import socket
@@ -267,16 +269,15 @@ def _detect_container_id_impl() -> Optional[str]:
                 container_id = data[index_first_slash:index_second_slash].strip()
                 # 验证提取的是否为有效的 64 位容器 ID
                 if len(container_id) == 64 and all(c in '0123456789abcdef' for c in container_id.lower()):
-                    logger.info(f"通过 /proc/self/mountinfo (resolv.conf) 获取到容器 ID: {container_id[:12]}")
+                    logger.debug("通过 resolv.conf 挂载识别当前容器")
                     return container_id
             # resolv.conf 方式失败时，回退到正则匹配
-            import re
             for line in data.splitlines():
                 if 'docker/containers/' in line or '/docker-' in line:
                     match = re.search(r'([0-9a-f]{64})', line)
                     if match:
                         container_id = match.group(1)
-                        logger.info(f"通过 /proc/self/mountinfo (正则) 获取到容器 ID: {container_id[:12]}")
+                        logger.debug("通过挂载记录识别当前容器")
                         return container_id
     except Exception as e:
         logger.debug(f"通过 /proc/self/mountinfo 获取容器 ID 失败: {e}")
@@ -292,7 +293,7 @@ def _detect_container_id_impl() -> Optional[str]:
                     if parts:
                         potential_id = parts[-1]
                         if len(potential_id) == 64 and all(c in '0123456789abcdef' for c in potential_id.lower()):
-                            logger.info(f"通过 /proc/self/cgroup 获取到容器 ID: {potential_id[:12]}")
+                            logger.debug("通过 cgroup 识别当前容器")
                             return potential_id
     except Exception as e:
         logger.debug(f"通过 /proc/self/cgroup 获取容器 ID 失败: {e}")
@@ -307,7 +308,7 @@ def _detect_container_id_impl() -> Optional[str]:
                 if parts:
                     potential_id = parts[-1]
                     if len(potential_id) == 64 and all(c in '0123456789abcdef' for c in potential_id.lower()):
-                        logger.info(f"通过 /proc/1/cpuset 获取到容器 ID: {potential_id[:12]}")
+                        logger.debug("通过 cpuset 识别当前容器")
                         return potential_id
     except Exception as e:
         logger.debug(f"通过 /proc/1/cpuset 获取容器 ID 失败: {e}")
@@ -316,7 +317,7 @@ def _detect_container_id_impl() -> Optional[str]:
     try:
         hostname = os.environ.get('HOSTNAME', '') or socket.gethostname()
         if len(hostname) == 12 and all(c in '0123456789abcdef' for c in hostname.lower()):
-            logger.info(f"通过 HOSTNAME 获取到容器 ID (短格式): {hostname}")
+            logger.debug("通过主机名识别当前容器")
             return hostname
     except Exception as e:
         logger.debug(f"通过 HOSTNAME 获取容器 ID 失败: {e}")
@@ -874,8 +875,6 @@ def recreate_container_with_image(
 
         logger.info(f"准备重建容器: name={name}, id={container_id[:12]}, new_image={new_image}")
 
-        import shlex  # noqa: F811
-
         # 检测是否为 Docker Compose 创建的容器
         labels = config.get('Labels', {})
         compose_service = labels.get('com.docker.compose.service')
@@ -914,8 +913,6 @@ def _recreate_via_compose(
     2. cd 到 Compose 工作目录
     3. docker compose up -d --force-recreate <service>
     """
-    import shlex
-
     compose_project = labels.get('com.docker.compose.project', '')
     # 获取 compose 配置文件路径（可能有多个，逗号分隔）
     compose_config_files = labels.get('com.docker.compose.project.config_files', '')
@@ -1131,4 +1128,3 @@ def _recreate_via_docker_run(
 
     yield {"status": "重建任务已启动，容器将在后台被替换", "progress": 95}
     yield {"status": "新容器启动后页面将自动刷新", "event": "DONE", "progress": 100}
-

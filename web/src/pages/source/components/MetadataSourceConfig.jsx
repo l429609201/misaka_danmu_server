@@ -8,12 +8,12 @@ import { useTranslation } from 'react-i18next'
 import {
   EyeInvisibleOutlined,
   EyeOutlined,
-  LockOutlined,
   QuestionCircleOutlined,
   KeyOutlined,
 } from '@ant-design/icons'
 import {
   getBangumiConfig,
+  setProviderConfig,
   getOAuthStatus,
   revokeOAuth,
   refreshOAuth,
@@ -25,6 +25,7 @@ import {
   getDoubanConfig,
 } from '../../../apis'
 import { useMessage } from '../../../MessageContext'
+import { RoutePaths } from '../../../general/RoutePaths'
 import { openOAuthPopup, getOAuthStateKey, isOAuthCompleteMessage } from '../../../utils/oauth'
 import { useModal } from '../../../ModalContext'
 import dayjs from 'dayjs'
@@ -35,11 +36,12 @@ import dayjs from 'dayjs'
  * @param {string} provider 后端注册的平台名
  * @param {string} callbackPath 回调路径，必须与平台登记的地址一致
  */
-async function startOAuthLogin(popupRef, provider, callbackPath, messageApi, t) {
+async function startOAuthLogin(popupRef, provider, callbackPath, messageApi, t, prepare) {
   try {
-    popupRef.current = await openOAuthPopup({ provider, callbackPath })
+    popupRef.current = await openOAuthPopup({ provider, callbackPath, prepare })
   } catch (error) {
     popupRef.current = null
+    if (error.errorFields) return // 表单已在对应字段显示校验错误
     if (error.code === 'popup-blocked') {
       messageApi.error(t('metadataConfig.popupBlocked'))
     } else if (error.code === 'empty-url') {
@@ -54,19 +56,29 @@ async function startOAuthLogin(popupRef, provider, callbackPath, messageApi, t) 
 /**
  * Bangumi 配置组件
  */
-export function BangumiConfig({ form }) {
+export function BangumiConfig({ form, links = {} }) {
   const { t } = useTranslation()
   const messageApi = useMessage()
   const { confirm: showModal } = useModal()
   const [authMode, setAuthMode] = useState('token') // 'token' or 'oauth'
   const [authInfo, setAuthInfo] = useState({})
-  const [showPassword, setShowPassword] = useState(false)
   const [showToken, setShowToken] = useState(false)
+  const defaultCallback = `${window.location.origin}${RoutePaths.BGM_OAUTH_CALLBACK}`
   // bangumi-data 离线索引状态
   const [bgmDataCount, setBgmDataCount] = useState(null)
   const [bgmDataSyncing, setBgmDataSyncing] = useState(false)
   const [bgmDataClearing, setBgmDataClearing] = useState(false)
   const oauthPopupRef = useRef(null)
+
+  // 授权只刷新账号状态，不用已保存的旧配置覆盖当前表单。
+  const loadAuth = async () => {
+    try {
+      const res = await getOAuthStatus('bangumi')
+      setAuthInfo(res.data || res)
+    } catch (error) {
+      messageApi.error(error.message)
+    }
+  }
 
   // 使用 ref 来存储当前状态，避免 useEffect 依赖导致重新加载
   const authModeRef = useRef(authMode)
@@ -89,10 +101,9 @@ export function BangumiConfig({ form }) {
     const handleMessage = (event) => {
       if (isOAuthCompleteMessage(event, 'bangumi', oauthPopupRef.current)) {
         sessionStorage.removeItem(getOAuthStateKey('bangumi'))
-        if (oauthPopupRef.current) {
-          oauthPopupRef.current.close()
-        }
-        loadConfig()
+        // 结果弹窗展示账号后自行关闭，父页面立即更新授权状态。
+        oauthPopupRef.current = null
+        loadAuth()
       }
     }
     window.addEventListener('message', handleMessage)
@@ -100,7 +111,7 @@ export function BangumiConfig({ form }) {
     // 定期检查授权状态并自动刷新 (每5分钟检查一次)
     const checkAuthInterval = setInterval(() => {
       if (authModeRef.current === 'oauth' && authInfoRef.current.isAuthenticated) {
-        loadConfig()
+        loadAuth()
       }
     }, 5 * 60 * 1000) // 5分钟
 
@@ -128,12 +139,10 @@ export function BangumiConfig({ form }) {
         bangumiToken: config.bangumiToken || '',
         bangumiClientId: config.bangumiClientId || '',
         bangumiClientSecret: config.bangumiClientSecret || '',
-        bangumiApiBaseUrl: config.bangumiApiBaseUrl || 'https://api.bgm.tv',
-        bangumiImageBaseUrl: config.bangumiImageBaseUrl || 'https://lain.bgm.tv',
+        bangumiRedirectUri: config.bangumiRedirectUri || defaultCallback,
         bangumiDataSyncEnabled: config.bangumiDataSyncEnabled ?? false,
         bangumiDataOfflineEnabled: config.bangumiDataOfflineEnabled ?? true,
         bangumiDataSyncCron: config.bangumiDataSyncCron || '0 4 * * *',
-        bangumiDataUrl: config.bangumiDataUrl || 'https://unpkg.com/bangumi-data@0.3/dist/data.json',
         authMode: mode, // 保存到表单中
       })
 
@@ -202,8 +211,17 @@ export function BangumiConfig({ form }) {
       oauthPopupRef.current.focus()
       return
     }
-    // Bangumi 开发者后台登记的是旧回调地址，必须保持一致
-    await startOAuthLogin(oauthPopupRef, 'bangumi', '/bgm-oauth-callback', messageApi, t)
+    // 同步打开窗口后再保存，仅提交授权字段，不改动手动令牌或同步任务。
+    await startOAuthLogin(oauthPopupRef, 'bangumi', RoutePaths.BGM_OAUTH_CALLBACK, messageApi, t, async () => {
+      const values = await form.validateFields(['bangumiClientId', 'bangumiClientSecret', 'bangumiRedirectUri'])
+      // 只在登录时要求应用凭据，允许未授权用户单独保存离线库等设置。
+      if (!values.bangumiClientId?.trim()) throw new Error(t('metadataConfig.inputAppId'))
+      if (!values.bangumiClientSecret?.trim()) throw new Error(t('metadataConfig.inputAppSecret'))
+      const redirect = new URL(values.bangumiRedirectUri || defaultCallback).href
+      await setProviderConfig('bangumi', { ...values, authMode: 'oauth', bangumiRedirectUri: redirect })
+      form.setFieldValue('bangumiRedirectUri', redirect)
+      return redirect
+    })
   }
 
   const handleLogout = () => {
@@ -213,7 +231,7 @@ export function BangumiConfig({ form }) {
       onOk: async () => {
         try {
           await revokeOAuth('bangumi')
-          loadConfig()
+          loadAuth()
           messageApi.success(t('metadataConfig.loggedOut'))
         } catch (error) {
           messageApi.error(`${t('metadataConfig.logoutFailed')}: ${error.message}`)
@@ -230,7 +248,7 @@ export function BangumiConfig({ form }) {
       const res = await refreshOAuth('bangumi')
       if (res.data?.success) {
         messageApi.success(t('metadataConfig.authRenewed'))
-        loadConfig()
+        loadAuth()
       } else {
         messageApi.error(res.data?.message || t('metadataConfig.renewFailedReauth'))
       }
@@ -250,29 +268,13 @@ export function BangumiConfig({ form }) {
             <div>{t('metadataConfig.bangumiDesc')}</div>
             <div className="text-xs space-y-1 mt-2">
               <div>• <span className="font-medium">Access Token</span>: {t('metadataConfig.bangumiTokenDescBody')}</div>
-              <div>• <span className="font-medium">OAuth 授权</span>: {t('metadataConfig.bangumiOAuthDescBody')}</div>
+              <div>• <span className="font-medium">{t('metadataConfig.oauthAuth')}</span>: {t('metadataConfig.bangumiOAuthDescBody')}</div>
             </div>
           </div>
         }
         type="info"
         showIcon
       />
-
-      <Form.Item
-        name="bangumiApiBaseUrl"
-        label={t('metadataConfig.apiDomain')}
-        tooltip={t('metadataConfig.bangumiApiDomainTip')}
-      >
-        <Input placeholder="https://api.bgm.tv" />
-      </Form.Item>
-
-      <Form.Item
-        name="bangumiImageBaseUrl"
-        label={t('metadataConfig.imageDomain')}
-        tooltip={t('metadataConfig.bangumiImageDomainTip')}
-      >
-        <Input placeholder="https://lain.bgm.tv" />
-      </Form.Item>
 
       {/* bangumi-data 离线索引 */}
       <div className="border rounded p-4 space-y-3">
@@ -326,14 +328,6 @@ export function BangumiConfig({ form }) {
           <Input placeholder="0 4 * * *" />
         </Form.Item>
 
-        <Form.Item
-          name="bangumiDataUrl"
-          label={t('metadataConfig.bgmDataUrl')}
-          tooltip={t('metadataConfig.bgmDataUrlTip')}
-          className="!mb-0"
-        >
-          <Input placeholder="https://unpkg.com/bangumi-data@0.3/dist/data.json" />
-        </Form.Item>
       </div>
 
       {/* 隐藏的 authMode 字段 */}
@@ -355,44 +349,29 @@ export function BangumiConfig({ form }) {
         />
       </Form.Item>
 
-      {/* OAuth 方式 */}
       {authMode === 'oauth' && (
         <>
-          <Form.Item
-            name="bangumiClientId"
-            label={
-              <span>
-                App ID{' '}
-                <a
-                  href="https://bgm.tv/dev/app"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <QuestionCircleOutlined />
-                </a>
-              </span>
-            }
-            tooltip={t('metadataConfig.appIdTip')}
-          >
+          <Form.Item name="bangumiClientId" label={<span>App ID{' '}
+            {links.bangumiClientId && <a href={links.bangumiClientId} target="_blank" rel="noopener noreferrer"><QuestionCircleOutlined /></a>}
+          </span>} tooltip={t('metadataConfig.appIdTip')} normalize={value => value.trim()}>
             <Input placeholder={t('metadataConfig.inputAppId')} />
           </Form.Item>
-
-          <Form.Item
-            name="bangumiClientSecret"
-            label="App Secret"
-            tooltip={t('metadataConfig.appSecretTip')}
-          >
-            <Input.Password
-              prefix={<LockOutlined />}
-              placeholder={t('metadataConfig.inputAppSecret')}
-              visibilityToggle={{
-                visible: showPassword,
-                onVisibleChange: setShowPassword,
-              }}
-              iconRender={(visible) =>
-                visible ? <EyeOutlined /> : <EyeInvisibleOutlined />
-              }
-            />
+          <Form.Item name="bangumiClientSecret" label="App Secret" tooltip={t('metadataConfig.appSecretTip')} normalize={value => value.trim()}>
+            <Input.Password autoComplete="new-password" placeholder={t('metadataConfig.inputAppSecret')} />
+          </Form.Item>
+          <Form.Item name="bangumiRedirectUri" label={t('metadataConfig.bgmCallback')}
+            extra={t('metadataConfig.bgmCallbackHint')}
+            rules={[{ validator: async (_, value) => {
+              if (!value) return
+              try {
+                const url = new URL(value)
+                if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password &&
+                  url.pathname.endsWith(RoutePaths.BGM_OAUTH_CALLBACK) && url.href === url.origin + url.pathname && url.href.length <= 512) return
+              } catch { /* 统一显示地址格式提示 */ }
+              throw new Error(t('metadataConfig.bgmInvalidCallback'))
+            } }]}>
+            <Input placeholder={defaultCallback} suffix={<Button type="link" size="small"
+              onClick={() => form.setFieldValue('bangumiRedirectUri', defaultCallback)}>{t('metadataConfig.bgmReset')}</Button>} />
           </Form.Item>
         </>
       )}
@@ -404,13 +383,13 @@ export function BangumiConfig({ form }) {
           label={
             <span>
               Access Token{' '}
-              <a
-                href="https://next.bgm.tv/demo/access-token"
+              {links.bangumiToken && <a
+                href={links.bangumiToken}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 <QuestionCircleOutlined />
-              </a>
+              </a>}
             </span>
           }
           tooltip={t('metadataConfig.accessTokenTip')}
@@ -533,6 +512,7 @@ export function BangumiConfig({ form }) {
                     )
                   )
                 })()}
+                <Button size="small" onClick={handleOAuthLogin}>{t('metadataConfig.reauth')}</Button>
                 <Button size="small" danger onClick={handleLogout}>
                   {t('metadataConfig.logout')}
                 </Button>
@@ -760,15 +740,8 @@ export function DoubanConfig({ form }) {
 /**
  * IMDb配置组件
  */
-export function ImdbConfig({ form }) {
+export function ImdbConfig() {
   const { t } = useTranslation()
-  const [useApi, setUseApi] = useState(true)
-
-  useEffect(() => {
-    // 从表单获取初始值
-    const initialValue = form.getFieldValue('imdbUseApi')
-    setUseApi(initialValue ?? true)
-  }, [form])
 
   return (
     <div className="space-y-4">
@@ -788,15 +761,10 @@ export function ImdbConfig({ form }) {
       />
 
       {/* 数据源选择 */}
-      <Form.Item label={t('metadataConfig.dataSource')}>
+      <Form.Item name="imdbUseApi" valuePropName="checked" label={t('metadataConfig.dataSource')}>
         <Switch
           checkedChildren={t('metadataConfig.thirdPartyApi')}
           unCheckedChildren={t('metadataConfig.officialWebsite')}
-          checked={useApi}
-          onChange={(checked) => {
-            setUseApi(checked)
-            form.setFieldValue('imdbUseApi', checked)
-          }}
         />
       </Form.Item>
 
@@ -838,7 +806,6 @@ export function TraktConfig({ form }) {
     const handleMessage = (event) => {
       if (isOAuthCompleteMessage(event, 'trakt', oauthPopupRef.current)) {
         sessionStorage.removeItem(getOAuthStateKey('trakt'))
-        if (oauthPopupRef.current && !oauthPopupRef.current.closed) oauthPopupRef.current.close()
         oauthPopupRef.current = null
         loadAuth()
         messageApi.success(t('metadataConfig.traktAuthSuccess'))

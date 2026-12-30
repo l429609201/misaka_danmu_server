@@ -38,6 +38,12 @@ import { useTranslation } from 'react-i18next'
 
 export const Token = ({ domain }) => {
   const { t } = useTranslation()
+  // 未指定服务地址时只复制凭据，不能把管理端访问地址当作播放器地址。
+  const copyToken = token => {
+    const base = domain?.trim().replace(/\/+$/, '')
+    copy(base ? `${base}/api/v1/${token}` : token)
+    messageApi.success(t('bullet.tokenCopySuccess'))
+  }
   const [loading, setLoading] = useState(false)
   const [tokenList, setTokenList] = useState([])
   const [isModalOpen, setIsModalOpen] = useState(false)
@@ -272,12 +278,7 @@ export const Token = ({ domain }) => {
             <Tooltip title={t('bullet.tokenTipCopy')}>
               <span
                 className="cursor-pointer hover:text-primary text-gray-600 dark:text-gray-400"
-                onClick={() => {
-                  copy(
-                    `${domain || window.location.origin}/api/v1/${record.token}`
-                  )
-                  messageApi.success(t('bullet.tokenCopySuccess'))
-                }}
+                onClick={() => copyToken(record.token)}
               >
                 <MyIcon icon="copy" size={20}></MyIcon>
               </span>
@@ -441,7 +442,7 @@ export const Token = ({ domain }) => {
         title={t('bullet.tokenCardTitle')}
         extra={
           <>
-            <Button type="primary" onClick={() => handleOpenModal(false)}>
+            <Button data-setup="token" type="primary" onClick={() => handleOpenModal(false)}>
               {t('bullet.tokenAddBtn')}
             </Button>
           </>
@@ -518,12 +519,7 @@ export const Token = ({ domain }) => {
                   <Button
                     size="small"
                     icon={<MyIcon icon="copy" size={16} />}
-                    onClick={() => {
-                      copy(
-                        `${domain || window.location.origin}/api/v1/${record.token}`
-                      )
-                      messageApi.success(t('bullet.tokenCopySuccess'))
-                    }}
+                    onClick={() => copyToken(record.token)}
                   >
                     {t('bullet.tokenCopyBtn')}
                   </Button>

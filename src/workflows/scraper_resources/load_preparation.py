@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -128,7 +129,6 @@ class ScraperLoadPreparation:
         logger = logging.getLogger(__name__)
         
         # 创建临时目录
-        import tempfile
         temp_dir = Path(tempfile.mkdtemp(prefix="scraper_restore_"))
         
         try:
@@ -163,27 +163,11 @@ class ScraperLoadPreparation:
                 for name, reason_str in rejected_sources.items():
                     logger.error(f"备份的弹幕源 {name} 校验未通过: {reason_str}")
             
-            if not valid_sources:
-                logger.error("备份目录中没有任何弹幕源通过校验，中止恢复")
+            # 不能把部分损坏的备份标为已恢复；ABI 后缀不属于源名称。
+            if rejected_sources or not valid_sources or set(valid_sources) != set(backup_manifest['sources']):
+                logger.error("备份不完整，中止恢复并保留运行目录")
                 return
-            
-            logger.info(f"校验通过: {len(valid_sources)} 个源，拒绝 {len(rejected_sources)} 个源")
-
-            # 第三步：将通过校验的文件复制到运行目录
-            logger.info("正在将已校验的文件复制到运行目录...")
-            copied_to_run = 0
-            for source_name in valid_sources.keys():
-                for file in self._fs.resource_iterdir(temp_dir):
-                    if ScraperVersionManager.is_scraper_binary(file) and file.stem == source_name:
-                        self._fs.resource_copy2(file, scrapers_dir / file.name)
-                        copied_to_run += 1
-                        break
-            
-            # 同时复制 manifest（只保留通过校验的源）
-            verified_manifest = dict(backup_manifest or {})
-            verified_manifest["sources"] = valid_sources
-            ScraperVersionManager.save_manifest(verified_manifest, scrapers_dir)
-            copied_to_run += 1
+            copied_to_run = ScraperVersionManager.copy_scraper_files(temp_dir, scrapers_dir, clear_dst=True)
 
             logger.info(f"备份恢复完成 - 已复制 {copied_to_run} 个已校验文件，当前版本: {backup_version}")
             

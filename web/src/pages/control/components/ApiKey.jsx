@@ -63,9 +63,9 @@ export const ApiKey = () => {
     <div className="my-6">
       <Card title={t('control.apiKeyCardTitle')} loading={loading}>
         <div className="mb-4">
-          {t('control.apiKeyDescPrefix')} <Typography.Text code>/api/control/*</Typography.Text> {t('control.apiKeyDescMid')} <Typography.Text code>/api/mcp</Typography.Text> {t('control.apiKeyDescSuffix')}
+          {t('control.apiKeyDescPrefix')} <Typography.Text code>POST /api/control/{'{domain}'}</Typography.Text> {t('control.apiKeyDescMid')} <Typography.Text code>/api/mcp</Typography.Text> {t('control.apiKeyDescSuffix')}
           <div className="mt-2 text-xs text-gray-500 dark:text-gray-400">
-            {t('control.apiKeyAuthPrefix')} <Typography.Text code>?api_key=key</Typography.Text> {t('control.apiKeyAuthMid')} <Typography.Text code>X-API-KEY: key</Typography.Text> {t('control.apiKeyAuthSuffix')}
+            {t('control.apiKeyAuthPrefix')} <Typography.Text code>X-API-KEY: &lt;key&gt;</Typography.Text> {t('control.apiKeyAuthSuffix')}
           </div>
         </div>
         {isMobile ? (

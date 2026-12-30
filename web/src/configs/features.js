@@ -62,7 +62,7 @@ export const FEATURES = [
     id: 'task-running',
     titleKey: 'features.taskRunning.title',
     descKey: 'features.taskRunning.desc',
-    keywords: ['进行中的任务', '任务', '进度', 'task', 'running', '导入任务'],
+    keywords: ['进行中的任务', '任务', '进度', 'task', 'running', '导入任务', '性能诊断', '效能診斷', 'diagnostics', '分段耗时'],
     path: '/task', tabKey: 'task', icon: 'tongji-jinhangzhongderenwushuliang',
   },
   {
@@ -268,14 +268,14 @@ export const FEATURES = [
     id: 'control-mcp',
     titleKey: 'features.controlMcp.title',
     descKey: 'features.controlMcp.desc',
-    keywords: ['mcp', 'model context protocol', 'ai工具'],
+    keywords: ['mcp', 'model context protocol', 'ai工具', 'operation_catalog', '领域工具'],
     path: '/control', tabKey: 'mcp', icon: 'MCP',
   },
   {
     id: 'control-apidoc',
     titleKey: 'features.controlApidoc.title',
     descKey: 'features.controlApidoc.desc',
-    keywords: ['api文档', 'apidoc', 'swagger', '接口文档'],
+    keywords: ['api文档', 'apidoc', 'swagger', '接口文档', '领域接口', 'catalog', 'action', 'arguments', 'POST'],
     path: '/control', tabKey: 'apidoc', icon: 'kuaijierukou_apiwendang',
   },
 
@@ -356,6 +356,13 @@ export const FEATURES = [
     descKey: 'features.automatchRecognition.desc',
     keywords: ['ai识别', '识别增强', '别名纠错', '别名扩展', '名称转换', 'ai recognition', '简繁'],
     path: '/ai', tabKey: 'recognition', anchor: 'feat-ai-recognition', icon: 'ai1',
+  },
+  {
+    id: 'setting-rust',
+    titleKey: 'features.settingRust.title',
+    descKey: 'features.settingRust.desc',
+    keywords: ['rust', 'native', 'acceleration', '原生加速', '性能', '統計', '统计', '回退'],
+    path: '/setting', tabKey: 'rust', icon: 'canshupeizhi',
   },
   {
     id: 'setting-security',

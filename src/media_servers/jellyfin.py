@@ -59,60 +59,65 @@ class JellyfinMediaServer(BaseMediaServer):
     ) -> List[MediaItem]:
         """获取媒体库中的所有项(包括季度和集数)"""
         try:
-            # 对于电影库,需要使用Recursive=true来获取所有电影
-            # 对于电视剧库,使用Recursive=true获取所有剧集,然后手动获取季度和集数
             params = {
                 'ParentId': library_id,
                 'Recursive': 'true',  # 使用递归获取所有项
-                'Fields': 'ProviderIds,ProductionYear,Overview',
+                'Fields': 'ProviderIds,ProductionYear,Overview,ParentId',
+                'StartIndex': 0,
+                'Limit': 500,
             }
 
             # 根据类型过滤
             if media_type == 'movie':
                 params['IncludeItemTypes'] = 'Movie'
             elif media_type == 'tv_series':
-                params['IncludeItemTypes'] = 'Series'
+                params['IncludeItemTypes'] = 'Series,Episode'
+            else:
+                params['IncludeItemTypes'] = 'Movie,Series,Episode'
 
-            data = await self._request('GET', '/Items', params=params)
+            # 按返回条数翻页，按 Jellyfin ID 去重
+            library_items = {}
+            while True:
+                data = await self._request('GET', '/Items', params=params.copy())
+                page = data['Items']
+                previous_count = len(library_items)
+                for item in page:
+                    library_items[item['Id']] = item
+
+                params['StartIndex'] += len(page)
+                total = data.get('TotalRecordCount')
+                if total is not None and params['StartIndex'] >= total:
+                    break
+                if total is None and len(page) < params['Limit']:
+                    break
+                if len(library_items) == previous_count:
+                    raise RuntimeError('Jellyfin 分页未返回新的媒体项')
+
             items = []
-
-            for item in data.get('Items', []):
+            for item in library_items.values():
                 item_type = item.get('Type')
 
                 if item_type == 'Movie':
                     items.append(self._parse_movie(item, library_id))
-                elif item_type == 'Series':
-                    # 只获取剧集的所有集,不添加剧集本身和季度
-                    # 因为前端会自动根据集来构建树形结构
-                    series_id = item.get('Id')
-                    series_name = item.get('Name')
-                    series_year = item.get('ProductionYear')
-                    series_tmdb_id = item.get('ProviderIds', {}).get('Tmdb')
-                    series_tvdb_id = item.get('ProviderIds', {}).get('Tvdb')
-                    series_imdb_id = item.get('ProviderIds', {}).get('Imdb')
-                    series_poster = self._get_image_url(series_id, 'Primary')
+                elif item_type == 'Episode':
+                    # 季号和集号均可为 0
+                    if (item.get('ParentIndexNumber') is None
+                            or item.get('IndexNumber') is None):
+                        continue
 
-                    # 获取所有季度
-                    seasons = await self.get_tv_seasons(series_id)
-                    for season in seasons:
-                        # 获取该季度的所有集
-                        episodes = await self.get_season_episodes(
-                            series_id,
-                            season['season_number'],
-                            library_id,
-                            series_name,
-                            series_year,
-                            series_tmdb_id,
-                            series_tvdb_id,
-                            series_imdb_id,
-                            series_poster
-                        )
-                        items.extend(episodes)
+                    # 分集可能先于所属剧集返回，收齐后再补全作品信息
+                    series = library_items.get(item.get('SeriesId'))
+                    if series:
+                        item = item.copy()
+                        item['ProviderIds'] = series.get('ProviderIds') or {}
+                        item['SeriesName'] = series.get('Name') or item.get('SeriesName')
+                        item['ProductionYear'] = series.get('ProductionYear') or item.get('ProductionYear')
+                    items.append(self._parse_episode(item, library_id))
 
             return items
         except Exception as e:
             self.logger.error(f"获取Jellyfin媒体库项失败: {e}")
-            return []
+            raise
 
     async def search_items(
         self,

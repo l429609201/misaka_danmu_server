@@ -5,12 +5,15 @@ from enum import Enum
 from typing import List, Optional
 from pydantic import BaseModel, Field
 
+from src.schemas.media_types import to_form_type
+
 
 class ImportCounts(BaseModel):
     """本次任务实际获取条数与提交后的净增长条数。"""
 
     comment_count: int = 0
     added_count: int = 0
+    locked_skipped_count: int = 0
     # 成功写入的集号范围，与请求中选择的集数区分。
     episode_range: str = ""
 
@@ -35,6 +38,12 @@ class AutoImportMediaType(str, Enum):
     """自动导入媒体类型"""
     TV_SERIES = "tv_series"
     MOVIE = "movie"
+
+    @classmethod
+    def from_category(cls, category: Optional[str]) -> Optional["AutoImportMediaType"]:
+        """将来源分类转换为搜索形态；OVA、其他和未知分类不强制限定形态。"""
+        form = to_form_type(category)
+        return cls(form) if form in (cls.TV_SERIES, cls.MOVIE) else None
 
 
 class AutoImportSearchType(str, Enum):
@@ -86,4 +95,3 @@ class ControlAutoImportRequest(BaseModel):
     mediaType: Optional[AutoImportMediaType] = Field(None, description="媒体类型: tv_series/movie")
     preassignedAnimeId: Optional[int] = Field(None, description="预分配的anime_id（用于匹配后备）")
     enableIncrementalRefresh: Optional[bool] = Field(None, description="任务完成后是否自动开启增量追更")
-

@@ -407,10 +407,9 @@ class ScraperVersionManager:
             get_file_storage_service().resource_mkdir(target_dir, parents=True, exist_ok=True)
             manifest_file = target_dir / ScraperVersionManager.MANIFEST_FILENAME
 
-            get_file_storage_service().resource_write_text(manifest_file,
-                json.dumps(manifest, indent=2, ensure_ascii=False),
-                encoding='utf-8'
-            )
+            get_file_storage_service().publish_resources({
+                manifest_file: json.dumps(manifest, indent=2, ensure_ascii=False).encode('utf-8'),
+            })
 
             logger.info(f"已保存 manifest 到: {manifest_file}")
             return True
@@ -799,11 +798,63 @@ class ScraperVersionManager:
     _BINARY_SUFFIXES = frozenset((".so", ".pyd"))
 
     @staticmethod
+    def publish_incremental(
+        stage: Path, live: Path, backup: Path, package: dict, *, first: bool, branch: str,
+    ) -> int:
+        """将未变化的运行文件与本次下载合成完整候选包，校验后一次发布。"""
+        fs = get_file_storage_service()
+        platform = ScraperVersionManager.get_platform_key()
+        entries = package.get('resources') or package.get('sources') or {}
+        expected = {}
+        for name, entry in entries.items():
+            path = (entry.get('files') or {}).get(platform)
+            if not path:
+                continue
+            filename = Path(path).name
+            if filename.split('.')[0] != name or Path(filename).suffix not in ScraperVersionManager._BINARY_SUFFIXES:
+                raise ValueError(f'弹幕源名称与文件不匹配：{name}')
+            if not fs.resource_is_file(stage / filename):
+                # 只从运行目录复用，禁止相信历史版本文件中缓存的哈希。
+                fs.resource_copy2(live / filename, stage / filename)
+            expected[filename] = name
+        actual = {f.name for f in fs.resource_iterdir(stage) if f.suffix in ScraperVersionManager._BINARY_SUFFIXES}
+        if not expected or actual != expected.keys():
+            raise ValueError('增量更新文件集合与本平台清单不一致')
+        # 增量包可能只列变化源；保留已有权威清单中其余源，并与新文件一起复验。
+        sources = {name: dict(entries[name], filename=file) for file, name in expected.items()}
+        previous = ScraperVersionManager.load_manifest(live) or {}
+        for item in fs.resource_iterdir(live) if fs.resource_is_dir(live) else ():
+            if not ScraperVersionManager.is_scraper_binary(item):
+                continue
+            name = item.name.split('.')[0]
+            if name in sources:
+                continue
+            entry = (previous.get('sources') or {}).get(name)
+            if not entry:
+                raise ValueError(f'原有弹幕源缺少校验依据：{name}，请使用全量更新')
+            fs.resource_copy2(item, stage / item.name)
+            sources[name] = dict(entry, filename=item.name)
+        manifest = {
+            'version': package.get('version'), 'platform': platform, 'branch': branch,
+            'updated_at': datetime.now().isoformat(),
+            'min_server_version': package.get('min_server_version') or package.get('min_fetchable_version'),
+            'sources': sources,
+        }
+        verified, rejected = ScraperVersionManager.finalize_verified_manifest(manifest, stage)
+        if not manifest['version'] or rejected or not verified or verified['sources'].keys() != sources.keys():
+            raise ValueError(f'增量包校验未全部通过：{rejected}')
+        if not ScraperVersionManager.save_manifest(verified, stage):
+            raise OSError('暂存增量包清单失败')
+        return ScraperVersionManager.copy_scraper_files(stage, backup, clear_dst=True, mirror_dir=live if first else None)
+
+    @staticmethod
     def copy_scraper_files(
         src_dir: Path,
         dst_dir: Path,
         *,
         clear_dst: bool = False,
+        mirror_dir: Optional[Path] = None,
+        verified_manifest: Optional[Dict[str, Any]] = None,
     ) -> int:
         """在两个目录之间搬运弹幕源文件。
 
@@ -818,32 +869,41 @@ class ScraperVersionManager:
         Args:
             src_dir:   来源目录（运行目录、备份目录或临时目录均可）
             dst_dir:   目标目录（会自动 mkdir -p）
-            clear_dst: True = 复制前先清空目标目录中的同类文件
-                       （用于备份场景，保证目标只含最新版本；
-                        恢复场景不建议开启，以免清空后复制中途失败导致两头都空）。
+            clear_dst: 随发布移除旧包多余文件，不提前清空。
+            mirror_dir: 可选第二个部署目录，与主目录一起成功或补偿。
 
         Returns:
             实际复制的文件数
         """
 
-        get_file_storage_service().resource_mkdir(dst_dir, parents=True, exist_ok=True)
-
+        fs = get_file_storage_service()
         manifest_name = ScraperVersionManager.MANIFEST_FILENAME
-
-        if clear_dst:
-            for f in get_file_storage_service().resource_iterdir(dst_dir):
-                if get_file_storage_service().resource_is_file(f) and (
-                    f.name == manifest_name
-                    or f.suffix in ScraperVersionManager._BINARY_SUFFIXES
-                ):
-                    get_file_storage_service().resource_unlink(f, missing_ok=True)
-
-        copied = 0
-        for f in get_file_storage_service().resource_iterdir(src_dir):
-            if not get_file_storage_service().resource_is_file(f):
+        binaries = {f.name: f for f in fs.resource_iterdir(src_dir)
+                    if f.suffix in ScraperVersionManager._BINARY_SUFFIXES and fs.resource_is_file(f)}
+        if not binaries:
+            return 0
+        has_manifest = verified_manifest is not None or fs.resource_is_file(src_dir / manifest_name)
+        changes: dict[Path, Path | bytes | None] = {}
+        for directory in (dst_dir, mirror_dir):
+            if directory is None:
                 continue
-            if f.name == manifest_name or f.suffix in ScraperVersionManager._BINARY_SUFFIXES:
-                get_file_storage_service().resource_copy2(f, dst_dir / f.name)
-                copied += 1
-
-        return copied
+            fs.resource_mkdir(directory, parents=True, exist_ok=True)
+            changes.update({directory / name: source for name, source in binaries.items()})
+            if clear_dst:
+                # 清单与旧版元数据必须一起切换，失败时一并还原。
+                if has_manifest:
+                    for legacy in ('package.json', 'versions.json'):
+                        if fs.resource_is_file(directory / legacy):
+                            changes[directory / legacy] = None
+                for old in fs.resource_iterdir(directory):
+                    if old.name not in binaries and ScraperVersionManager.is_scraper_binary(old):
+                        changes[old] = None
+            # 保证备份先成为完整可恢复版本，再切换运行目录。
+            if has_manifest:
+                # 手动备份的合并清单和二进制必须在同一次发布中切换。
+                changes[directory / manifest_name] = (src_dir / manifest_name if verified_manifest is None
+                    else json.dumps(verified_manifest, ensure_ascii=False, indent=2).encode('utf-8'))
+            elif clear_dst:
+                changes[directory / manifest_name] = None
+        fs.publish_resources(changes)
+        return len(binaries) + int(has_manifest)

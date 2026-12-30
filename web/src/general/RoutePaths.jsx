@@ -2,6 +2,7 @@ export const RoutePaths = {
   HOME: '/',
   SEARCH: '/search',
   API_TEST: '/api-test',
+  INITIALIZE: '/initialize',
   LOGIN: '/login',
   LIBRARY: '/library',
   TASK: '/task',

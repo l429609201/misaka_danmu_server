@@ -1,21 +1,19 @@
 """
 外部控制API - Token管理路由
-包含: /tokens/*
 """
 
 import secrets
 from typing import List
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import HTTPException, status
 
 from src.schemas.control import ControlActionResponse, ControlApiTokenUpdate
 from src.schemas.ui_models import ApiTokenInfo, ApiTokenCreate, ApiTokenAccessLog
 from src.services.service_container import get_database_service
+from .registry import operation
 
-router = APIRouter()
 
-
-@router.get("/tokens", response_model=List[ApiTokenInfo], summary="获取所有Token")
+@operation("system", "listTokens", 200, "敏读", response_model=List[ApiTokenInfo], summary='获取所有Token')
 async def get_tokens() -> List[ApiTokenInfo]:
     """获取所有为dandanplay客户端创建的API Token。"""
     db = get_database_service()
@@ -24,7 +22,7 @@ async def get_tokens() -> List[ApiTokenInfo]:
         return [ApiTokenInfo.model_validate(t, from_attributes=True) for t in tokens]
 
 
-@router.post("/tokens", response_model=ApiTokenInfo, status_code=201, summary="创建Token")
+@operation("system", "createToken", 201, "高危", response_model=ApiTokenInfo, summary='创建Token')
 async def create_token(
     payload: ApiTokenCreate
 ) -> ApiTokenInfo:
@@ -42,7 +40,7 @@ async def create_token(
         return ApiTokenInfo.model_validate(new_token, from_attributes=True)
 
 
-@router.get("/tokens/{tokenId}", response_model=ApiTokenInfo, summary="获取单个Token详情")
+@operation("system", "tokenDetail", 200, "敏读", response_model=ApiTokenInfo, summary='获取单个Token详情')
 async def get_token(tokenId: int) -> ApiTokenInfo:
     """获取指定 Token 的详情。"""
     db = get_database_service()
@@ -53,7 +51,7 @@ async def get_token(tokenId: int) -> ApiTokenInfo:
         return ApiTokenInfo.model_validate(token, from_attributes=True)
 
 
-@router.get("/tokens/{tokenId}/logs", response_model=List[ApiTokenAccessLog], summary="获取Token访问日志")
+@operation("system", "tokenLogs", 200, "敏读", response_model=List[ApiTokenAccessLog], summary='获取Token访问日志')
 async def get_token_logs(
     tokenId: int
 ) -> List[ApiTokenAccessLog]:
@@ -65,7 +63,7 @@ async def get_token_logs(
         return [ApiTokenAccessLog.model_validate(log, from_attributes=True) for log in logs]
 
 
-@router.put("/tokens/{tokenId}/toggle", response_model=ControlActionResponse, summary="启用/禁用Token")
+@operation("system", "toggleToken", 200, "高危", response_model=ControlActionResponse, summary='启用/禁用Token')
 async def toggle_token(tokenId: int) -> dict[str, str]:
     """切换 API Token 的启用状态。"""
     db = get_database_service()
@@ -77,7 +75,7 @@ async def toggle_token(tokenId: int) -> dict[str, str]:
     return {"message": message}
 
 
-@router.put("/tokens/{tokenId}", response_model=ControlActionResponse, summary="更新Token信息")
+@operation("system", "updateToken", 200, "高危", response_model=ControlActionResponse, summary='更新Token信息')
 async def update_token(
     tokenId: int,
     payload: ControlApiTokenUpdate
@@ -96,7 +94,7 @@ async def update_token(
     return {"message": "Token信息更新成功"}
 
 
-@router.post("/tokens/{tokenId}/reset", response_model=ControlActionResponse, summary="重置Token调用次数")
+@operation("system", "resetTokenUsage", 200, "高危", response_model=ControlActionResponse, summary='重置Token调用次数')
 async def reset_token_counter(
     tokenId: int
 ) -> dict[str, str]:
@@ -109,7 +107,7 @@ async def reset_token_counter(
     return {"message": "Token调用次数已重置为0"}
 
 
-@router.delete("/tokens/{tokenId}", response_model=ControlActionResponse, summary="删除Token")
+@operation("system", "deleteToken", 200, "高危", response_model=ControlActionResponse, summary='删除Token')
 async def delete_token(tokenId: int) -> dict[str, str]:
     """删除指定的 API Token。"""
     db = get_database_service()

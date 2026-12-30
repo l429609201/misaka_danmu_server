@@ -3,11 +3,12 @@
 from datetime import datetime
 from typing import Dict
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, or_, select
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..orm_models import (
-    Anime, AnimeSource, CacheData, MediaItem,
+    Anime, AnimeSource, ApiToken, CacheData, MediaItem,
     Episode, MediaServer, MetadataSource, NotificationChannel,
     ScheduledTask, Scraper, TaskHistory,
 )
@@ -15,6 +16,27 @@ from ..orm_models import (
 
 class HealthQueryRepository:
     """集中处理健康总览跨表统计，避免 API 直接构造 SQL。"""
+
+    async def probe_connection(self) -> bool:
+        """验证当前连接能执行查询，不读取任何业务记录。"""
+        return await self._session.scalar(select(1)) == 1
+
+    async def inspect_core_schema(self) -> dict[str, list[str]]:
+        """只核对应用核心模型要求的表列；不返回数据库中额外的表或列。"""
+        def compare(connection: Connection) -> dict[str, list[str]]:
+            inspector = inspect(connection)
+            tables, columns = [], []
+            for model in (Anime, AnimeSource, Episode, TaskHistory):
+                table = model.__table__
+                if not inspector.has_table(table.name):
+                    tables.append(table.name)
+                    continue
+                actual = {col['name'] for col in inspector.get_columns(table.name)}
+                columns.extend(f'{table.name}.{col.name}' for col in table.columns if col.name not in actual)
+            return {'missingTables': tables, 'missingColumns': columns}
+
+        connection = await self._session.connection()
+        return await connection.run_sync(compare)
 
     async def get_capacity_counts(self) -> Dict[str, int]:
         """通过独立计数子查询返回容量快照，避免跨表联接放大计数。"""
@@ -28,6 +50,20 @@ class HealthQueryRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def get_setup_flags(self, now: datetime) -> Dict[str, bool]:
+        """只查询是否存在记录，不加载密钥，也不对大表做全量计数。"""
+        valid_token = select(1).select_from(ApiToken).where(
+            ApiToken.isEnabled.is_(True),
+            or_(ApiToken.expiresAt.is_(None), ApiToken.expiresAt >= now),
+        ).exists()
+        # 禁用或过期的令牌也代表已配置过；默认源和启动任务不作为使用痕迹。
+        existing = or_(*(
+            select(1).select_from(model).exists()
+            for model in (ApiToken, Anime, AnimeSource, Episode, MediaItem, MediaServer)
+        ))
+        result = await self._session.execute(select(valid_token.label("token"), (~existing).label("fresh")))
+        return dict(result.mappings().one())
 
     async def get_config_counts(self) -> Dict[str, int]:
         """使用独立标量子查询统计配置，避免多表联接导致计数放大。"""

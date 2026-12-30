@@ -67,6 +67,7 @@ class TaskQueryRepository:
         page: int = 1,
         page_size: int = 20,
         sort_by: str = "createdAt",
+        cursor: Optional[int] = None,
     ) -> Dict[str, Any]:
         """分页读取任务；播报按更新时间查询，普通列表保持创建时间顺序。"""
         # 历史表只存 title；系统任务标识由响应模型沿用默认值。
@@ -96,7 +97,7 @@ class TaskQueryRepository:
         stmt = (
             select(TaskHistory).where(*conditions)
             .order_by(desc(order_field), desc(TaskHistory.taskId))
-            .offset((page - 1) * page_size).limit(page_size)
+            .offset((page - 1) * page_size if cursor is None else cursor).limit(page_size)
         )
         tasks = (await self._session.execute(stmt)).scalars().all()
         return {
@@ -395,6 +396,7 @@ class TaskQueryRepository:
         stmt = (
             select(
                 TaskHistory.taskId.label("taskId"),
+                TaskHistory.parentTaskId.label("parentTaskId"),
                 func.coalesce(TaskStateCache.taskType, TaskHistory.taskType).label("taskType"),
                 func.coalesce(TaskStateCache.taskParameters, TaskHistory.taskParameters).label("taskParameters"),
                 TaskHistory.title.label("title"),
@@ -436,6 +438,7 @@ class TaskQueryRepository:
         return [
             {
                 "taskId": t.taskId,
+                "parentTaskId": t.parentTaskId,
                 "taskType": t.taskType,
                 "taskParameters": t.taskParameters,
                 "title": t.title,
@@ -676,9 +679,9 @@ class TaskQueryRepository:
             return (None, "失败")
 
         # 尝试从描述中解析执行任务ID
-        # 描述格式示例: "已触发执行任务: abc-123-def"
+        # 兼容调度任务和自动导入（库内源、最佳匹配源）的成功描述
         if description:
-            match = re.search(r"已触发执行任务:\s*([a-f0-9\-]+)", description)
+            match = re.search(r"(?:已触发执行任务|执行任务ID):\s*([a-f0-9\-]+)", description)
             if match:
                 execution_task_id = match.group(1)
                 # 查询执行任务的状态

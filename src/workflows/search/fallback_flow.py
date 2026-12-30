@@ -18,6 +18,7 @@ from src.services.service_container import (
     get_title_recognition_manager,
 )
 from src.services.config_service import get_config_service
+from src.utils.diagnostics import telemetry
 from src.workflows.comments.output_flow import apply_output_config
 from src.workflows.dandan.helpers import get_db_cache
 from src.schemas.dandan.constants import COMMENTS_FETCH_CACHE_PREFIX
@@ -28,7 +29,7 @@ logger = logging.getLogger(__name__)
 async def handle_search_fallback_comments(
     episodeId: int,
     token: str,
-    session: AsyncSession,
+    session: Optional[AsyncSession],
     async_mode: bool = False,
     chConvert: int = 0,
 ) -> Optional[DandanCommentsResponse]:
@@ -43,6 +44,7 @@ async def handle_search_fallback_comments(
     """
     # 已有后备任务的原始缓存也必须使用统一输出配置；不新增网络下载业务。
     cached_comments = await get_db_cache(session, COMMENTS_FETCH_CACHE_PREFIX, f'comments_{episodeId}')
+    telemetry.record('cache', lookupKind='comments', region='default', cacheLayer='dandan', hit=bool(cached_comments))
     if cached_comments:
         processed = await apply_output_config(cached_comments, get_config_service(), chConvert)
         return DandanCommentsResponse(count=len(processed), comments=processed)

@@ -28,9 +28,10 @@ async def create_initial_admin_user(
         return
 
     async with database_service.transaction():
-        existing_user = await database_service.user.get_by_username(username)
+        # 首次安装只允许在空用户表创建账户，避免连接旧库时追加管理员。
+        existing_user = await database_service.user.get_first_user()
         if existing_user:
-            logger.info("管理员用户 '%s' 已存在，跳过创建。", username)
+            logger.info("数据库已有用户，跳过初始管理员创建。")
             return
 
         generated = not password

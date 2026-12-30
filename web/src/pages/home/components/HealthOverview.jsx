@@ -1,7 +1,8 @@
 import { Card, Descriptions, Statistic, Tag, Row, Col, Progress, Tooltip, Spin, Modal, Tabs, List, Alert, Button, Space, Collapse } from 'antd'
 import { useTranslation } from 'react-i18next'
 import { useEffect, useState } from 'react'
-import { getSystemHealthSummary, getFullDiagnostics, analyzeLogDiagnostics } from '@/apis'
+import { getSystemHealthSummary, getFullDiagnostics } from '@/apis'
+import { SetupGuide, SetupProvider, useHealthCenter } from './SetupGuide'
 import {
   CheckCircleOutlined, WarningOutlined, CloseCircleOutlined,
   DatabaseOutlined, CloudServerOutlined, ThunderboltOutlined,
@@ -16,7 +17,8 @@ const errTypeLabel = {
   disk_error: '磁盘异常', memory_error: '内存异常',
 }
 
-const HealthOverviewModal = ({ open, onClose }) => {
+const HealthOverviewModal = () => {
+  const { tab, setTab } = useHealthCenter()
   const { t } = useTranslation()
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -25,18 +27,21 @@ const HealthOverviewModal = ({ open, onClose }) => {
   const [diagLoading, setDiagLoading] = useState(true)
 
   useEffect(() => {
-    if (open) {
+    // 快速开始只读轻量配置，不扫描日志或查询任务统计。
+    if (tab === 'health') {
       setLoading(true)
+      setData(null)
       getSystemHealthSummary().then(res => {
         setData(res?.data)
         setLoading(false)
       }).catch(() => setLoading(false))
-      reloadDiagnostics()
     }
-  }, [open])
+    if (tab === 'diagnostics') reloadDiagnostics()
+  }, [tab])
 
   const reloadDiagnostics = () => {
     setDiagLoading(true)
+    setDiagData(null)
     getFullDiagnostics().then(res => { setDiagData(res?.data); setDiagLoading(false) }).catch(() => setDiagLoading(false))
   }
 
@@ -46,7 +51,7 @@ const HealthOverviewModal = ({ open, onClose }) => {
   const scoreColor = data?.configScore >= 80 ? '#52c41a' : data?.configScore >= 50 ? '#faad14' : '#ff4d4f'
 
   // ===== Tab1: 健康概览 =====
-  const healthContent = loading ? <Spin className="w-full flex justify-center py-8" /> : !data ? null : (
+  const healthContent = loading ? <Spin className="w-full flex justify-center py-8" /> : !data ? <Alert type="warning" message={t('diagnostics.loadFailed')} /> : (
     <>
       <Row gutter={[16, 16]}>
         <Col xs={12} sm={8}>
@@ -145,9 +150,11 @@ const HealthOverviewModal = ({ open, onClose }) => {
   )
 
   return (
-    <Modal title={t('healthOverview.title')} open={open} onCancel={onClose} footer={null} width={720}>
+    <Modal title={t('healthOverview.title')} open={!!tab} onCancel={() => setTab(null)} footer={null} width={720}>
       <Tabs
+        activeKey={tab || 'health'} onChange={setTab}
         items={[
+          { key: 'setup', label: <><PlayCircleOutlined className="mr-1" />{t('guide.title')}</>, children: <SetupGuide /> },
           { key: 'health', label: <><CheckCircleOutlined className="mr-1" />{t('healthOverview.tabHealth')}</>, children: healthContent },
           { key: 'diagnostics', label: <><BugOutlined className="mr-1" />{t('healthOverview.tabDiagnostics')}</>, children: diagContent },
         ]}
@@ -156,4 +163,6 @@ const HealthOverviewModal = ({ open, onClose }) => {
   )
 }
 
-export default HealthOverviewModal
+export default function HealthCenter({ children }) {
+  return <SetupProvider>{children}<HealthOverviewModal /></SetupProvider>
+}

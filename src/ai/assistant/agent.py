@@ -46,7 +46,7 @@ logger = logging.getLogger(__name__)
 ai_responses_logger = logging.getLogger("ai_responses")  # 专用日志器，用于记录原始 AI 交互
 
 _TIMEOUT = 120.0
-_MAX_TOOL_ROUNDS = 8  # 最多工具调用轮数，防止无限循环（三段式导入需 搜索→查分集→导入 多步只读调用）
+_MAX_TOOL_ROUNDS = 8  # 为目录发现、参数查询和业务诊断保留多轮调用空间。
 # 长对话摘要压缩：历史超过条数或字符阈值时，把较早部分总结成一段摘要，只保留最近若干条原文
 _COMPACT_MIN_MESSAGES = 16
 _COMPACT_MAX_CHARS = 24000
@@ -84,7 +84,10 @@ class AssistantAgent:
         config_service: ConfigService,
         session_factory=None,
         on_metric_record: Optional[Callable[[AICallMetrics], Awaitable[None]]] = None,
+        custom_style: Optional[str] = None,
     ) -> None:
+        # 仅当前对话请求持有风格，不能写入全局人设注册表。
+        self.custom_style = custom_style
         self.config_service = config_service
         self.session_factory = session_factory
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -147,6 +150,7 @@ class AssistantAgent:
                 "role": "system",
                 "content": get_persona_prompt(
                     persona_key or DEFAULT_PERSONA,
+                    custom_style=self.custom_style,
                     rich_text=rich_text,
                     is_channel=is_channel,
                     supports_table=supports_table,
@@ -388,7 +392,8 @@ class AssistantAgent:
             messages[0]['content'] += ('\n本轮管理员已明确授权自主代码修复，可应用通过验证的补丁而不重复弹卡；不授权其他业务写操作或部署。'
                                        if allow_code_write else
                                        '\n本轮仅诊断，真实源码应用仍需管理员确认卡，不能将用户聊天中的同意当作程序授权。')
-        tools = [*registry.openai_tools(include_write=include_write_tools, include_code=allow_code), _CHOICE_TOOL]
+        tools = [*registry.openai_tools(include_write=include_write_tools, include_code=allow_code,
+                                        context=context), _CHOICE_TOOL]
         # 外部 MCP 的“只读”标签不可证明服务端不会读取流控配置；目前不向模型开放。
         mcp_specs: List[McpToolSpec] = []
 
@@ -597,10 +602,13 @@ class AssistantAgent:
                                    "label": label, "count": count,
                                    "status": "done" if result.get("ok", False) else "error", **failure}
                     self._log_raw(log_raw, f"工具调用 {name} 返回", result)
+                    # 领域响应只给模型公共业务契约，工具框架的 ok 留给轮次与 SSE。
+                    tool_spec = registry.get(name)
+                    model_result = result["data"] if tool_spec and tool_spec.domain_visible and "data" in result else result
                     messages.append({
                         "role": "tool",
                         "tool_call_id": tc.get("id"),
-                        "content": json.dumps(result, ensure_ascii=False),
+                        "content": json.dumps(model_result, ensure_ascii=False),
                     })
                     round_ok.append(bool(result.get("ok", False)))
                 yield {"type": "_round_end"}
@@ -647,6 +655,10 @@ class AssistantAgent:
             try:
                 result = json.loads(message.get('content') or '{}')
             except (ValueError, TypeError):
+                return True
+            if isinstance(result, dict) and type(result.get('code')) is int and isinstance(result.get('missing'), list):
+                if 200 <= result['code'] < 300:
+                    continue
                 return True
             if not isinstance(result, dict) or result.get('ok') is not True:
                 return True

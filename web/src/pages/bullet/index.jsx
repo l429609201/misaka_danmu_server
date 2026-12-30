@@ -1,5 +1,6 @@
 import { Tabs } from 'antd'
 import { TokenManage } from './components/TokenManage'
+import { SetupHint } from '@/pages/home/components/SetupGuide'
 import { TimingRules } from './components/TimingRules.jsx'
 import { OutputManage } from './components/OutputManage'
 import { MatchFallbackSetting } from './components/MatchFallbackSetting'
@@ -42,7 +43,7 @@ export const Bullet = () => {
     {
       label: t('bullet.tabFallback'),
       key: 'fallback',
-      children: <MatchFallbackSetting />,
+      children: <><SetupHint step="fallback" /><MatchFallbackSetting /></>,
     },
     {
       label: t('bullet.tabDataCheck'),

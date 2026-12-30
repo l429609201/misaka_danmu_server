@@ -1,6 +1,5 @@
 """弹幕源离线包校验、清单生成与部署流程。"""
 import asyncio
-import io
 import json
 import logging
 import platform
@@ -10,10 +9,10 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict
 
 from src._version import APP_VERSION
-from src.services.file_storage_service import get_file_storage_service
+from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
 from src.services.scraper_manager import _version_satisfies
-from src.services.service_container import get_task_manager
-from src.utils.diagnostics.task_exceptions import TaskSuccess
+from src.services.download_task_manager import get_download_task_manager
+from src.workflows.scraper_resources.state import _download_lock, resource_version_cache
 from src.workflows.scraper_resources.deployment import count_scraper_files, should_restart_for_deployment
 from src.workflows.scraper_resources.resources import BACKUP_DIR, _get_scrapers_dir
 from src.workflows.scraper_resources.version_manager import ScraperVersionManager
@@ -67,11 +66,12 @@ def _write_member(source: Any, target: Path) -> None:
 def _extract_archive_safely(file_path: Path, extract_dir: Path) -> None:
     """在流程层解析压缩包，真实文件访问统一委托文件服务。"""
     fs = get_file_storage_service()
-    content = fs.resource_read_bytes(file_path)
+    # 直接从临时文件读取，避免大包在内存中再保留一份压缩数据。
+    packed_size = fs.resource_stat(file_path).st_size
     total_size = 0
     total_packed_size = 0
     if file_path.name.endswith('.zip'):
-        with zipfile.ZipFile(io.BytesIO(content), 'r') as archive:
+        with fs.resource_open_binary(file_path) as stream, zipfile.ZipFile(stream, 'r') as archive:
             members = archive.infolist()
             if len(members) > _MAX_ARCHIVE_MEMBERS:
                 raise OfflineUploadError(400, f"压缩包文件数超过限制（{_MAX_ARCHIVE_MEMBERS}）")
@@ -89,10 +89,10 @@ def _extract_archive_safely(file_path: Path, extract_dir: Path) -> None:
                         _write_member(source, target)
         return
     if file_path.name.endswith(('.tar.gz', '.tgz')):
-        with tarfile.open(fileobj=io.BytesIO(content), mode='r:gz') as archive:
+        with fs.resource_open_binary(file_path) as stream, tarfile.open(fileobj=stream, mode='r:gz') as archive:
             for index, member in enumerate(archive, 1):
                 total_size += member.size
-                _validate_archive_size(index, member.size, total_size, max(len(content), 1))
+                _validate_archive_size(index, member.size, total_size, max(packed_size, 1))
                 if not (member.isdir() or member.isfile()):
                     raise OfflineUploadError(400, f"压缩包包含不安全成员: {member.name}")
                 target = _safe_archive_target(extract_dir, member.name)
@@ -153,52 +153,44 @@ def _prepare_manifest(extract_dir: Path) -> Dict[str, Any]:
         raise OfflineUploadError(500, f"生成 manifest 失败: {exc}") from exc
     # 列表内文件校验通过（至少一个）才生成权威文件，否则拒绝部署
     manifest, rejected = ScraperVersionManager.finalize_verified_manifest(candidate, extract_dir)
-    if manifest is None:
+    if manifest is None or rejected:
         detail = "；".join(f"{k}: {v}" for k, v in rejected.items()) or "包内无弹幕源"
         raise OfflineUploadError(400, f"离线包校验未通过，未部署：{detail}")
     return manifest
 
 
-async def _reload_scrapers(manager: Any, progress_callback: Any) -> None:
-    """通过统一任务管理器执行延迟热加载，不创建游离后台任务。"""
-    await asyncio.sleep(0.5)
-    await progress_callback(0, "正在热加载弹幕源")
-    await manager.load_and_sync_scrapers()
-    logger.info("弹幕源热加载完成")
-    raise TaskSuccess("弹幕源热加载完成")
-
-
-async def _deploy_package(extract_dir: Path, manager: Any, username: str) -> Dict[str, Any]:
-    """沿用备份优先及热加载双目录部署策略，不自动重启进程。"""
+def _publish_package(extract_dir: Path, need_restart: bool) -> Dict[str, Any]:
+    """在工作线程内校验及发布同一批文件，不操作异步管理器。"""
     fs = get_file_storage_service()
     scrapers_dir = _get_scrapers_dir()
     file_count = count_scraper_files(extract_dir)
-    strategy = should_restart_for_deployment(scrapers_dir, BACKUP_DIR, manager, logger_instance=logger)
     manifest = _prepare_manifest(extract_dir)
-    need_restart = strategy['need_restart']
     fs.resource_mkdir(scrapers_dir, parents=True, exist_ok=True)
     fs.resource_mkdir(BACKUP_DIR, parents=True, exist_ok=True)
-    # why：备份目录与其他入口一致先清空同类旧文件（clear_dst=True），否则旧包残留的
-    # .so 会和新权威文件混在一起，备份内容与版本文件对不上。
-    if need_restart:
-        ScraperVersionManager.copy_scraper_files(extract_dir, BACKUP_DIR, clear_dst=True)
-        ScraperVersionManager.save_manifest(manifest, BACKUP_DIR)
-    else:
-        ScraperVersionManager.copy_scraper_files(extract_dir, scrapers_dir)
-        ScraperVersionManager.copy_scraper_files(extract_dir, BACKUP_DIR, clear_dst=True)
-        ScraperVersionManager.save_manifest(manifest, scrapers_dir)
-        ScraperVersionManager.save_manifest(manifest, BACKUP_DIR)
-        logger.info(f"用户 '{username}' 上传了离线包,共 {file_count} 个文件")
-        await get_task_manager().submit_task(
-            lambda session, callback: _reload_scrapers(manager, callback),
-            '离线包弹幕源热加载', queue_type='management', run_immediately=True,
-        )
+    # 先在临时目录生成清单，确保热加载双目录共用同一批快照。
+    if not ScraperVersionManager.save_manifest(manifest, extract_dir):
+        raise OfflineUploadError(500, '暂存弹幕源版本清单失败')
+    if not ScraperVersionManager.copy_scraper_files(
+        extract_dir, BACKUP_DIR, clear_dst=True, mirror_dir=None if need_restart else scrapers_dir,
+    ):
+        raise OfflineUploadError(400, '没有可部署的弹幕源')
     return {
         'message': f"上传成功,共安装 {file_count} 个文件（{'需重启容器生效' if need_restart else '已热加载'}）",
         'version': manifest.get('version'),
         'scrapers': list(manifest.get('sources', {}).keys()),
         'need_restart': need_restart,
     }
+
+
+async def _deploy_package(extract_dir: Path, manager: Any, username: str) -> Dict[str, Any]:
+    """发布后在释放锁之前刷新缓存和首次热加载。"""
+    strategy = should_restart_for_deployment(_get_scrapers_dir(), BACKUP_DIR, manager, logger_instance=logger)
+    result = await asyncio.to_thread(_publish_package, extract_dir, strategy['need_restart'])
+    resource_version_cache.clear()
+    logger.info('用户 %s 上传了离线包，版本 %s', username, result['version'])
+    if not result['need_restart']:
+        await manager.load_and_sync_scrapers(skip_backup_restore=True)
+    return result
 
 
 async def install_offline_package(
@@ -209,14 +201,18 @@ async def install_offline_package(
     temp_path = None
     try:
         temp_path = fs.resource_temp_dir()
-        file_path = temp_path / filename
-        fs.resource_write_bytes(file_path, b'')
+        file_path = temp_path / Path(filename).name
+        await wait_for_settlement(asyncio.to_thread(fs.resource_write_bytes, file_path, b''))
         while chunk := await read_chunk(1024 * 1024):
-            fs.resource_append_bytes(file_path, chunk)
+            await wait_for_settlement(asyncio.to_thread(fs.resource_append_bytes, file_path, chunk))
         extract_dir = temp_path / 'extracted'
         fs.resource_mkdir(extract_dir)
-        _extract_archive_safely(file_path, extract_dir)
-        return await _deploy_package(extract_dir, manager, username)
+        await wait_for_settlement(asyncio.to_thread(_extract_archive_safely, file_path, extract_dir))
+        if _download_lock.locked() or get_download_task_manager().is_running():
+            raise OfflineUploadError(409, '弹幕源正在更新，请稍后再试')
+        async with _download_lock:
+            # 客户端断开时仍需等本批发布与热加载结束，不能提前清理临时目录或释放锁。
+            return await wait_for_settlement(_deploy_package(extract_dir, manager, username))
     except OfflineUploadError:
         raise
     except PermissionError as exc:
@@ -228,4 +224,4 @@ async def install_offline_package(
         raise OfflineUploadError(500, f"上传失败: {exc}") from exc
     finally:
         if temp_path is not None:
-            fs.resource_rmtree(temp_path)
+            await wait_for_settlement(asyncio.to_thread(fs.resource_rmtree, temp_path))

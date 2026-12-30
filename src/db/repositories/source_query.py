@@ -562,7 +562,9 @@ class SourceQueryRepository:
                 Episode.id.label("episodeId"),
                 Episode.title,
                 Episode.episodeIndex.label("episodeIndex"),
-                Episode.commentCount.label("commentCount")
+                Episode.commentCount.label("commentCount"),
+                Episode.danmakuLocked,
+                Episode.lockVersion,
             )
             .where(Episode.sourceId == source_id)
             .order_by(Episode.episodeIndex)

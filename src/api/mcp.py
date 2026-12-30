@@ -1,152 +1,156 @@
-"""
-MCP (Model Context Protocol) Server 模块
+"""通过无状态 Streamable HTTP 暴露经授权的只读领域工具。"""
 
-参考 MoviePilot 的 MCP 实现，将外部控制 API 暴露为 MCP 工具。
-支持 streamable-http 传输协议，认证方式与 MoviePilot 一致：
-- 请求头: X-API-KEY
-- 查询参数: ?apikey=
+import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from time import perf_counter
+from typing import Any
 
-使用方式（客户端配置）:
-{
-    "mcpServers": {
-        "misaka-danmu": {
-            "type": "http",
-            "url": "http://127.0.0.1:7768/api/mcp",
-            "headers": {
-                "X-API-KEY": "你的externalApiKey"
-            }
-        }
-    }
+from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, Response
+from mcp import types
+from mcp.server.lowlevel import Server
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+from mcp.shared.exceptions import McpError
+from pydantic import ValidationError
+from starlette.types import Message, Receive, Scope, Send
+
+from src.api.control import gateway
+from src.api.control.dependencies import audit, verify_api_key
+
+_DESCRIPTIONS = {
+    "catalog": "list 查询可用操作；describe 按 domain 和 action 获取单个操作的参数契约。",
+    "library": "查询库内作品、来源、分集和剧集组。",
+    "search": "查询在线媒体、分集和元数据。",
+    "danmaku": "查询分集弹幕摘要。",
+    "task": "查询后台任务及执行状态。",
+    "scheduler": "查询定时任务和最近运行结果。",
+    "scraper": "查询弹幕源公开信息。",
+    "system": "查询输出设置或流控快照。",
+    "diagnostic": "查询授权范围内的只读诊断摘要。",
 }
-"""
-
-import logging
-import secrets
-
-from fastapi import FastAPI, Depends, HTTPException, Request, status
-from src.services.database_service import DatabaseService
-from src.services.service_container import get_database_service
-from src.services.config_service import ConfigService
-from src.utils.auth.ip import resolve_client_ip
-from src.utils.diagnostics.audit_logging import build_audit_request_headers, capture_audit_request_body
-
-logger = logging.getLogger(__name__)
 
 
-async def _verify_mcp_api_key(
-    request: Request,
-    db_service: DatabaseService = Depends(get_database_service),
-) -> None:
-    """
-    MCP 认证依赖：验证 X-API-KEY 请求头或 apikey 查询参数。
-    复用 externalApiKey 配置值，与外部控制 API 共享密钥。
-    同时记录访问日志到 external_api_logs 表（与外部控制 API 共用）。
+def _tool_result(result: dict[str, Any]) -> types.ServerResult:
+    # 同时兼容只读文本的客户端，以及使用结构化结果的客户端。
+    data = jsonable_encoder(result)
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+    return types.ServerResult(types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)],
+        structuredContent=data,
+        isError=data["code"] >= 400,
+    ))
 
-    支持两种认证方式（与 MoviePilot 一致）：
-    1. 请求头: X-API-KEY: <API_TOKEN>
-    2. 查询参数: ?apikey=<API_TOKEN>
-    """
-    config_service: ConfigService = request.app.state.config_service
 
-    # --- 解析真实客户端 IP ---
-    trusted_proxies_str = await config_service.get("trustedProxies", "")
-    # 审计使用与登录一致的可信代理边界；无法确认来源时不冒记为本机。
-    client_ip_str = resolve_client_ip(
-        request.client.host if request.client else "", request.headers, trusted_proxies_str or "",
-    ) or "unknown"
-    endpoint = request.url.path
+def _create_server() -> Server:
+    server = Server("Misaka Danmaku MCP Server", instructions="先用 operation_catalog 发现只读操作，无参数时 arguments 传 {}。")
+    schema = gateway.ControlRequest.model_json_schema()
+    domains = {name: domain for domain, name in gateway.DOMAINS.items()}
 
-    # 审计日志只读取小请求体，并按结构递归脱敏，避免泄密和内存放大。
+    @server.list_tools()
+    async def _list_tools() -> list[types.Tool]:
+        server.request_context.request.state.mcp_action = "tools/list"
+        return [
+            types.Tool(name=name, description=_DESCRIPTIONS[domain], inputSchema=schema)
+            for domain, name in gateway.visible_domains("mcp", admin=False).items()
+        ]
+
+    async def _call_tool(call: types.CallToolRequest) -> types.ServerResult:
+        request = server.request_context.request
+        domain = domains.get(call.params.name)
+        if domain not in gateway.visible_domains("mcp", admin=False):
+            request.state.mcp_action = "tools/unknown"
+            request.state.mcp_code = 404
+            raise McpError(types.ErrorData(code=types.INVALID_PARAMS, message="未知或不可用的工具"))
+
+        request.state.mcp_action = f"{domain}.invalid"
+        try:
+            body = gateway.ControlRequest.model_validate(call.params.arguments, strict=True)
+        except ValidationError:
+            request.state.mcp_code = 422
+            return _tool_result(gateway.failure(422, "invalid_argument", "仅接受 action 和对象类型的 arguments"))
+
+        # 只记注册过的名称，不能把调用者任意输入写进审计。
+        if (domain, body.action) in gateway.OPERATIONS:
+            request.state.mcp_action = f"{domain}.{body.action}"
+        try:
+            result = await gateway.dispatch(
+                domain, body.action, body.arguments, channel="mcp", request=request, admin=False,
+            )
+            response = _tool_result(result)
+            request.state.mcp_code = result["code"]
+            return response
+        except Exception:
+            # 不让 SDK 把底层异常字符串直接作为 JSON-RPC 错误返回。
+            request.state.mcp_code = 500
+            return _tool_result(gateway.failure(500, "internal_error", "工具执行失败"))
+
+    # 直接注册类型化处理器：未知工具用协议错误，业务参数错误用统一结果；
+    # 不走 SDK 默认 jsonschema 校验，避免错误消息回显输入或记录任意工具名。
+    server.request_handlers[types.CallToolRequest] = _call_tool
+    return server
+
+
+async def _check_access(request: Request) -> Response | None:
+    config = request.app.state.config_service
     try:
-        request_headers_str = build_audit_request_headers(request)
-    except Exception:
-        request_headers_str = None
+        await verify_api_key(request)
+    except HTTPException:
+        return JSONResponse(gateway.failure(401, "unauthorized", "MCP 认证失败"), status_code=401)
+    if str(await config.get("mcpEnabled", "true")).lower() not in {"true", "1"}:
+        return JSONResponse(gateway.failure(403, "forbidden", "MCP 已关闭"), status_code=403)
+    origins = request.headers.getlist("origin")
+    if origins and origins != [f"{request.url.scheme}://{request.url.netloc}"]:
+        return JSONResponse(gateway.failure(403, "forbidden", "不允许跨域调用 MCP"), status_code=403)
+    # 无状态服务没有可恢复或可删除的会话，不建立空闲的独立 SSE 连接。
+    if request.method != "POST":
+        return Response(status_code=405, headers={"Allow": "POST"})
+    return None
 
-    try:
-        request_body_str = await capture_audit_request_body(request)
-    except Exception:
-        request_body_str = None
 
-    # --- 认证逻辑 ---
-    api_key = request.headers.get("x-api-key") or request.query_params.get("apikey")
+class _Endpoint:
+    """原样交给 SDK 处理 ASGI 消息，避免读取或复制鉴权请求体。"""
 
-    error_detail = None
-    if not api_key:
-        message = "MCP: API Key缺失"
-        error_detail = "MCP 认证失败: 缺少 API Key。请通过 X-API-KEY 请求头或 ?apikey= 查询参数提供。"
-    else:
-        stored_key = await config_service.get("externalApiKey", "")
-        if not stored_key or not secrets.compare_digest(api_key, stored_key):
-            message = "MCP: 无效的API密钥"
-            error_detail = "MCP 认证失败: 无效的 API Key。"
-        else:
-            message = "MCP: API Key验证通过"
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        started = perf_counter()
+        status = 500
 
-    status_code = status.HTTP_401_UNAUTHORIZED if error_detail else status.HTTP_200_OK
-    # 经 DatabaseService → ExternalApiLogRepository 写审计记录（transaction() 产出的是服务本身，
-    # 没有 session.add，旧写法导致所有 MCP 请求 500）；先提交再抛鉴权异常，避免拒绝日志被回滚
-    async with db_service.transaction():
-        log_entry = await db_service.external_log.create(
-            ip_address=client_ip_str,
-            endpoint=endpoint,
-            status_code=status_code,
-            message=message,
-            request_headers=request_headers_str,
-            request_body=request_body_str,
-        )
-        log_id = log_entry.id
-    request.state.external_log_id = log_id
-    if error_detail:
-        raise HTTPException(status_code=status_code, detail=error_detail)
+        async def _send(message: Message) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            denied = await _check_access(request)
+            if denied is not None:
+                await denied(scope, receive, _send)
+            else:
+                await request.app.state.mcp_manager.handle_request(scope, receive, _send)
+        finally:
+            # JSON-RPC 传输成功不等于业务成功；鉴权失败与工具调用均仅写一次。
+            action = getattr(request.state, "mcp_action", "mcp.transport")
+            code = getattr(request.state, "mcp_code", status) if status == 200 else status
+            await audit(request, action, code, (perf_counter() - started) * 1000)
 
 
 def setup_mcp(app: FastAPI) -> None:
-    """
-    初始化并挂载 MCP Server 到 FastAPI 应用。
+    """在主应用生命周期内启动 MCP，并精确匹配 /api/mcp，避免斜线重定向。"""
+    server = _create_server()
 
-    - 只暴露 "External Control API" tag 下的路由作为 MCP 工具
-    - 认证使用 externalApiKey，支持 X-API-KEY 请求头和 ?apikey= 查询参数
-    - 挂载到 /api/mcp 路径，使用 streamable-http 传输
-    """
-    try:
-        from fastapi_mcp import FastApiMCP, AuthConfig
-    except Exception as e:
-        # why：MCP 是已声明的服务能力，初始化失败时禁止应用假装健康并让请求落到 SPA 405。
-        logger.error(
-            f"fastapi-mcp 导入失败，应用无法提供 MCP 服务: {e}",
-            exc_info=True,
-        )
-        raise RuntimeError("MCP 依赖导入失败") from e
+    @asynccontextmanager
+    async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
+        # SDK 的管理器只能运行一次；应用再次启动时必须重新创建。
+        manager = StreamableHTTPSessionManager(server, stateless=True, json_response=True)
+        async with manager.run():
+            application.state.mcp_manager = manager
+            try:
+                yield
+            finally:
+                del application.state.mcp_manager
 
-    try:
-        mcp = FastApiMCP(
-            app,
-            name="Misaka Danmaku MCP Server",
-            description=(
-                "Misaka 弹幕库 MCP Server，提供弹幕搜索、导入、管理等外部控制能力。"
-                "通过 MCP 协议，AI Agent 可以用自然语言调用弹幕库的各项功能。"
-            ),
-            # 只暴露外部控制 API
-            include_tags=["External Control API"],
-            # MCP 层面的认证
-            auth_config=AuthConfig(
-                dependencies=[Depends(_verify_mcp_api_key)],
-            ),
-            # 转发认证头，MCP 调用工具时会将 X-API-KEY 传递给 /api/control/ 的鉴权
-            headers=["x-api-key"],
-        )
-
-        # 挂载 MCP 端点到 /api/mcp，使用 streamable-http 传输
-        mcp.mount_http(app, mount_path="/api/mcp")
-
-        logger.info("MCP Server 已挂载到 /api/mcp (streamable-http)")
-        logger.info(
-            "MCP 客户端连接配置: "
-            '{"type": "http", "url": "http://<host>:7768/api/mcp", '
-            '"headers": {"X-API-KEY": "<externalApiKey>"}}'
-        )
-
-    except Exception as e:
-        # why：挂载失败也必须终止启动，不能让健康检查通过后由 SPA 返回误导性的 405。
-        logger.error(f"MCP Server 初始化失败: {e}", exc_info=True)
-        raise RuntimeError("MCP Server 初始化失败") from e
+    router = APIRouter(lifespan=_lifespan)
+    router.add_route("/api/mcp", _Endpoint(), methods=["POST", "GET", "DELETE"], include_in_schema=False)
+    app.include_router(router)

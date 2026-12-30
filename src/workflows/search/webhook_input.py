@@ -2,8 +2,8 @@
 from typing import Any, Optional
 
 from src.schemas import User
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils import parse_search_keyword
-from src.utils.parsing.filename_parser import parse_filename
 from src.utils.data_processing.name_converter import convert_to_chinese_title
 
 
@@ -18,7 +18,7 @@ async def prepare_webhook_search(
     recognition_manager: Any,
 ) -> tuple[str, Optional[int], int, Optional[list[int]]]:
     """解析并转换 Webhook 输入，避免收藏源绕过规则或搜索分支重复偏移。"""
-    parsed = parse_filename(keyword)
+    parsed = get_rust_acceleration_service().parse_filename(keyword)
     if parsed is not None:
         title = parsed.title
         parsed_season = parsed.season

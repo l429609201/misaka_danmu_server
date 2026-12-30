@@ -1,0 +1,11 @@
+.swagger-ui .control-form { padding: 16px; margin: 12px 0; background: white; border: 1px solid #96d8bf; border-radius: 6px; font: 14px/1.5 sans-serif; color: #273947 }
+.swagger-ui .control-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,260px),1fr)); gap: 12px; margin: 12px 0 }
+.swagger-ui .control-fields > div { min-width: 0; overflow-wrap: anywhere }
+.swagger-ui .control-form label { display: block; font-size: 13px }
+.swagger-ui .control-form :is(input,select,textarea) { display: block; width: 100%; max-width: 100%; margin: 4px 0; padding: 8px; border: 1px solid #b1c6c1; border-radius: 4px; background-color: white; color: #273947; font: 14px sans-serif }
+.swagger-ui .control-form select { padding-right: 28px }
+.swagger-ui .control-form :is(small,b,[role=status]) { color: #546a74; font-size: 12px; font-weight: normal }
+.swagger-ui .control-form .required { color: #b23424 }
+.swagger-ui .control-wide { grid-column: 1/-1 }
+.swagger-ui .control-item { padding: 12px; border-left: 3px solid #49cc90; background: #f3faf7 }
+.swagger-ui .control-form button { align-self: center; justify-self: start; padding: 6px 12px; background: white; color: #16654f; border: 1px solid #86b5a7; border-radius: 4px; cursor: pointer }

@@ -75,8 +75,9 @@ def get_default_configs(settings=None, ai_prompts=None):
         'tmdbApiBaseUrl': ('https://api.themoviedb.org', 'TMDB API 的基础域名。'),
         'tmdbImageBaseUrl': ('https://image.tmdb.org', 'TMDB 图片服务的基础 URL。'),
         'tvdbApiKey': ('', '用于访问 TheTVDB API 的密钥。'),
-        'bangumiClientId': ('', '用于Bangumi OAuth的App ID。'),
-        'bangumiClientSecret': ('', '用于Bangumi OAuth的App Secret。'),
+        'bangumiClientId': ('', 'Bangumi OAuth App ID。'),
+        'bangumiClientSecret': ('', 'Bangumi OAuth App Secret。'),
+        'bangumiRedirectUri': ('', 'Bangumi 应用登记的完整回调地址，留空时由浏览器生成。'),
         # why: 以下两项此前仅在 metadata_sources/bangumi.py 的 config_keys 中声明，
         # 未在此注册，导致缺少默认值与描述，现补齐。
         'bangumiApiBaseUrl': ('https://api.bgm.tv', 'Bangumi API 的基础域名，可改为镜像地址。'),
@@ -87,10 +88,18 @@ def get_default_configs(settings=None, ai_prompts=None):
         'bangumiDataUrl': ('https://unpkg.com/bangumi-data@0.3/dist/data.json', 'bangumi-data 数据集的下载地址（CDN）。支持自定义镜像，多个地址用英文逗号分隔，按顺序回退。'),
         'bangumiDataLocalLoadRecord': ('', '本地打包 data.json 的加载记录（JSON：含文件哈希/条数/时间），启动时比对哈希决定是否重新加载，请勿手动修改。'),
         'doubanCookie': ('', '用于访问豆瓣API的Cookie。'),
-        'imdbUseApi': ('true', 'IMDb是否使用第三方API (api.imdbapi.dev) 而不是官方网站HTML解析。'),
+        'imdbUseApi': ('true', 'IMDb 是否优先使用第三方 API（api.tiffara.com），关闭则优先使用官网。'),
         'imdbEnableFallback': ('true', 'IMDb是否启用兜底机制。当主方式失败时,自动尝试另一种方式。'),
 
+        # 诊断仅采集进程内数值摘要，不记录请求或弹幕正文。
+        'diagnosticsEnabled': ('true', '启用诊断摘要采集，重启生效。'),
+        'mcpEnabled': ('true', '允许使用外部密钥访问只读 MCP 工具。'),
+        'assistantDomainToolsEnabled': ('true', '允许站内助手使用只读领域工具，重启生效。'),
+        'diagnosticsSampleRate': ('0.05', '成功任务采样比例（0 到 1），重启生效。'),
+
         # 弹幕源
+        'rustAccelerationEnabled': ('false', '启用可选 Rust 弹幕加速，不支持的输入使用 Python。'),
+        'rustDisabledOperations': ('["fallback_match_scores"]', '禁用的 Rust 操作名；独立评分尚无稳定收益，默认使用 Python。'),
         'danmakuOutputLimitPerSource': ('-1', '弹幕输出上限。-1为无限制。超出限制时按时间段均匀采样。'),
         'danmakuMergeOutputEnabled': ('false', '是否启用合并输出。启用后，将所有源的弹幕合并后再进行均衡采样输出。'),
         'danmakuChConvert': ('0', '弹幕简繁转换。0-不转换，1-转换为简体，2-转换为繁体。'),

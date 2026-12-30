@@ -1,20 +1,35 @@
 """
 本地弹幕文件扫描器
 """
-import os
-import re
+import asyncio
 import logging
+import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Tuple
-logger = logging.getLogger(__name__)
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Protocol, Tuple
+
+from src.utils.parsing.filename_parser import clean_title
+
+Coordinates = tuple[int | None, int | None]
+
+
+class _Resources(Protocol):
+    """由编排层注入只读资源操作，工具层不依赖服务。"""
+
+    def resource_exists(self, path: Path) -> bool: ...
+    def resource_is_dir(self, path: Path) -> bool: ...
+    def resource_walk(self, path: str) -> Iterator[tuple[str, list[str], list[str]]]: ...
+    def resource_glob(self, path: Path, pattern: str) -> list[Path]: ...
+    def resource_open_binary(self, path: Path) -> BinaryIO: ...
 
 
 class LocalDanmakuScanner:
     """本地弹幕文件扫描器"""
 
-    def __init__(self) -> None:
+    def __init__(self, fs: _Resources, parse_batch: Callable[[list[str]], list[Coordinates]]) -> None:
         """初始化纯文件扫描器，不持有数据库会话。"""
+        self.fs = fs
+        self.parse_batch = parse_batch
         self.logger = logging.getLogger(self.__class__.__name__)
 
     async def scan_directory(self, scan_path: str) -> Dict[str, Any]:
@@ -27,26 +42,31 @@ class LocalDanmakuScanner:
         Returns:
             扫描结果统计
         """
-        if not os.path.exists(scan_path):
+        return await asyncio.to_thread(self._scan_directory, scan_path)
+
+    def _scan_directory(self, scan_path: str) -> Dict[str, Any]:
+        if not scan_path or not self.fs.resource_exists(Path(scan_path)):
             raise ValueError(f"扫描路径不存在: {scan_path}")
 
-        if not os.path.isdir(scan_path):
+        if not self.fs.resource_is_dir(Path(scan_path)):
             raise ValueError(f"扫描路径不是目录: {scan_path}")
 
         self.logger.info(f"开始扫描目录: {scan_path}")
 
         # 仅收集文件与元数据，索引替换由编排层负责。
         xml_files: List[str] = []
-        for root, _, files in os.walk(scan_path):
+        for root, _, files in self.fs.resource_walk(scan_path):
             for file in files:
                 if file.lower().endswith('.xml'):
                     xml_files.append(os.path.join(root, file))
         success_count = 0
         error_count = 0
         records: List[Dict[str, Any]] = []
-        for xml_file in xml_files:
+        # 季集只取自文件名；标题、年份和海报继续按原 NFO 与目录优先级解析。
+        coordinates = self.parse_batch([Path(path).stem for path in xml_files])
+        for xml_file, position in zip(xml_files, coordinates, strict=True):
             try:
-                records.append(await self._process_xml_file(xml_file, scan_path))
+                records.append(self._process_xml_file(xml_file, scan_path, position))
                 success_count += 1
             except Exception as e:
                 self.logger.error(f"处理文件失败 {xml_file}: {e}")
@@ -61,15 +81,14 @@ class LocalDanmakuScanner:
             "records": records,
         }
 
-    async def _process_xml_file(self, xml_file: str, scan_root: str) -> Dict[str, Any]:
+    def _process_xml_file(self, xml_file: str, scan_root: str, position: Coordinates) -> Dict[str, Any]:
         """解析单个弹幕文件并返回待持久化的数据。"""
         file_path = Path(xml_file)
         parent_dir = file_path.parent
-        file_name = file_path.stem
 
         nfo_path, nfo_data = self._find_and_parse_nfo(file_path)
         title, media_type, season, episode = self._extract_metadata(
-            file_name, parent_dir, nfo_data
+            position, parent_dir, nfo_data
         )
 
         if media_type == "tv_series" and season is not None and episode is not None:
@@ -130,19 +149,19 @@ class LocalDanmakuScanner:
         if media_type == "movie":
             # 电影: 查找nfo同目录下的poster.jpg
             poster_file = nfo_dir / 'poster.jpg'
-            if poster_file.exists():
+            if self.fs.resource_exists(poster_file):
                 return os.path.relpath(str(poster_file), scan_root)
         else:
             # 电视剧: 查找季度海报或剧集海报
             if season is not None:
                 # 优先查找季度海报: season01-poster.jpg
                 season_poster = nfo_dir / f'season{season:02d}-poster.jpg'
-                if season_poster.exists():
+                if self.fs.resource_exists(season_poster):
                     return os.path.relpath(str(season_poster), scan_root)
 
             # 查找剧集海报: poster.jpg
             poster_file = nfo_dir / 'poster.jpg'
-            if poster_file.exists():
+            if self.fs.resource_exists(poster_file):
                 return os.path.relpath(str(poster_file), scan_root)
 
         return None
@@ -178,7 +197,7 @@ class LocalDanmakuScanner:
         # 策略1: 查找上级目录的tvshow.nfo(季度文件夹内的分集)
         # 文件结构: 越狱/Season 1/S01E01.xml -> 越狱/tvshow.nfo
         parent_tvshow_nfo = xml_file.parent.parent / 'tvshow.nfo'
-        if parent_tvshow_nfo.exists():
+        if self.fs.resource_exists(parent_tvshow_nfo):
             return self._parse_nfo(parent_tvshow_nfo)
 
         return None
@@ -192,17 +211,17 @@ class LocalDanmakuScanner:
         """
         # 策略1: 查找父目录下的tvshow.nfo(电视剧)
         tvshow_nfo = xml_file.parent / 'tvshow.nfo'
-        if tvshow_nfo.exists():
+        if self.fs.resource_exists(tvshow_nfo):
             return str(tvshow_nfo), self._parse_nfo(tvshow_nfo)
 
         # 策略2: 查找上级目录的tvshow.nfo(季度文件夹)
         parent_tvshow_nfo = xml_file.parent.parent / 'tvshow.nfo'
-        if parent_tvshow_nfo.exists():
+        if self.fs.resource_exists(parent_tvshow_nfo):
             return str(parent_tvshow_nfo), self._parse_nfo(parent_tvshow_nfo)
 
         # 策略3: 查找父目录下唯一的nfo文件(电影)
         # 电影文件夹通常只有一个nfo文件,可能是任意名称
-        parent_nfo_files = list(xml_file.parent.glob('*.nfo'))
+        parent_nfo_files = self.fs.resource_glob(xml_file.parent, '*.nfo')
         if len(parent_nfo_files) == 1:
             return str(parent_nfo_files[0]), self._parse_nfo(parent_nfo_files[0])
 
@@ -211,7 +230,8 @@ class LocalDanmakuScanner:
     def _parse_nfo(self, nfo_file: Path) -> Dict[str, Any]:
         """解析nfo文件"""
         try:
-            tree = ET.parse(nfo_file)
+            with self.fs.resource_open_binary(nfo_file) as stream:
+                tree = ET.parse(stream)
             root = tree.getroot()
 
             data = {}
@@ -241,7 +261,7 @@ class LocalDanmakuScanner:
 
     def _extract_metadata(
         self,
-        file_name: str,
+        position: Coordinates,
         parent_dir: Path,
         nfo_data: Optional[Dict[str, Any]]
     ) -> Tuple[str, str, Optional[int], Optional[int]]:
@@ -252,7 +272,7 @@ class LocalDanmakuScanner:
             (title, media_type, season, episode)
         """
         # 尝试从文件名提取季集信息
-        season, episode = self._extract_season_episode(file_name)
+        season, episode = position
 
         # 确定媒体类型
         if season is not None and episode is not None:
@@ -281,19 +301,6 @@ class LocalDanmakuScanner:
                 title = parent_dir.name
 
         # 清理标题
-        title = self._clean_title(title)
+        title = clean_title(title)
 
         return title, media_type, season, episode
-
-    def _extract_season_episode(self, file_name: str) -> Tuple[Optional[int], Optional[int]]:
-        """从文件名提取季集信息 — 委托给统一模块"""
-        from src.utils.parsing.filename_parser import extract_season_episode
-        return extract_season_episode(file_name)
-
-    def _clean_title(self, title: str) -> str:
-        """清理标题 — 委托给统一模块"""
-        from src.utils.parsing.filename_parser import clean_title
-        return clean_title(title)
-
-
-

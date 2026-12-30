@@ -4,6 +4,7 @@ import inspect
 import json
 import logging
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type
@@ -19,6 +20,7 @@ from src.schemas.search import ProviderSearchInfo
 from src.schemas.ui_models import ScraperSetting
 from src.schemas.common import SCRAPER_API_VERSION
 from src.scrapers.base import BaseScraper
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.services.service_container import get_database_service
 from src.utils.runtime.transport_manager import TransportManager
 from src.services.file_storage_service import get_file_storage_service
@@ -70,6 +72,24 @@ def _version_satisfies(current: str, minimum: str) -> bool:
 
 
 class ScraperManager:
+    @property
+    def last_search_timing(self) -> List[Tuple[str, float, int]]:
+        """只读取当前请求的计时，避免并发搜索相互覆盖。"""
+        return self._search_timing.get([])
+
+    @last_search_timing.setter
+    def last_search_timing(self, value: List[Tuple[str, float, int]]) -> None:
+        self._search_timing.set(value)
+
+    @property
+    def last_search_errors(self) -> List[str]:
+        """控制接口只返回本次搜索的异常。"""
+        return self._search_errors.get([])
+
+    @last_search_errors.setter
+    def last_search_errors(self, value: List[str]) -> None:
+        self._search_errors.set(value)
+
     def __init__(
         self,
         session_factory: async_sessionmaker[AsyncSession],
@@ -91,9 +111,8 @@ class ScraperManager:
         self._session_factory = session_factory
         self._domain_map: Dict[str, str] = {}
         self._search_locks: set[str] = set()
-        # 存储最后一次 search_all 的单源耗时信息: [(provider_name, duration_ms, result_count), ...]
-        self.last_search_timing: List[Tuple[str, float, int]] = []
-        self.last_search_errors: List[str] = []
+        self._search_timing: ContextVar[List[Tuple[str, float, int]]] = ContextVar('search_timing')
+        self._search_errors: ContextVar[List[str]] = ContextVar('search_errors')
         self._webhook_search_locks: set[str] = set()  # Webhook 搜索锁（基于 animeTitle-season）
         self._lock = asyncio.Lock()
         self.config_service = config_service
@@ -283,6 +302,8 @@ class ScraperManager:
             settings_list = await db.scraper.get_all_scraper_settings()
 
         self.scraper_settings = {s['providerName']: s for s in settings_list}
+        # 兼容已发布源读取的缓存名，批量重载后不能继续引用启动快照。
+        self._cached_scraper_settings = self.scraper_settings
 
     async def _instantiate_scrapers(self):
         """实例化所有已发现的爬虫类"""
@@ -338,6 +359,8 @@ class ScraperManager:
         instance = scraper_class(self.config_service, self.transport_manager)
         instance._scraper_manager_ref = self
         instance._bangumi_data = self.offline_bangumi_service
+        # 来源只声明格式与规则，不依赖扩展或网站专用注入。
+        instance._payload_parser = get_rust_acceleration_service().parse_payload
         return instance
 
     async def _discover_and_load_modules(self, scrapers_dir: Path) -> ModuleDiscoveryResult:
@@ -733,6 +756,13 @@ class ScraperManager:
         重新加载单个搜索源实例。
         当配置更新时调用此方法以使更改生效。
         """
+        # 先读取已提交的开关，防止重建实例后仍按旧设置选择出口。
+        db = get_database_service()
+        async with db.transaction():
+            settings_list = await db.scraper.get_all_scraper_settings()
+        self.scraper_settings = {s['providerName']: s for s in settings_list}
+        self._cached_scraper_settings = self.scraper_settings
+
         # 关闭现有实例
         if provider_name in self.scrapers:
             try:
@@ -838,5 +868,3 @@ class ScraperManager:
             return self.get_scraper(provider_name) if provider_name else None
         except Exception:
             return None
-
-

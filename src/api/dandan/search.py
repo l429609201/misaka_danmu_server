@@ -91,9 +91,9 @@ async def search_anime_for_dandan(
     """
     模拟 dandanplay 的 /api/v2/search/anime 接口 - 🚀 委托给 workflow 层处理
     """
-    async with db.transaction():
-        return await search_anime_flow(
-            keyword, anime, episode, token, db,
-            scraper_manager, config_service, metadata_manager,
-            rate_limiter, title_recognition_manager, task_manager
-        )
+    # 由工作流按查询划分短事务，后备搜索等待时不占用连接。
+    return await search_anime_flow(
+        keyword, anime, episode, token, db,
+        scraper_manager, config_service, metadata_manager,
+        rate_limiter, title_recognition_manager, task_manager
+    )

@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Dict, List, Optional
 
 from src.utils.danmaku.p_fields import normalize_p_attr
+from src.utils.danmaku.progress import counted
 from src.utils.misc.common import clean_xml_string
 
 
@@ -29,7 +30,7 @@ def generate_xml_from_comments(
     ET.SubElement(root, 'datasize').text = str(len(comments))
     input_format = 'dandanplay' if provider_name == 'dandanplay' else 'auto'
     fallback = provider_name if source_tag == '' else None
-    for comment in comments:
+    for comment in counted(comments):
         p_attr = normalize_p_attr(
             str(comment.get('p') or ''), fallback,
             input_format=input_format, comment_id=comment.get('cid'),

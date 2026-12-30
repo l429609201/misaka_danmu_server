@@ -3,18 +3,68 @@
 import asyncio
 import hashlib
 import logging
+import re
 from pathlib import Path
 from typing import Optional, Union
 from urllib.parse import unquote, urlparse
 
 from src.services.file_storage_service import CONFIG_DIR, get_file_storage_service
 from src.services.image_http_service import fetch_image
+from src.services.service_container import get_database_service
 from src.utils.misc.image_processing import (
     PUBLIC_THUMBNAIL_WIDTH, THUMBNAIL_FORMAT_WEBP, THUMBNAIL_SUFFIXES, encode_thumbnail,
 )
 
 logger = logging.getLogger(__name__)
 IMAGE_DIR = CONFIG_DIR / "image"
+
+
+def _poster_key(url: str) -> str:
+    # 使用完整地址，保留图片尺寸、签名等查询参数；不缓存域名配置或令牌。
+    return f'poster:w{PUBLIC_THUMBNAIL_WIDTH}:webp:{hashlib.sha256(url.encode()).hexdigest()}'
+
+
+async def cached_posters(urls: list[str]) -> dict[str, str]:
+    """先查源地址到缩略图的索引；本地文件被清理后只补缺失项。"""
+    if not urls:
+        return {}
+    keys = {_poster_key(url): url for url in urls}
+    try:
+        db = get_database_service()
+        async with db.transaction():
+            entries = await db.cache.get_json_many(list(keys))
+        storage = get_file_storage_service()
+
+        def verify() -> dict[str, str]:
+            hits = {}
+            for key, name in entries.items():
+                if not isinstance(name, str) or not re.fullmatch(rf'w{PUBLIC_THUMBNAIL_WIDTH}_[0-9a-f]{{16}}\.webp', name):
+                    continue
+                try:
+                    path = IMAGE_DIR / name
+                    if storage.exists(path) and storage.resource_stat(path).st_size > 0:
+                        hits[keys[key]] = f'/data/images/{name}'
+                except OSError:
+                    continue
+            return hits
+
+        return await asyncio.to_thread(verify)
+    except Exception:
+        logger.warning('海报索引读取失败，按原流程生成', exc_info=True)
+        return {}
+
+
+async def remember_posters(paths: dict[str, str]) -> None:
+    """仅保存成功落盘的文件名；一天后重新检查源图是否变化。"""
+    if not paths:
+        return
+    entries = {_poster_key(url): (Path(path).name, 86400) for url, path in paths.items()}
+    try:
+        db = get_database_service()
+        async with db.transaction():
+            await db.cache.set_json_many(entries)
+    except Exception:
+        logger.warning('海报索引写入失败，本次仍使用已生成的图片', exc_info=True)
 
 
 async def load_image_bytes(

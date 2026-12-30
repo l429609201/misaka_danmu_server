@@ -1,12 +1,11 @@
 """
 外部控制API - 弹幕源配置管理路由
-包含: /scrapers, /scrapers/{provider}
 """
 
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from src.services.service_container import get_database_service
@@ -15,15 +14,14 @@ from src.services.scraper_manager import ScraperManager
 from src.schemas.control import ControlActionResponse, ScraperConfigItem, ScraperConfigUpdate
 from src.workflows.scraper_config import apply_scraper_common_config
 from .dependencies import get_scraper_manager, get_config_service
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
-
-
 # --- 接口 ---
 
-@router.get("/scrapers", response_model=List[ScraperConfigItem], summary="获取所有弹幕源配置")
+@operation("scraper", "list", 200, "敏读", response_model=List[ScraperConfigItem], summary='获取所有弹幕源配置')
 async def get_all_scraper_configs(
     manager: ScraperManager = Depends(get_scraper_manager),
     config_service: ConfigService = Depends(get_config_service),
@@ -81,7 +79,7 @@ async def get_all_scraper_configs(
     return result
 
 
-@router.put("/scrapers/{provider}", response_model=ControlActionResponse, summary="更新单个弹幕源配置")
+@operation("scraper", "update", 200, "高危", response_model=ControlActionResponse, summary='更新单个弹幕源配置')
 async def update_scraper_config(
     provider: str,
     payload: ScraperConfigUpdate,

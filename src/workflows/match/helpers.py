@@ -16,7 +16,7 @@ from thefuzz import fuzz
 from src.schemas.media_types import is_movie_type
 from src.schemas.dandan import DandanMatchInfo, DandanMatchResponse
 from src.schemas.dandan.constants import DANDAN_TYPE_MAPPING, DANDAN_TYPE_DESC_MAPPING
-from src.utils.parsing.filename_parser import parse_filename
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +85,7 @@ def parse_filename_for_match(filename: str) -> Optional[Dict[str, Any]]:
     从文件名中解析出番剧标题和集数。
     委托给统一模块 parse_filename()，并转换为 dict 格式以保持向后兼容。
     """
-    result = parse_filename(filename)
+    result = get_rust_acceleration_service().parse_filename(filename)
     if result is None:
         return None
 

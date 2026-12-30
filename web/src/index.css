@@ -2020,6 +2020,34 @@ html[data-page-style="wallpaper-acg"].dark .scraper-sortable-item {
   border-color: rgba(255, 255, 255, 0.14) !important;
 }
 
+/* 移动端顶栏背景：与桌面端顶栏一致的毛玻璃效果 */
+html[data-page-style="wallpaper-acg"] .mobile-topbar {
+  background: rgba(255, 255, 255, 0.72) !important;
+  backdrop-filter: blur(24px) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(160%) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.55);
+}
+html[data-page-style="wallpaper-acg"].dark .mobile-topbar {
+  background: rgba(15, 23, 42, 0.85) !important;
+  backdrop-filter: blur(24px) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(160%) !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+/* 移动端顶栏内的指示器（任务状态、流控）：与顶栏协调的半透明效果 */
+html[data-page-style="wallpaper-acg"] .mobile-topbar .bg-black\/\[0\.03\],
+html[data-page-style="wallpaper-acg"] .mobile-topbar > div > div > div {
+  background: rgba(255, 255, 255, 0.55) !important;
+  backdrop-filter: blur(16px) saturate(160%) !important;
+  -webkit-backdrop-filter: blur(16px) saturate(160%) !important;
+  border-color: rgba(255, 255, 255, 0.45) !important;
+}
+html[data-page-style="wallpaper-acg"].dark .mobile-topbar .bg-black\/\[0\.03\],
+html[data-page-style="wallpaper-acg"].dark .mobile-topbar > div > div > div {
+  background: rgba(15, 23, 42, 0.65) !important;
+  border-color: rgba(255, 255, 255, 0.12) !important;
+}
+
 /* ---- liquid-glass ---- */
 html[data-page-style="liquid-glass"] .sortable-priority-item,
 html[data-page-style="liquid-glass"] .sortable-priority-overlay,
@@ -2078,6 +2106,34 @@ html[data-page-style="acg-glass"].dark .scraper-sortable-item {
   backdrop-filter: blur(14px) saturate(185%);
   -webkit-backdrop-filter: blur(14px) saturate(185%);
   border-color: rgba(160, 130, 255, 0.24) !important;
+}
+
+/* 移动端顶栏背景：与桌面端顶栏一致的梦幻紫蓝毛玻璃效果 */
+html[data-page-style="acg-glass"] .mobile-topbar {
+  background: rgba(255, 255, 255, 0.68) !important;
+  backdrop-filter: blur(24px) saturate(170%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(170%) !important;
+  border-bottom: 1px solid rgba(185, 155, 255, 0.4);
+}
+html[data-page-style="acg-glass"].dark .mobile-topbar {
+  background: rgba(10, 6, 28, 0.87) !important;
+  backdrop-filter: blur(24px) saturate(170%) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(170%) !important;
+  border-bottom: 1px solid rgba(160, 130, 255, 0.2);
+}
+
+/* 移动端顶栏内的指示器（任务状态、流控）：与顶栏协调的半透明效果 */
+html[data-page-style="acg-glass"] .mobile-topbar .bg-black\/\[0\.03\],
+html[data-page-style="acg-glass"] .mobile-topbar > div > div > div {
+  background: rgba(255, 255, 255, 0.60) !important;
+  backdrop-filter: blur(18px) saturate(170%) !important;
+  -webkit-backdrop-filter: blur(18px) saturate(170%) !important;
+  border-color: rgba(185, 155, 255, 0.45) !important;
+}
+html[data-page-style="acg-glass"].dark .mobile-topbar .bg-black\/\[0\.03\],
+html[data-page-style="acg-glass"].dark .mobile-topbar > div > div > div {
+  background: rgba(10, 6, 28, 0.75) !important;
+  border-color: rgba(160, 130, 255, 0.22) !important;
 }
 
 /* ==========================================

@@ -1342,6 +1342,7 @@ class TelegramChannel(BaseNotificationChannel):
         edit_message_id: Optional[int] = kwargs.get("edit_message_id")
         # _msg_id_out：调用方传入的列表，发新消息后把 message_id 写进去
         msg_id_out: Optional[list] = kwargs.get("_msg_id_out")
+        progress_only = bool(kwargs.get('_progress_only'))
         # reply_markup：内联键盘按钮（列表格式同 CommandResult.reply_markup）
         raw_markup = kwargs.get("reply_markup")
         markup = self._build_inline_markup(raw_markup) if raw_markup else None
@@ -1388,7 +1389,11 @@ class TelegramChannel(BaseNotificationChannel):
                         markup=markup, parse_mode="MarkdownV2",
                         # 任务回调总预算为 10 秒，不能把它全部消耗在两次退避上。
                         retry_delay=1.0 if msg_id_out is not None else 5.0,
+                        max_retries=1 if progress_only else 3,
                     )
+                if not success and progress_only:
+                    # 临时编辑失败留待下次进度更新，不能反复重发整条消息。
+                    return
                 if not success:
                     # 重试全部失败，降级为发新消息（纯文本，不带 parse_mode）
                     self.logger.warning(f"edit_message_text 重试全部失败，降级为发纯文本新消息")
@@ -1521,6 +1526,8 @@ class TelegramChannel(BaseNotificationChannel):
                     msg_id_out.append(sent.message_id)
         except Exception as e:
             self.logger.error(f"发送消息失败: {e}")
+            if progress_only:
+                return
             # 降级为纯文本。直接复用上面算好的 plain_caption，
             # 它是 _strip_markdown_v2(_markdown_to_v2(md_body)) 的产物——
             # why：不能对原始 text 直接 strip，那样表格的 | 和 |---| 会原样留下

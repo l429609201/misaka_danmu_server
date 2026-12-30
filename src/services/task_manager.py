@@ -3,6 +3,7 @@ import datetime
 import re
 import logging
 import traceback
+from contextvars import Context
 from enum import Enum
 import time
 import json
@@ -16,6 +17,7 @@ from fastapi import HTTPException, status
 # ? 改用 DatabaseService 替代直接调用 crud
 from src.services.service_container import get_database_service
 from src.services.database_service import DatabaseService
+from src.utils.diagnostics import telemetry
 # why：在每个任务启动前注入 session_factory，让 TaskProfiler.flush 能开独立 session
 # 写入 task_perf_events，避免外层 async with session 异常退出时 rollback 覆盖 perf 数据。
 from src.utils.diagnostics.task_context import set_task_session_factory
@@ -34,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 # why：高频后台小任务（每次搜索都会触发）的生命周期日志降为 DEBUG，避免刷屏。
 _IMMEDIATE_TIMEOUT_SECONDS = 1800
+_PROGRESS_NOTIFY_INTERVAL = 3.0
 _QUIET_TASK_TYPES = frozenset({"search_health_update"})
 
 class TaskStatus(str, Enum):
@@ -52,6 +55,12 @@ class Task:
     def __init__(self, task_id: str, title: str, coro_factory: Callable[[Callable], Coroutine], scheduled_task_id: Optional[str] = None, unique_key: Optional[str] = None, task_type: Optional[str] = None, task_parameters: Optional[Dict] = None, queue_type: str = "download"):
         self.completion_result: dict = {}
         self.task_id = task_id
+        # 队列 worker 不继承提交者上下文，只携带最小标识和本轮入队时间。
+        ids = telemetry.current_ids()
+        self.trace_id = ids.get('traceId') or task_id
+        self.parent_task_id = ids.get('taskId')
+        self.queued_at = time.monotonic()
+        self.attempt = 0
         self.title = title
         self.coro_factory: Callable[[AsyncSession, Callable], Coroutine] = coro_factory
         self.done_event = asyncio.Event()
@@ -62,11 +71,20 @@ class Task:
         self.scheduled_task_id = scheduled_task_id
         self.last_update_time: float = 0.0
         self.update_lock = asyncio.Lock()
+        # 仅保留最新一条，通知慢时不堆积旧进度，也不让分段下载等待渠道。
+        self.pending_progress: tuple[int, str] | None = None
+        self.progress_sender: asyncio.Task | None = None
+        self.progress_closed = asyncio.Event()
         self.unique_key = unique_key
         self.task_type = task_type  # 任务类型，用于恢复
         self.task_parameters = task_parameters or {}  # 任务参数，用于恢复
         self.queue_type = queue_type  # 队列类型: "download" 或 "management"
         self.pause_event.set() # 默认为运行状态 (事件被设置)
+
+    def recovery_state(self, **scheduling: Any) -> str:
+        """恢复时保留同一链路标识；不向业务工厂传递调度及诊断元信息。"""
+        return json.dumps({**self.task_parameters, **scheduling, '_diagnostic_trace': self.trace_id,
+                           '_diagnostic_attempt': self.attempt}, ensure_ascii=False)
 
 class TaskManager:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession], config_service, max_concurrent_tasks: int = 10, max_search_workers: int = 10, database_service: Optional[DatabaseService] = None):
@@ -99,6 +117,8 @@ class TaskManager:
         self._resuming_tasks: set[str] = set()
         # run_immediately=True 的任务不经过队列 worker，单独注册以支持暂停/终止
         self._immediate_tasks: Dict[str, Task] = {}  # {task_id: Task}
+        # 立即任务没有队列 worker 代管，关闭时必须等待其实际退出。
+        self._immediate_runners: set[asyncio.Task] = set()
         self._lock = asyncio.Lock()
         self.config_service = config_service
         self.logger = logging.getLogger(self.__class__.__name__)
@@ -179,6 +199,8 @@ class TaskManager:
 
     async def _emit_task_event(self, task: Task, is_success: bool, message: str = "") -> None:
         """发出通用任务结果，通知失败不改变任务终态。"""
+        # 历史终态和耗时已确定。只等已发出的那一次请求结束，防止晚到的编辑覆盖终态。
+        await self._close_progress(task)
         if self._task_event_callback is not None:
             try:
                 await self._task_event_callback(task, is_success, message)
@@ -259,6 +281,7 @@ class TaskManager:
         注意：任务恢复逻辑改为异步方法，需在外部 await start_async()
         """
         if not self._download_workers:
+            self._is_shutting_down = False
             # 启动多个下载队列worker，支持并发执行
             for worker_id in range(self._max_concurrent_tasks):
                 worker_task = asyncio.create_task(self._download_worker(worker_id))
@@ -285,6 +308,7 @@ class TaskManager:
         先执行任务恢复（阻塞等待完成），再启动后台 worker。
         这样可以避免恢复过程中与新任务提交产生竞态条件。
         """
+        self._is_shutting_down = False
         # 先恢复中断的任务（阻塞等待完成）
         await self._handle_interrupted_tasks()
 
@@ -323,9 +347,11 @@ class TaskManager:
                 # 保存任务状态到缓存表（如果有任务类型和参数）
                 if task.task_type and task.task_parameters:
                     await self._db.task.save_task_state_cache(
-                        task.task_id, json.dumps(task.task_parameters)
+                        task.task_id, task.recovery_state()
                     )
 
+            task.progress_closed.clear()
+            task.last_update_time = 0.0
             progress_callback = self._get_progress_callback(task)
             # why：在协程启动前注入 session_factory 到 ContextVar，让任务内所有
             # TaskProfiler.flush 调用自动使用独立 session 写入 task_perf_events，
@@ -336,7 +362,13 @@ class TaskManager:
 
             running_task = asyncio.create_task(actual_coroutine)
             task.running_coro_task = running_task
-            return await running_task
+            try:
+                return await running_task
+            finally:
+                # 暂停重排时不要通过已结束的 Task 保留异常堆栈及其中的整集数据。
+                task.running_coro_task = None
+                task.progress_closed.set()
+                task.pending_progress = None
 
     async def _run_task_wrapper(self, task: Task, queue_type: str = "download", timeout: Optional[float] = None):
         """
@@ -347,6 +379,12 @@ class TaskManager:
             task: 要执行的任务
             queue_type: 队列类型 ("download" 或 "management")
         """
+        task.attempt += 1
+        with telemetry.task_scope(task.task_id, trace_id=task.trace_id, parent_task_id=task.parent_task_id,
+                                  attempt=task.attempt, queued_at=task.queued_at) as stats:
+            await self._run_attempt(task, queue_type, timeout, stats)
+
+    async def _run_attempt(self, task: Task, queue_type: str, timeout: Optional[float], stats: dict) -> None:
         self._lifecycle_logger(task)(f"开始执行任务 '{task.title}' (ID: {task.task_id}) [队列: {queue_type}]")
         paused_for_rate_limit = False
         execution_started_at = time.monotonic()
@@ -409,6 +447,7 @@ class TaskManager:
             self._lifecycle_logger(task)(f"任务 '{task.title}' (ID: {task.task_id}) 已成功完成，消息: {final_message}")
             await self._emit_task_event(task, True, final_message)
         except TaskFailed as e:
+            stats['outcome'] = 'failed'
             # 业务失败：标记 FAILED 并发"失败"通知，但不打印 traceback（失败原因已在消息中）
             final_message = str(e) if str(e) else "任务失败"
             await self._safe_finalize_task(task.task_id, TaskStatus.FAILED, final_message)
@@ -423,6 +462,7 @@ class TaskManager:
                 raise
             else:
                 # 用户主动取消（abort_current_task 触发）
+                stats['outcome'] = 'cancelled'
                 self.logger.info(f"任务 '{task.title}' (ID: {task.task_id}) 已被用户取消。")
                 await self._safe_finalize_task(task.task_id, TaskStatus.FAILED, "任务已被用户取消")
         except ConfigVerificationError as e:
@@ -444,6 +484,7 @@ class TaskManager:
             paused_for_rate_limit = True
             return
         except Exception:
+            stats['outcome'] = 'timeout' if deadline.expired() else 'failed'
             if deadline.expired():
                 if self._is_shutting_down:
                     return  # 保留历史状态，重启后继续恢复。
@@ -456,6 +497,10 @@ class TaskManager:
             self.logger.error(f"任务 '{task.title}' (ID: {task.task_id}) 执行失败: {traceback.format_exc()}")
             await self._emit_task_event(task, False, error_message.splitlines()[-1])
         finally:
+            # 限流、取消、异常退出也要回收本轮发送器，不能带到下一次重试。
+            await self._close_progress(task, cancel=True)
+            if paused_for_rate_limit:
+                stats['outcome'] = 'paused'
             async with self._lock:
                 # 暂停分支的 return 仍会执行 finally；暂停不是任务终态。
                 if not paused_for_rate_limit:
@@ -490,6 +535,11 @@ class TaskManager:
         # 标记正在关闭，使运行中任务因 CancelledError 中断时不覆盖数据库状态
         # 这样重启后 _handle_interrupted_tasks 能找到这些任务并恢复
         self._is_shutting_down = True
+        runners = tuple(self._immediate_runners)
+        for runner in runners:
+            runner.cancel()
+        if runners:
+            await asyncio.gather(*runners, return_exceptions=True)
         if self._paused_tasks_monitor_task:
             self._paused_tasks_monitor_task.cancel()
             try:
@@ -715,8 +765,9 @@ class TaskManager:
                         task_id, TaskStatus.PENDING, None, "流控等待结束，已重新排队，执行前将再次检查流控",
                     )
                     if task.task_type:
-                        await self._db.task.save_task_state_cache(task_id, json.dumps(task.task_parameters))
+                        await self._db.task.save_task_state_cache(task_id, task.recovery_state())
                 task.pause_event.set()
+                task.queued_at = time.monotonic()
                 queues[task.queue_type].put_nowait(task)
                 async with self._lock:
                     current = self._paused_tasks.get(task_id)
@@ -751,14 +802,13 @@ class TaskManager:
         resume_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(resume_time))
         description = f"已暂停：{reason or '触发流控'}；等待流控结束后自动恢复，预计 {resume_text} 重试"
         # 调度信息只进入恢复缓存，避免污染业务协程参数。
-        state = dict(task.task_parameters)
-        state.update(_rate_limit_resume_at=resume_time, _rate_limit_reason=reason)
         async with self._db.transaction():
             await self._db.task.update_task_progress_in_history(
                 task.task_id, TaskStatus.PAUSED, None, description,
             )
             if task.task_type:
-                await self._db.task.save_task_state_cache(task.task_id, json.dumps(state))
+                state = task.recovery_state(_rate_limit_resume_at=resume_time, _rate_limit_reason=reason)
+                await self._db.task.save_task_state_cache(task.task_id, state)
         async with self._lock:
             task.done_event.clear()
             self._pending_titles.add(task.title)
@@ -775,7 +825,8 @@ class TaskManager:
         task_type: Optional[str] = None,
         task_parameters: Optional[Dict] = None,
         queue_type: str = "download",
-        parent_task_id: Optional[str] = None
+        parent_task_id: Optional[str] = None,
+        on_immediate_done: Optional[Callable[[], None]] = None,
     ) -> Tuple[str, asyncio.Event]:
         """提交一个新任务到队列，并在数据库中创建记录。返回任务ID和完成事件。
 
@@ -790,6 +841,10 @@ class TaskManager:
             "fallback": self._fallback_queue,
             "search": self._search_queue,
         }
+        if self._is_shutting_down:
+            raise RuntimeError('任务管理器正在关闭')
+        if on_immediate_done and not run_immediately:
+            raise ValueError('立即任务结束回调不能用于排队任务')
         if queue_type not in queue_map:
             raise ValueError(f"无效的队列类型: {queue_type}")
 
@@ -844,11 +899,14 @@ class TaskManager:
 
         task_id = str(uuid4())
         task = Task(task_id, title, coro_factory, scheduled_task_id=scheduled_task_id, unique_key=unique_key, task_type=task_type, task_parameters=task_parameters, queue_type=queue_type)
+        task.parent_task_id = parent_task_id or task.parent_task_id
         history_committed = False
         history_created = False
         accepted = False
 
         try:
+            if task_type and isinstance(task_parameters, dict):
+                task_parameters_json = task.recovery_state()
             async with self._db.transaction():
                 # 标记为“可能已落库”，即使取消恰好发生在数据库提交返回边界，
                 # 补偿逻辑也会尝试把该记录置为失败；记录不存在时更新是安全空操作。
@@ -857,27 +915,39 @@ class TaskManager:
                     task_id, title, TaskStatus.PENDING, "等待执行...",
                     scheduled_task_id=scheduled_task_id, unique_key=unique_key, queue_type=queue_type,
                     task_type=task_type, task_parameters=task_parameters_json,
-                    parent_task_id=parent_task_id
+                    parent_task_id=task.parent_task_id
                 )
 
             history_committed = True
+            task.queued_at = time.monotonic()
             if run_immediately:
                 self.logger.info(f"立即执行任务 '{title}' (ID: {task_id})，绕过队列 [{queue_type}]。")
                 # 注册到 _immediate_tasks，使 pause/abort/resume 能找到该任务
                 async with self._lock:
+                    if self._is_shutting_down:
+                        raise RuntimeError('任务管理器正在关闭')
                     self._immediate_tasks[task_id] = task
 
                 # 管理任务可能逐项刮削整个媒体库，不设置总时限；其他队列保留超时保护。
                 immediate_timeout = None if queue_type == "management" else _IMMEDIATE_TIMEOUT_SECONDS
 
-                async def _run_and_cleanup() -> None:
-                    try:
-                        await self._run_task_wrapper(task, queue_type=queue_type, timeout=immediate_timeout)
-                    finally:
-                        async with self._lock:
-                            self._immediate_tasks.pop(task_id, None)
+                def _finished(runner: asyncio.Task) -> None:
+                    # 即使在协程首次执行前取消，事件循环也会执行完成回调。
+                    self._immediate_runners.discard(runner)
+                    self._immediate_tasks.pop(task_id, None)
+                    if not task.done_event.is_set() and task_id not in self._paused_tasks:
+                        self._pending_titles.discard(title)
+                        if unique_key:
+                            self._active_unique_keys.discard(unique_key)
+                        task.done_event.set()
+                    if not runner.cancelled() and (error := runner.exception()):
+                        self.logger.error('立即任务异常退出：%s', error, exc_info=error)
+                    if on_immediate_done:
+                        on_immediate_done()
 
-                asyncio.create_task(_run_and_cleanup())
+                runner = asyncio.create_task(self._run_task_wrapper(task, queue_type=queue_type, timeout=immediate_timeout))
+                self._immediate_runners.add(runner)
+                runner.add_done_callback(_finished)
                 accepted = True
             else:
                 # why: 三个任务队列均为无界 asyncio.Queue；同步入队可消除取消发生在
@@ -909,6 +979,38 @@ class TaskManager:
                         await self._emit_task_event(task, False, message)
             raise
 
+    async def _close_progress(self, task: Task, *, cancel: bool = False) -> None:
+        """丢弃未发送的进度，回收任务管理器拥有的发送器。"""
+        task.progress_closed.set()
+        task.pending_progress = None
+        sender, task.progress_sender = task.progress_sender, None
+        if sender is not None:
+            if cancel:
+                sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+
+    async def _send_progress(self, task: Task) -> None:
+        """按任务串行合并通知；短任务只发终态，完成信号立即打断节流等待。"""
+        while not task.progress_closed.is_set():
+            try:
+                async with asyncio.timeout(_PROGRESS_NOTIFY_INTERVAL):
+                    await task.progress_closed.wait()
+                return
+            except TimeoutError:
+                pass
+            if task.progress_closed.is_set() or not task.pause_event.is_set():
+                continue
+            pending, task.pending_progress = task.pending_progress, None
+            if pending is None or self._task_progress_callback is None:
+                continue
+            try:
+                async with asyncio.timeout(10):
+                    await self._task_progress_callback(task, *pending)
+            except TimeoutError:
+                self.logger.warning('任务进度通知超时 (ID: %s)，跳过本次推送', task.task_id)
+            except Exception as exc:
+                self.logger.debug('任务进度通知失败 (ID: %s): %s', task.task_id, exc)
+
     def _get_progress_callback(self, task: Task) -> Callable:
         """为特定任务创建一个可暂停的回调闭包。"""
         async def pausable_callback(progress: int, description: str, status: Optional[TaskStatus] = None):
@@ -916,10 +1018,21 @@ class TaskManager:
             # 如果事件被清除 (cleared)，.wait() 将会阻塞，直到事件被重新设置 (set)。
             await task.pause_event.wait()
 
-            now = time.time()
+            # 先更新内存快照，避免较慢的旧数据库写入在返回时覆盖后续进度。
+            if progress >= 100:
+                task.pending_progress = None
+            elif self._task_progress_callback is not None and not task.progress_closed.is_set():
+                task.pending_progress = (int(progress), description)
+                if task.progress_sender is None:
+                    # 与任务业务会话隔离，避免继承分集下载许可或数据库事务上下文。
+                    task.progress_sender = asyncio.create_task(
+                        self._send_progress(task), name=f'progress:{task.task_id}', context=Context(),
+                    )
+
+            now = time.monotonic()
             # 只在状态改变、首次、完成或距离上次更新超过0.5秒时才更新数据库
             is_status_change = status is not None
-            force_update = progress == 0 or progress >= 100 or is_status_change
+            force_update = not task.last_update_time or progress >= 100 or is_status_change
 
             # 使用锁来防止并发更新 last_update_time
             async with task.update_lock:
@@ -936,19 +1049,6 @@ class TaskManager:
                     )
             except Exception as e:
                 self.logger.error(f"任务进度更新失败 (ID: {task.task_id}): {e}", exc_info=False)
-
-            # 进度未完成时触发 TG 进度通知（TG 会 edit 已有消息，其他渠道跳过进度推送）
-            # 加超时保护：通知推送不应阻塞任务执行（TG 代理不可达时可能卡住）
-            if self._task_progress_callback is not None and progress < 100:
-                try:
-                    await asyncio.wait_for(
-                        self._task_progress_callback(task, int(progress), description),
-                        timeout=10  # 最多等10秒，超时则跳过本次通知
-                    )
-                except asyncio.TimeoutError:
-                    self.logger.warning(f"任务进度通知超时 (ID: {task.task_id})，跳过本次推送")
-                except Exception as e:
-                    self.logger.debug(f"任务进度通知失败 (ID: {task.task_id}): {e}")
 
         return pausable_callback
 
@@ -1184,8 +1284,9 @@ class TaskManager:
                         task_id, TaskStatus.PENDING, None, "用户请求恢复，已重新排队并等待流控检查",
                     )
                     if task.task_type:
-                        await self._db.task.save_task_state_cache(task_id, json.dumps(task.task_parameters))
+                        await self._db.task.save_task_state_cache(task_id, task.recovery_state())
                 task.pause_event.set()
+                task.queued_at = time.monotonic()
                 if task.queue_type == "download":
                     await self._download_queue.put(task)
                 elif task.queue_type == "search":
@@ -1292,6 +1393,10 @@ class TaskManager:
                 detail="任务参数格式错误，无法重试"
             )
 
+        if isinstance(task_parameters, dict):
+            task_parameters = dict(task_parameters)
+            task_parameters.pop('_diagnostic_trace', None)
+            task_parameters.pop('_diagnostic_attempt', None)
         coro_factory = await self._rebuild_coro_factory(task_type, task_parameters)
         if not coro_factory:
             raise HTTPException(
@@ -1305,6 +1410,7 @@ class TaskManager:
             unique_key=task_info.get("uniqueKey"),
             task_type=task_type,
             task_parameters=task_parameters,
+            parent_task_id=task_id,
             queue_type=task_info.get("queueType", "download")
         )
         self.logger.info(f"手动重试任务 '{task_info['title']}' 成功，原ID: {task_id}，新ID: {new_task_id}")
@@ -1361,6 +1467,8 @@ class TaskManager:
             if not isinstance(task_parameters, dict):
                 raise ValueError("任务恢复参数必须为 JSON 对象")
             task_parameters = dict(task_parameters)
+            trace = task_parameters.pop('_diagnostic_trace', None)
+            attempt = task_parameters.pop('_diagnostic_attempt', 0)
             # 流控元信息只参与调度，不能传入具体任务工厂。
             resume_at = task_parameters.pop("_rate_limit_resume_at", None)
             reason = task_parameters.pop("_rate_limit_reason", None) or "速率限制"
@@ -1391,6 +1499,9 @@ class TaskManager:
                 unique_key=unique_key, task_type=task_type,
                 task_parameters=task_parameters, queue_type=queue_type,
             )
+            task.parent_task_id = task_info.get('parentTaskId')
+            task.trace_id = trace if isinstance(trace, str) and re.fullmatch(r'[a-fA-F0-9-]{32,36}', trace) else task_id
+            task.attempt = attempt if type(attempt) is int and attempt >= 0 else 0
             async with self._lock:
                 # 同 ID 重复恢复可直接跳过；不同 ID 的去重冲突必须明确失败。
                 existing_tasks = [item[0] for item in self._paused_tasks.values()]
@@ -1434,8 +1545,9 @@ class TaskManager:
                     )
                     # 清除过期流控元信息，同时保留缓存中的最新任务参数。
                     await self._db.task.save_task_state_cache(
-                        task_id, json.dumps(task_parameters, ensure_ascii=False)
+                        task_id, task.recovery_state()
                     )
+                task.queued_at = time.monotonic()
                 queue_map[queue_type].put_nowait(task)
             self.logger.info(f"已恢复任务 '{task_title}' (ID: {task_id}, 队列: {queue_type})")
             return True

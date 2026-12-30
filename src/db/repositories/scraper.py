@@ -115,28 +115,33 @@ class ScraperRepository(BaseRepository[Scraper]):
 
     async def record_search_health(
         self,
-        timed_results: List[Tuple[str, Any, float, Optional[BaseException], Any]],
+        timed_results: List[Tuple[str, int, float, Optional[str], bool]],
         now: datetime,
     ) -> None:
         """记录搜索健康统计，事务提交由调用方负责。"""
+        if not timed_results:
+            return
+        # 一次查询全部来源，同源多个关键字继续逐次累计。
+        names = {row[0] for row in timed_results}
+        rows = await self._session.execute(select(Scraper).where(Scraper.providerName.in_(names)))
+        by_name = {row.providerName: row for row in rows.scalars()}
         changed = False
-        for provider_name, result, duration_ms, error, _ in timed_results:
-            scraper_row = await self._session.get(Scraper, provider_name)
+        for provider_name, count, duration_ms, error_text, timed_out in timed_results:
+            scraper_row = by_name.get(provider_name)
             if scraper_row is None:
                 continue
 
             changed = True
             scraper_row.totalSearches = (scraper_row.totalSearches or 0) + 1
             scraper_row.totalDurationMs = (scraper_row.totalDurationMs or 0) + duration_ms
-            if error:
+            if error_text is not None:
                 scraper_row.failCount = (scraper_row.failCount or 0) + 1
-                error_text = str(error)[:500]
                 scraper_row.lastError = error_text
-                if isinstance(error, TimeoutError) or "timeout" in error_text.lower() or "timed out" in error_text.lower():
+                if timed_out or "timeout" in error_text.lower() or "timed out" in error_text.lower():
                     scraper_row.timeoutCount = (scraper_row.timeoutCount or 0) + 1
-            elif result:
+            elif count:
                 scraper_row.successCount = (scraper_row.successCount or 0) + 1
-                scraper_row.totalResultCount = (scraper_row.totalResultCount or 0) + len(result)
+                scraper_row.totalResultCount = (scraper_row.totalResultCount or 0) + count
             else:
                 scraper_row.emptyCount = (scraper_row.emptyCount or 0) + 1
             scraper_row.lastSearchAt = now

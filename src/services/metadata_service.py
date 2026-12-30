@@ -1,4 +1,5 @@
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import traceback
 import logging
@@ -35,6 +36,15 @@ def _sanitize_name(value: str) -> str:
 class MetadataService:
     """维护已显式注册的元数据源实例、搜索与持久配置。"""
 
+    @property
+    def last_aux_search_timing(self) -> List[Tuple[str, float, int]]:
+        """辅助源计时按请求隔离，缓存命中时不沿用历史记录。"""
+        return self._aux_timing.get([])
+
+    @last_aux_search_timing.setter
+    def last_aux_search_timing(self, value: List[Tuple[str, float, int]]) -> None:
+        self._aux_timing.set(value)
+
     def __init__(
         self, session_factory: async_sessionmaker[AsyncSession],
         config_service: ConfigService, scraper_manager: ScraperManager,
@@ -69,7 +79,7 @@ class MetadataService:
         self.source_settings: Dict[str, Dict[str, Any]] = {}
         self.scraper_manager = scraper_manager
         # 存储最后一次辅助搜索的单源耗时: [(provider_name, duration_ms, result_count), ...]
-        self.last_aux_search_timing: List[Tuple[str, float, int]] = []
+        self._aux_timing: ContextVar[List[Tuple[str, float, int]]] = ContextVar('aux_search_timing')
         # 季度映射器(延迟初始化)
         self._season_mapper = None
 
@@ -479,6 +489,9 @@ class MetadataService:
         # 新增：告知前端此源是否为故障转移源，以决定是否显示“强制辅助”开关
         if source_class:
             config_values['isFailoverSource'] = getattr(source_class, 'is_failover_source', False)
+            # 只读帮助链接与动态表单字段分开返回。
+            if links := getattr(source_class, 'config_links', None):
+                config_values['configLinks'] = links
 
             # 返回 configurableFields 元数据，让前端动态渲染。
             # why：config_keys 使用原始键名，旧动态字段使用 provider_ 前缀；这里统一兼容两种存储约定。
@@ -511,9 +524,9 @@ class MetadataService:
 
         # 添加特殊逻辑：Bangumi 认证模式
         if providerName == "bangumi":
-            # 如果数据库中没有保存 authMode，设置默认值为 token
+            # 与实际请求保持一致：已有手动令牌沿用，否则默认 OAuth。
             if not config_values.get("authMode"):
-                config_values["authMode"] = "token"
+                config_values["authMode"] = "token" if config_values.get("bangumiToken") else "oauth"
 
         return config_values
 

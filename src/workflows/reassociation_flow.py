@@ -8,7 +8,6 @@ import logging
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from src.db.orm_models import Episode
 from src.schemas import ReassociationResolveRequest
 from src.services.config_service import get_config_service
 from src.utils.storage.path_template import generate_danmaku_path
@@ -18,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 async def relocate_episode_danmaku(
-    ctx: DanmakuEditWriteContext, episode: Episode, target_anime: Any,
+    ctx: DanmakuEditWriteContext, episode: Any, target_anime: Any,
     episode_index: Optional[int] = None,
 ) -> None:
     """复制弹幕并登记补偿，提交成功后才清理无引用的原文件。"""
@@ -47,7 +46,7 @@ async def relocate_episode_danmaku(
     await ctx.write(target_path, content, episode.id, episode.commentCount or 0)
 
 
-async def remove_episode_danmaku(ctx: DanmakuEditWriteContext, episode: Episode) -> None:
+async def remove_episode_danmaku(ctx: DanmakuEditWriteContext, episode: Any) -> None:
     """登记待清理路径；数据库删除由仓储完成，文件清理由提交后引用检查决定。"""
     ctx.affected_episodes.add(episode.id)
     if not episode.danmakuFilePath:
@@ -114,10 +113,12 @@ async def _reassociate(
                     if not decisions.get(old_index, False):
                         await remove_episode_danmaku(ctx, episode)
                         await repo.remove_episode(episode, source)
+                        ctx.forget_reference(episode.id)
                         continue
                     await remove_episode_danmaku(ctx, occupied)
                     # 先释放目标唯一键，再迁入源分集，避免 UPDATE 先于 DELETE。
                     await repo.remove_episode(occupied, target)
+                    ctx.forget_reference(occupied.id)
                 await relocate_episode_danmaku(ctx, episode, target_anime, new_index)
                 await repo.move_episode(episode, target, new_index)
                 target_episodes[new_index] = episode
@@ -125,4 +126,3 @@ async def _reassociate(
         await repo.finish_reassociation(source_anime, target_anime)
     logger.info("作品重关联已提交：%s → %s", source_anime_id, target_anime_id)
     return True
-

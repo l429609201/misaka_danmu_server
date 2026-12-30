@@ -1,5 +1,6 @@
 """弹幕拆分与合并编排，沿用前端字段与历史时间处理规则。"""
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from math import isfinite
@@ -10,11 +11,10 @@ from xml.etree import ElementTree
 from src.services.service_container import get_database_service
 from src.services.cache_service import get_cache_service
 from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
-from src.utils.danmaku import generate_xml_from_comments
-from src.utils.parsing.danmaku_parser import parse_dandan_xml_to_comments
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.parsing.xml_repair import repair_danmaku_xml
 from src.utils.storage.path_template import generate_danmaku_path
-from src.workflows.danmaku_paths import cleanup_unreferenced_paths, select_write_path
+from src.workflows.danmaku_paths import ReferenceRows, cleanup_unreferenced_paths, read_reference_rows, select_write_path
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ class DanmakuEditWriteContext:
         self.obsolete: set[Path] = set()
         self.written: set[Path] = set()
         self.affected_episodes: set[int] = set()
+        self._references: ReferenceRows | None = None
 
     @asynccontextmanager
     async def transaction(self) -> AsyncGenerator[None, None]:
@@ -52,6 +53,8 @@ class DanmakuEditWriteContext:
                     logger.error("弹幕编辑事务结果未知，保留文件待核查：%s", list(self.backups))
                 raise
             finally:
+                # 不把事务中未提交的变化用于清理、补偿或下一次编辑。
+                self._references = None
                 # 已提交后的取消仍须完成收尾，且不能误入恢复旧文件的分支。
                 if outcome.status == "committed":
                     await wait_for_settlement(self._after_commit())
@@ -101,7 +104,7 @@ class DanmakuEditWriteContext:
     async def read(self, episode: Any) -> List[Dict[str, Any]]:
         """拆分、合并需要标准化后的弹幕字典，同时拒绝不完整解析。"""
         root, content = await self.read_xml(episode)
-        comments = parse_dandan_xml_to_comments(content)
+        comments = await get_rust_acceleration_service().execute_async('danmaku.parse_xml', content)
         if len(comments) != len(root.findall('d')):
             raise ValueError("弹幕解析不完整，拒绝覆盖源文件")
         if any(not isfinite(c['t']) for c in comments):
@@ -115,21 +118,23 @@ class DanmakuEditWriteContext:
         episode = await self.db.episode.get_by_id_with_relations(episode_id)
         if episode is None:
             raise ValueError("目标分集已不存在")
-        old_path = self.fs.resolve_fs_path(episode.danmakuFilePath)
+        old_path = await asyncio.to_thread(self.fs.resolve_fs_path, episode.danmakuFilePath)
         if episode.danmakuFilePath and old_path is None:
             raise ValueError("原弹幕路径无法解析，拒绝修改")
-        old_path = self.fs.canonical_path(old_path) if old_path else None
-        path = await select_write_path(path, episode_id)
+        old_path = await asyncio.to_thread(self.fs.canonical_path, old_path) if old_path else None
+        if self._references is None:
+            self._references = await read_reference_rows(self.db)
+        path = await select_write_path(path, episode_id, self._references)
         # 共享目标已分离；无归属的现有文件仍不能因模板碰撞而被覆盖。
-        if self.fs.path_occupied(path) and (
-            old_path is None or not self.fs.same_file_path(path, old_path)
+        if await asyncio.to_thread(self.fs.path_occupied, path) and (
+            old_path is None or not await asyncio.to_thread(self.fs.same_file_path, path, old_path)
         ):
             raise ValueError(f"目标弹幕文件已存在：{path}")
         await self.fs.write_with_backup(path, content, self.backups)
-        if not await self.db.episode.update_danmaku_info(
-            episode_id, self.fs.to_web_path(path), comment_count,
-        ):
+        stored = self.fs.to_web_path(path)
+        if not stored or not await self.db.episode.update_danmaku_info(episode_id, stored, comment_count):
             raise ValueError("目标分集已不存在")
+        self._references[0][episode_id] = stored
         self.written.add(path)
         self.affected_episodes.add(episode_id)
         if old_path:
@@ -142,7 +147,8 @@ class DanmakuEditWriteContext:
         if episode is None:
             raise ValueError("目标分集已不存在")
         _, path = await generate_danmaku_path(episode, config)
-        xml = generate_xml_from_comments(comments, episode.id, episode.source.providerName)
+        xml = await get_rust_acceleration_service().execute_async(
+            'danmaku.generate_xml', comments, episode.id, episode.source.providerName)
         await self.write(path, xml, episode.id, len(comments))
 
     async def delete(self, episode: Any) -> None:
@@ -153,6 +159,12 @@ class DanmakuEditWriteContext:
             self.obsolete.add(path.absolute())
         if not await self.db.episode.delete(episode.id):
             raise ValueError("源分集已不存在")
+        self.forget_reference(episode.id)
+
+    def forget_reference(self, episode_id: int) -> None:
+        """同一编辑事务中删除分集后，释放该分集的路径引用。"""
+        if self._references is not None:
+            self._references[0].pop(episode_id, None)
 
 
 def retime_xml(root: ElementTree.Element, transform: Callable[[float], float]) -> tuple[str, int]:
@@ -178,10 +190,9 @@ def shift_comments(comments: List[Dict[str, Any]], seconds: float, clamp: bool =
     if not isfinite(seconds):
         raise ValueError("偏移秒数必须为有限数值")
     result = []
-    for comment in comments:
+    shifted = get_rust_acceleration_service().adjust_times([c['t'] for c in comments], seconds, clamp)
+    for comment, time in zip(comments, shifted, strict=True):
         item = comment.copy()
-        time = item['t'] + seconds
-        time = max(0, time) if clamp else time
         if not isfinite(time):
             raise ValueError("偏移后的时间超出范围")
         parts = item['p'].split(',')
@@ -260,22 +271,17 @@ async def merge_episodes_danmaku(
             if len(episodes) != len(ids):
                 raise ValueError("部分源分集不存在")
             source_id = episodes[ids[0]].sourceId
-            comments = []
+            batches = []
             for item in source_episodes:
                 source = episodes[item['episodeId']]
-                comments.extend(shift_comments(await ctx.read(source), item.get('offsetSeconds', 0)))
+                batches.append((await ctx.read(source), item.get('offsetSeconds', 0)))
+            # 只合并用户选定的分集，各自偏移后再按请求顺序决定去重优先级。
+            comments = await get_rust_acceleration_service().execute_async(
+                'danmaku.merge_sources', batches, deduplicate,
+            )
+            del batches
             if not comments:
                 raise ValueError("没有收集到任何弹幕")
-            if deduplicate:
-                seen = set()
-                unique = []
-                for comment in comments:
-                    key = f"{comment['t']:.1f}_{comment['m']}"
-                    if key not in seen:
-                        seen.add(key)
-                        unique.append(comment)
-                comments = unique
-            comments.sort(key=lambda c: c['t'])
             target = await ctx.db.episode.get_by_source_and_index(source_id, target_episode_index)
             if target and not (delete_sources and target.id in episodes):
                 raise ValueError(f"目标集数 {target_episode_index} 已存在")

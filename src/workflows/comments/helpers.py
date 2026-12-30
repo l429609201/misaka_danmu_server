@@ -11,7 +11,7 @@ import logging
 from typing import List, Dict, Any, Tuple
 
 from src.schemas.comments import Comment
-from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
+from src.services.rust_acceleration_service import get_rust_acceleration_service
 
 logger = logging.getLogger(__name__)
 
@@ -49,15 +49,6 @@ async def release_coalesce(episode_id: int):
 
 def process_comments_for_dandanplay(comments_data: List[Dict[str, Any]]) -> List[Comment]:
     """输出时间、模式、颜色和可选来源，不向 API 泄露九段 XML 元数据。"""
-    processed_comments = []
-    for i, item in enumerate(comments_data):
-        p_attr = normalize_p_attr(item.get("p", ""))
-        parts = p_attr.split(',')
-        api_parts = [parts[0], parts[1], parts[3]]
-        source = comment_source(p_attr)
-        if source is not None:
-            api_parts.append(f"[{source}]")
-        processed_comments.append(Comment(
-            cid=i, p=','.join(api_parts), m=item.get("m", ""),
-        ))
-    return processed_comments
+    # 保留模型验证与原始顺序，避免逐条二次标准化。
+    attrs = get_rust_acceleration_service().format_output(comments_data)
+    return [Comment(cid=i, p=p, m=comments_data[i].get('m', '')) for i, p in enumerate(attrs)]

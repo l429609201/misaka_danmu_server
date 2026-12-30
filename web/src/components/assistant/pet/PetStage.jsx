@@ -14,7 +14,7 @@ import { LayeredRenderer } from './renderers/LayeredRenderer'
  * @param {number} size 渲染尺寸
  * @param {boolean} floating 是否启用呼吸浮动（右下角悬浮时开，面板内可关）
  */
-export function PetStage({ state = 'idle', size = 120, floating = true }) {
+export function PetStage({ state = 'idle', size = 120, floating = true, pet }) {
   const [pageVisible, setPageVisible] = useState(() => typeof document === 'undefined' || !document.hidden)
   useEffect(() => {
     const updateVisibility = () => setPageVisible(!document.hidden)
@@ -35,7 +35,9 @@ export function PetStage({ state = 'idle', size = 120, floating = true }) {
   return (
     <div className={`assistant-pet-stage ${animClass} ${pageVisible ? '' : 'is-page-hidden'}`}>
       {/* 渲染器可插拔：idle 用分层渲染（眼睛跟随+眨眼），其余情绪用静态图渲染器 */}
-      {state === 'idle' ? (
+      {pet ? (
+        <ImageRenderer state={state} size={size} images={pet.images} />
+      ) : state === 'idle' ? (
         <LayeredRenderer size={size} />
       ) : (
         <ImageRenderer state={state} size={size} />

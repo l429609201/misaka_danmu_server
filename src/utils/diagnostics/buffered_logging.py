@@ -5,7 +5,12 @@
 解决方案：为每个并发任务创建临时缓冲 logger，搜索完成后按源分组输出。
 """
 import logging
+from contextvars import ContextVar
 from typing import List, Tuple
+
+
+# 子协程继承当前搜索上下文；不改共享源实例，避免交错恢复已失效的临时日志对象。
+search_logger: ContextVar[tuple[int, logging.Logger] | None] = ContextVar('search_logger', default=None)
 
 
 class BufferedLogHandler(logging.Handler):

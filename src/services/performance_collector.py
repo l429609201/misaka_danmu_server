@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
-import socket
 from typing import Any
 
 import psutil
+
+from src.utils.diagnostics import telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +17,8 @@ class PerformanceCollector:
     def __init__(self, db_engine: Any, task_manager: Any = None) -> None:
         self.db_engine = db_engine
         self.task_manager = task_manager
-        self.server_instance = socket.gethostname()
+        # 同一宿主可同时存在多个进程；重启后不能复用先前的计数。
+        self.server_instance = telemetry.INSTANCE_ID
 
     def _metric(self, category: str, subcategory: str, metric_name: str,
                 display_name: str, **values: Any) -> dict[str, Any]:
@@ -67,13 +69,17 @@ class PerformanceCollector:
         download_pending = download_queue.qsize() if download_queue is not None else 0
         search_pending = search_queue.qsize() if search_queue is not None else 0
         management_pending = management_queue.qsize() if management_queue is not None else 0
-        download_running = len(getattr(manager, "_current_download_tasks", ()))
-        search_running = len(getattr(manager, "_current_search_tasks", ()))
+        # 空闲 worker 在字典中占位为 None，不能按字典长度推断在途数。
+        download_running = sum(t is not None for t in manager._current_download_tasks.values())
+        search_running = sum(t is not None for t in manager._current_search_tasks.values())
         management_running = int(getattr(manager, "_current_management_task", None) is not None)
         max_concurrent = getattr(manager, "_max_concurrent_tasks", 10)
         max_search = getattr(manager, "_max_search_workers", 3)
         metric = self._metric
+        active = download_running + search_running + management_running + int(
+            getattr(manager, '_current_fallback_task', None) is not None)
         return [
+            metric('task', 'queue', 'active_tasks', '活跃任务数', value_int=active, unit='count'),
             metric("task", "queue", "download_queue_pending", "下载队列排队任务数", value_int=download_pending,
                    unit="count", threshold_warning=20.0, threshold_critical=50.0,
                    description=f"当前有 {download_pending} 个任务在下载队列中等待"),
@@ -101,6 +107,8 @@ class PerformanceCollector:
         disk = psutil.disk_usage("/")
         metric = self._metric
         return [
+            metric('system', 'memory', 'process_rss_bytes', '进程驻留内存',
+                   value_int=psutil.Process().memory_info().rss, unit='bytes'),
             metric("system", "cpu", "cpu_usage", "CPU 使用率", value_float=cpu_percent,
                    unit="percent", threshold_warning=70.0, threshold_critical=90.0),
             metric("system", "memory", "memory_usage", "内存使用率", value_float=round(memory.percent, 4),

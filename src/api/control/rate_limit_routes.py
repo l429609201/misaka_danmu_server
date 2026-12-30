@@ -1,6 +1,5 @@
 """
 外部控制API - 流控状态路由
-包含: /rate-limit/status
 """
 
 import asyncio
@@ -8,7 +7,7 @@ import json
 import logging
 from typing import Union
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import Depends, Query, Request
 from fastapi.responses import StreamingResponse
 
 from src.utils.runtime.cancellation import finish_before_cancel
@@ -23,11 +22,10 @@ from src.schemas.control.import_api import (
 
 # 路由只依赖服务层事务；普通响应与 SSE 共用相同的只读状态读取函数。
 from .dependencies import get_scraper_manager, get_rate_limiter
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
-
-router = APIRouter()
-
 
 async def _get_rate_limit_status_data(
     scraper_manager: ScraperManager,
@@ -113,7 +111,7 @@ async def _get_rate_limit_status_data(
     )
 
 
-@router.get("/rate-limit/status", summary="获取流控状态")
+@operation("system", "rateLimitStatus", 200, "读", summary='获取流控状态')
 async def get_rate_limit_status(
     request: Request,
     stream: bool = Query(False, description="是否使用SSE流式推送(每秒更新)"),
@@ -126,12 +124,12 @@ async def get_rate_limit_status(
     ## 使用方式
 
     ### 普通JSON响应 (默认)
-    - 请求: `GET /api/control/rate-limit/status`
+    - 请求: `POST /api/control/system`，动作 rateLimitStatus
     - 响应: 单次JSON对象
     - Content-Type: `application/json`
 
     ### SSE流式推送
-    - 请求: `GET /api/control/rate-limit/status?stream=true`
+    - 请求: `POST /api/control/system`，动作 rateLimitStatus，arguments.stream=true
     - 响应: `text/event-stream`，每秒推送一次状态更新
     - 事件格式: `data: {JSON对象}`
     - 客户端断开连接时自动停止推送
@@ -183,4 +181,3 @@ async def get_rate_limit_status(
             "X-Accel-Buffering": "no",
         }
     )
-

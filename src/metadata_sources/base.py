@@ -23,6 +23,8 @@ class BaseMetadataSource(ABC):
     bool_config_keys: List[str] = []
     # 声明可配置字段；兼容旧元组格式与包含 label/type/tooltip/default 等属性的字典格式。
     configurable_fields: Dict[str, Any] = {}
+    # 申请入口只用于展示，不作为可编辑配置写入数据库。
+    config_links: Dict[str, str] = {}
     # 新增：是否支持获取分集URL (用于补充源功能)
     supports_episode_urls: bool = False
     # 新增：是否为搜索补充源（当弹幕源搜索无结果时，可为对应平台提供兜底数据）

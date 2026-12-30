@@ -19,7 +19,7 @@ import PageStylePicker from '@/components/PageStylePicker'
 import LanguagePicker from '@/components/LanguagePicker'
 import RealtimeLogModal from '@/components/RealtimeLogModal'
 import CacheManagerModal from '@/components/CacheManagerModal'
-import HealthOverviewModal from '@/pages/home/components/HealthOverview'
+import { useHealthCenter } from '@/pages/home/components/SetupGuide'
 import HistoryLogModal from '@/components/HistoryLogModal'
 import { FeatureSearch } from '@/components/FeatureSearch'
 import { GlobalSearchBar } from '@/components/GlobalSearchBar'
@@ -136,6 +136,7 @@ const navItems = [
     { key: 'proxy', label: 'nav.settingProxy', icon: 'dailipeizhi' },
     { key: 'notification', label: 'nav.settingNotification', icon: 'jiaohu' },
     { key: 'recognition', label: 'nav.settingRecognition', icon: 'renlianshibie_o' },
+    { key: 'rust', label: 'nav.settingRust', icon: 'canshupeizhi' },
     { key: 'security', label: 'nav.settingSecurity', icon: 'anquan' },
   ]},
 ]
@@ -484,7 +485,7 @@ const MobileHeader = ({ activeKey, docsUrl, version, hasUpdate, onVersionClick, 
   const [isPageStyleOpen, setIsPageStyleOpen] = useState(false)
   const [isLanguageOpen, setIsLanguageOpen] = useState(false)
   const [isCacheModalOpen, setIsCacheModalOpen] = useState(false)
-  const [isHealthModalOpen, setIsHealthModalOpen] = useState(false)
+  const { openHealth } = useHealthCenter()
   const [passwordForm] = Form.useForm()
   const [passwordLoading, setPasswordLoading] = useState(false)
   const [currentPasswordVisible, setCurrentPasswordVisible] = useState(false)
@@ -655,7 +656,7 @@ const MobileHeader = ({ activeKey, docsUrl, version, hasUpdate, onVersionClick, 
       'session-manager': () => setIsSessionModalOpen(true),
       'change-password': () => setIsPasswordModalOpen(true),
       'cache-manager': () => setIsCacheModalOpen(true),
-      'health-check': () => setIsHealthModalOpen(true),
+      'health-check': openHealth,
       'clear-browser-cache': clearBrowserCache,
       'logout': onLogout,
       // restart-service 由 Popconfirm 处理
@@ -873,10 +874,6 @@ const MobileHeader = ({ activeKey, docsUrl, version, hasUpdate, onVersionClick, 
         open={isCacheModalOpen}
         onClose={() => setIsCacheModalOpen(false)}
       />
-      <HealthOverviewModal
-        open={isHealthModalOpen}
-        onClose={() => setIsHealthModalOpen(false)}
-      />
     </>
   )
 }
@@ -897,7 +894,7 @@ const DesktopHeader = ({ activeKey, version, hasUpdate, onVersionClick, onRealti
   const [isPageStyleOpen, setIsPageStyleOpen] = useState(false)
   const [isLanguageOpen, setIsLanguageOpen] = useState(false)
   const [isCacheModalOpen, setIsCacheModalOpen] = useState(false)
-  const [isHealthModalOpen, setIsHealthModalOpen] = useState(false)
+  const { openHealth } = useHealthCenter()
   const [form] = Form.useForm()
   const [showPassword1, setShowPassword1] = useState(false)
   const [showPassword2, setShowPassword2] = useState(false)
@@ -1088,7 +1085,7 @@ const DesktopHeader = ({ activeKey, version, hasUpdate, onVersionClick, onRealti
                     key: 'healthCheck',
                     icon: <MyIcon icon="checksurface" size={16} />,
                     label: (
-                      <div onClick={() => setIsHealthModalOpen(true)} className="text-base">
+                      <div onClick={openHealth} className="text-base">
                         {t('header.healthCheck')}
                       </div>
                     ),
@@ -1266,10 +1263,6 @@ const DesktopHeader = ({ activeKey, version, hasUpdate, onVersionClick, onRealti
       <CacheManagerModal
         open={isCacheModalOpen}
         onClose={() => setIsCacheModalOpen(false)}
-      />
-      <HealthOverviewModal
-        open={isHealthModalOpen}
-        onClose={() => setIsHealthModalOpen(false)}
       />
     </>
   )

@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 class EpisodeDetail(BaseModel):
     """分集详情"""
+    danmakuLocked: bool = False
+    lockVersion: int = 0
     episodeId: int
     title: str
     episodeIndex: int

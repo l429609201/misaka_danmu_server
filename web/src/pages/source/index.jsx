@@ -1,5 +1,6 @@
 import { Tabs } from 'antd'
 import { Scrapers } from './components/Scrapers'
+import { SetupHint } from '@/pages/home/components/SetupGuide'
 import { Metadata } from './components/Metadata'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { GlobalFilter } from './components/GlobalFilter'
@@ -19,7 +20,7 @@ export const Source = () => {
     {
       label: t('sourcePage.danmakuSource'),
       key: 'scrapers',
-      children: <Scrapers></Scrapers>,
+      children: <><SetupHint step="sources" /><Scrapers /></>,
     },
     {
       label: t('sourcePage.metadataSource'),

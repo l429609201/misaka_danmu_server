@@ -101,18 +101,6 @@ class LLMDatabaseTools:
             raise ValueError("统计结果格式不符合预期")
         return int(rows[0][0])
 
-    async def get_recent_anime(self) -> List[Dict[str, Any]]:
-        """读取固定的近期作品摘要，保留常见弹幕库诊断能力。"""
-        db = get_database_service()
-        async with db.transaction():
-            columns, rows, _ = await db.llm_query.execute_readonly(
-                "SELECT id, title FROM anime ORDER BY id DESC LIMIT 20",
-                20, QUERY_TIMEOUT_SECONDS,
-            )
-        if columns != ["id", "title"]:
-            raise ValueError("作品摘要字段不符合白名单")
-        return [{"id": anime_id, "title": title} for anime_id, title in rows]
-
     async def get_table_schema(self, table_name: str) -> Dict[str, Any]:
         """返回指定弹幕业务表结构，禁止访问敏感或流控表。"""
         normalized = str(table_name or "").strip().strip("`").lower()

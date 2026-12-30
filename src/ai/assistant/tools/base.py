@@ -10,7 +10,7 @@
 """
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from src.services.assistant_code_service import code_write_authorized
@@ -19,7 +19,6 @@ from ..api_gateway.contracts import (
     ConfirmationMode,
     ResultSensitivity,
     default_confirmation,
-    effect_to_permission,
     is_destructive,
 )
 from ..api_gateway.policy import resolve_api_operation
@@ -52,6 +51,8 @@ class Tool:
     effect: Optional[ActionEffect] = None
     result_sensitivity: ResultSensitivity = ResultSensitivity.NORMAL
     confirmation: Optional[ConfirmationMode] = None
+    # 共享领域工具的可见性随已认证用户变化，不从模型参数获取。
+    domain_visible: Optional[Callable[[Dict[str, Any]], bool]] = None
 
     @property
     def resolved_effect(self) -> ActionEffect:
@@ -105,7 +106,8 @@ class ToolRegistry:
     def all_tools(self) -> List[Tool]:
         return [tool for tool in self._tools.values() if tool.name not in _DISABLED_TOOLS]
 
-    def openai_tools(self, include_write: bool = True, include_code: bool = False) -> List[Dict[str, Any]]:
+    def openai_tools(self, include_write: bool = True, include_code: bool = False,
+                     *, context: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
         """
         导出 OpenAI tools 列表。
         - 危险工具永不导出。
@@ -113,6 +115,8 @@ class ToolRegistry:
         """
         result = []
         for tool in self.all_tools():
+            if tool.domain_visible and not tool.domain_visible(context or {}):
+                continue
             if tool.name.startswith('code_') and not include_code:
                 continue
             if tool.permission == ToolPermission.DANGEROUS:
@@ -132,7 +136,7 @@ class ToolRegistry:
         写操作默认必须由确认端点领取单次令牌；当前管理员修复请求仅豁免两个代码写工具。
         """
         tool = self.get(name)
-        if not tool:
+        if not tool or (tool.domain_visible and not tool.domain_visible(context or {})):
             return {"ok": False, "error": f"未知工具：{name}"}
 
         if contains_forbidden_control_content(arguments or {}):
@@ -161,6 +165,9 @@ class ToolRegistry:
             # 禁止执行器通过豁免字段回填明文，所有凭据始终在出口脱敏。
             sanitized = sanitize_output(data)
             if isinstance(sanitized, dict):
+                # 共享业务响应原样保留；ok 只供代理判断工具是否成功。
+                if tool.domain_visible and type(sanitized.get("code")) is int and isinstance(sanitized.get("missing"), list):
+                    return {"ok": 200 <= sanitized["code"] < 300, "data": sanitized}
                 if "error" in sanitized and sanitized.get("ok") is not True:
                     return {"ok": False, "error": sanitized["error"]}
                 if sanitized.get("ok") is False:

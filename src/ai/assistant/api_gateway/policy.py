@@ -237,7 +237,7 @@ _MEDIA_SERVER_OPERATIONS: Tuple[ApiOperation, ...] = (
         body_fields={
             "library_ids": "要扫描的媒体库 ID 字符串数组；留空表示扫描全部已选媒体库",
         },
-        success_hint="扫描任务已提交，可用 list_tasks 查看进度。",
+        success_hint="扫描任务已提交，可用 task_operation 的 list 查看进度。",
     ),
     ApiOperation(
         operation_id="mediaserver.delete",
@@ -327,7 +327,7 @@ _SUBSCRIPTION_OPERATIONS: Tuple[ApiOperation, ...] = (
         # 会向订阅源实发请求并可能触发导入
         effect=ActionEffect.EXTERNAL_SIDE_EFFECT,
         path_params={"target_id": "订阅目标数字 ID"},
-        success_hint="扫描已触发，可用 list_tasks 查看进度。",
+        success_hint="扫描已触发，可用 task_operation 的 list 查看进度。",
     ),
     ApiOperation(
         operation_id="subscription.delete_target",
@@ -420,7 +420,7 @@ _CALENDAR_OPERATIONS: Tuple[ApiOperation, ...] = (
             "externalId": "外部条目 ID（可选）",
             "runNow": "是否立即执行一次轮询，布尔，默认 true",
         },
-        success_hint="已加入追更。若已立即轮询，可用 list_tasks 查看抓取进度。",
+        success_hint="已加入追更。若已立即轮询，可用 task_operation 的 list 查看抓取进度。",
     ),
     ApiOperation(
         operation_id="calendar.subscribe_batch",
@@ -588,7 +588,7 @@ _MEDIA_ITEM_OPERATIONS: Tuple[ApiOperation, ...] = (
             "shows": "按剧集维度导入的描述数组（可选）",
             "seasons": "按季度维度导入的描述数组（可选）",
         },
-        success_hint="导入任务已提交并返回 taskId。不要让用户去任务管理器；必须在当前对话提供查看进度或等待完成的选项，用户选择后用 get_task_status 继续处理。",
+        success_hint="导入任务已提交并返回 taskId。不要让用户去任务管理器；必须在当前对话提供查看进度或等待完成的选项，用户选择后用 task_operation 的 detail 继续处理。",
     ),
     ApiOperation(
         operation_id="mediaitem.import_all_unimported",

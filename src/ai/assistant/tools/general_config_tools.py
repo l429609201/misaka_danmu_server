@@ -33,17 +33,7 @@ logger = logging.getLogger(__name__)
 # AI 助手可读写的配置白名单（键名均已与 src/core/default_configs.py 核对）
 # 只收录"用户会让助手帮忙调"的参数；密钥、域名、容器名等敏感/危险项不放进来
 ASSISTANT_CONFIG_WHITELIST = {
-    # ---------- 弹幕输出与转换 ----------
-    "danmakuOutputLimitPerSource": {
-        "type": "integer",
-        "description": "单源弹幕输出上限，-1 为无限制；超出时按时间段均匀采样",
-        "min": -1,
-        "max": 100000,
-    },
-    "danmakuMergeOutputEnabled": {
-        "type": "boolean",
-        "description": "是否合并所有源的弹幕后再统一采样输出",
-    },
+    # 输出数量与多源合并归共享 system 领域，不能通过通用工具另行写入。
     "danmakuChConvert": {
         "type": "enum",
         "description": "简繁转换：0 不转换 / 1 转为简体 / 2 转为繁体",
@@ -478,7 +468,7 @@ def register_general_config_tools() -> None:
                 "密钥类字段自动脱敏。适用于查询弹幕输出、AI 参数、文件路径模板等设置。"
                 "改配置前应先用本工具确认现值。"
                 "requires_any 表示前置依赖项，dependency_satisfied=false 时该项即使为 true 也不生效。"
-                "配置项对应的 Web UI 位置请用 search_ui_guide 查询界面手册，不要自行推测页面名称。"
+                "配置项对应的 Web UI 位置请用 search_docs 查询界面手册，不要自行推测页面名称。"
             ),
             parameters={
                 "type": "object",
@@ -488,7 +478,7 @@ def register_general_config_tools() -> None:
                         "items": {"type": "string", "enum": sorted(ASSISTANT_CONFIG_WHITELIST)},
                         "description": (
                             "配置键名列表。不传或空数组则返回全部可读配置。"
-                            "示例: ['danmakuOutputLimitPerSource', 'assistantTemperature']"
+                            "示例: ['danmakuChConvert', 'assistantTemperature']"
                         ),
                     },
                 },
@@ -513,7 +503,7 @@ def register_general_config_tools() -> None:
                 "properties": {
                     "key": {
                         "type": "string",
-                        "description": "配置键名，如 danmakuOutputLimitPerSource",
+                        "description": "配置键名，如 danmakuChConvert",
                         "enum": sorted(ASSISTANT_CONFIG_WHITELIST),
                     },
                     "value": {

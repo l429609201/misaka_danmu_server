@@ -3,9 +3,11 @@ Episode相关的API端点
 """
 import hashlib
 import logging
-from typing import Optional, List
+from typing import Annotated, Optional, List
+from xml.etree import ElementTree
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from src.api.auth import get_current_user
 from src import tasks
 from src.schemas.auth import User
@@ -26,6 +28,29 @@ from src.workflows.episode_edit import update_episode_info
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+class DanmakuLockRequest(BaseModel):
+    """按明确的分集 ID 设置目标状态，不做翻转。"""
+    model_config = ConfigDict(extra='forbid')
+    episodeIds: list[Annotated[int, Field(strict=True, gt=0, le=9223372036854775807)]] = Field(min_length=1, max_length=10000)
+    locked: StrictBool
+
+
+@router.patch('/episodes/danmaku-lock', summary='批量设置分集弹幕更新保护')
+async def set_episode_locks(payload: DanmakuLockRequest, current_user: User = Depends(get_current_user)) -> dict:
+    """与保存操作按相同顺序加锁；分集已删除时拒绝整批，避免部分生效。"""
+    ids = sorted(set(payload.episodeIds))
+    db = get_database_service()
+    async with get_file_storage_service().danmaku_mutation():
+        async with db.transaction():
+            states = await db.episode.get_lock_states(ids, for_update=True)
+            if len(states) != len(ids):
+                raise HTTPException(404, '部分分集不存在，请刷新列表后重试')
+            changed = await db.episode.set_danmaku_locked(ids, payload.locked)
+    label = '锁定' if payload.locked else '解锁'
+    return {'success': True, 'updatedCount': changed, 'unchangedCount': len(ids) - changed,
+            'message': f'已{label} {changed} 集，{len(ids) - changed} 集状态未变'}
 
 @router.get("/library/episodes-by-title", response_model=List[int], summary="根据作品标题获取已存在的分集序号")
 async def get_existing_episode_indices(
@@ -95,6 +120,8 @@ async def delete_episode_from_source(
 async def refresh_single_episode(
     episodeId: int,
     current_user: User = Depends(get_current_user),
+    unlockAndRefresh: bool = False,
+    lockVersion: Annotated[int | None, Query(ge=0)] = None,
 ) -> dict:
     """为指定分集启动一个后台任务，重新获取其弹幕。"""
     scraper_manager = get_scraper_manager()
@@ -107,13 +134,22 @@ async def refresh_single_episode(
         episode = await db.episode.get_episode_for_refresh(episodeId)
     if not episode:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Episode not found")
+    # 只接受用户确认时看到的锁版本，不在排队前解锁或自动采纳最新版本。
+    if unlockAndRefresh:
+        if not episode["danmakuLocked"] or lockVersion is None or lockVersion != episode["lockVersion"]:
+            raise HTTPException(409, "分集锁定状态已变化或缺少锁版本，请刷新列表后重新确认。")
+    elif episode["danmakuLocked"]:
+        raise HTTPException(409, "该分集弹幕已锁定，请确认解锁并刷新。")
 
     logger.info(f"用户 '{current_user.username}' 请求刷新分集 ID: {episodeId} ({episode['episodeTitle']})")
 
     provider_name = episode.get('providerName', '未知源')
     media_id = episode.get('mediaId', '?')
     task_title = f"刷新分集: {episode['episodeTitle']} - [{provider_name}] (mediaId={media_id})"
-    task_coro = lambda session, callback: tasks.refresh_episode_task(episodeId, session, scraper_manager, rate_limiter, callback, config_service)
+    task_coro = task_manager.build_task_coro_factory(
+        "refresh_episode", episodeId=episodeId, manager=scraper_manager, rate_limiter=rate_limiter,
+        config_service=config_service, unlock_version=lockVersion if unlockAndRefresh else None,
+    )
     # 传入 unique_key，使任务完成后 _determine_event_type 能正确归类为 refresh 通知。
     # 否则空 unique_key 会导致通知事件类型判定为 None，刷新完成后不发任何通知。
     task_id, _ = await task_manager.submit_task(
@@ -126,7 +162,7 @@ async def refresh_single_episode(
 
 @router.post("/library/episodes/refresh-bulk", status_code=status.HTTP_202_ACCEPTED, summary="批量刷新分集弹幕", response_model=UITaskResponse)
 async def refresh_episodes_bulk(
-    request: Request,
+    episode_ids: Annotated[list[int], Body(embed=True, alias="episodeIds")],
     current_user: User = Depends(get_current_user),
 ) -> dict:
     """批量刷新多个分集的弹幕（整合为一个任务）。"""
@@ -135,9 +171,7 @@ async def refresh_episodes_bulk(
     task_manager = get_task_manager()
     rate_limiter = get_rate_limiter()
     config_service = get_config_service()
-    body = await request.json()
-    episode_ids = body.get("episodeIds", [])
-
+    # 由请求模型统一转成整数，避免字符串 ID 与锁记录主键不匹配。
     if not episode_ids:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="未提供分集ID列表")
 
@@ -239,8 +273,6 @@ async def detect_xml_repair(
     - broken: 结构性损坏（标签未闭合等），无法自动修复
     - missing: 弹幕文件不存在或为空
     """
-    from xml.etree import ElementTree
-
     db = get_database_service()
     fs = get_file_storage_service()
     results: list[XmlRepairDetectResult] = []
@@ -362,7 +394,4 @@ async def fix_xml_repair(
 
     logger.info("用户 '%s' 提交了 XML 修复任务 (Task ID: %s)，分集数: %d", current_user.username, task_id, count)
     return {"message": f"XML 修复任务 '{task_title}' 已提交。", "taskId": task_id}
-
-
-
 

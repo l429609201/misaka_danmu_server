@@ -92,7 +92,7 @@ async def handle_command(search_term: str, token: str, session: object,
     
     if not handler:
         # 未知指令
-        logger.warning(f"未知指令: @{command_name}, token={token}")
+        logger.warning(f"未知指令: @{command_name}")
         
         return DandanSearchAnimeResponse(animes=[
             DandanSearchAnimeItem(
@@ -113,7 +113,7 @@ async def handle_command(search_term: str, token: str, session: object,
     # 检查频率限制
     can_exec, remaining = await handler.can_execute(token, session)
     if not can_exec:
-        logger.info(f"指令 @{command_name} 冷却中, token={token}, 剩余{remaining}秒")
+        logger.info(f"指令 @{command_name} 冷却中, 剩余{remaining}秒")
         
         return DandanSearchAnimeResponse(animes=[
             DandanSearchAnimeItem(
@@ -143,4 +143,3 @@ __all__ = [
     'get_handler',
     'handle_command',
 ]
-

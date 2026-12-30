@@ -3,6 +3,7 @@
 # 注意：不得在模块顶层导入 src.db.crud —— crud 已废弃，且其包内部会 import 本模块，
 #      顶层导入会形成循环导入。数据访问统一走 repositories。
 import logging
+import platform
 from fastapi import FastAPI, Request
 from sqlalchemy.engine.url import URL
 from sqlalchemy import NullPool
@@ -10,10 +11,11 @@ from sqlalchemy.pool import AsyncAdaptedQueuePool
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, DBAPIError # Import specific SQLAlchemy exceptions
-from src.core.config import settings
+from src.core.config import DatabaseConfig, settings
 from .orm_models import Base # type: ignore
 from src.core.timezone import get_app_timezone, get_timezone_offset_str, get_now
-from .migrations import run_migrations
+from .migrations import run_migrations, mark_all_migrations_done
+from .db_maintainer import sync_database_schema
 # 使用模块级日志记录器
 logger = logging.getLogger(__name__)
 
@@ -59,19 +61,23 @@ def _get_db_url(include_db_name: bool = True, for_server: bool = False) -> URL:
     :param include_db_name: URL中是否包含数据库名称。
     :param for_server: 是否为连接到服务器（而不是特定数据库）生成URL，主要用于PostgreSQL。
     """
-    db_type = get_db_type()
+    return database_url(settings.database, include_db_name, for_server)
+
+
+def database_url(config: DatabaseConfig, include_db_name: bool = True, for_server: bool = False) -> URL:
+    """安装探测和正式启动使用相同的驱动与连接参数。"""
+    db_type = config.type.lower()
     
     if db_type == "mysql":
         # Windows 上 asyncmy 的 Cython 编译版本存在 C unsigned long 32位溢出 bug
         # (read_uint64 在 Windows C ABI 中 unsigned long 只有 4 字节)
         # 使用纯 Python 的 aiomysql 作为后备驱动，避免此问题
-        import platform
         if platform.system() == "Windows":
             drivername = "mysql+aiomysql"
         else:
             drivername = "mysql+asyncmy"
         query = {"charset": "utf8mb4"}
-        database = settings.database.name if include_db_name else None
+        database = config.name if include_db_name else None
     elif db_type == "postgresql":
         drivername = "postgresql+asyncpg"
         # 修正：移除在连接URL中设置时区的逻辑。
@@ -81,14 +87,41 @@ def _get_db_url(include_db_name: bool = True, for_server: bool = False) -> URL:
         if for_server:
             database = "postgres"
         else:
-            database = settings.database.name if include_db_name else None
+            database = config.name if include_db_name else None
     else:
         raise ValueError(f"不支持的数据库类型: '{db_type}'。请使用 'mysql' 或 'postgresql'。")
 
     return URL.create(
-        drivername=drivername, username=settings.database.user, password=settings.database.password,
-        host=settings.database.host, port=settings.database.port, database=database, query=query,
+        drivername=drivername, username=config.user, password=config.password,
+        host=config.host, port=config.port, database=database, query=query,
     )
+
+async def probe_installation(config: DatabaseConfig) -> bool:
+    """只读检查目标库；只有明确不存在的库才视为新库。"""
+    engine = create_async_engine(database_url(config), poolclass=NullPool)
+    try:
+        async with engine.connect() as conn:
+            return bool(await conn.scalar(text('SELECT 1 FROM users LIMIT 1')))
+    except Exception as exc:
+        error = getattr(exc, 'orig', exc)
+        state = getattr(error, 'sqlstate', None)
+        number = error.args[0] if error.args else None
+        if state == '42P01' or number == 1146:
+            return False
+        if state != '3D000' and number != 1049:
+            raise
+    finally:
+        await engine.dispose()
+
+    # 目标库尚未创建时仅检查服务器登录，建库仍由正式启动负责。
+    server = create_async_engine(database_url(config, False, True), poolclass=NullPool)
+    try:
+        async with server.connect() as conn:
+            await conn.execute(text('SELECT 1'))
+        return False
+    finally:
+        await server.dispose()
+
 
 def _get_connect_args() -> dict:
     """
@@ -208,13 +241,11 @@ async def _create_db_if_not_exists():
 
     if db_type == "mysql":
         server_url = _get_db_url(include_db_name=False)
-        check_sql = text(f"SHOW DATABASES LIKE '{db_name}'")
-        create_sql = text(f"CREATE DATABASE `{db_name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+        check_sql = text("SELECT 1 FROM information_schema.schemata WHERE schema_name = :name")
     elif db_type == "postgresql":
         # 对于PostgreSQL，连接到默认的 'postgres' 数据库来执行创建操作
         server_url = _get_db_url(for_server=True)
-        check_sql = text(f"SELECT 1 FROM pg_database WHERE datname = '{db_name}'")
-        create_sql = text(f'CREATE DATABASE "{db_name}"')
+        check_sql = text("SELECT 1 FROM pg_database WHERE datname = :name")
     else:
         logger.warning(f"不支持为数据库类型 '{db_type}' 自动创建数据库。请确保数据库已手动创建。")
         return
@@ -229,10 +260,13 @@ async def _create_db_if_not_exists():
     try:
         async with engine.connect() as conn:
             # 检查数据库是否存在
-            result = await conn.execute(check_sql)
+            result = await conn.execute(check_sql, {"name": db_name})
             if result.scalar_one_or_none() is None:
                 logger.info(f"数据库 '{db_name}' 不存在，正在创建...")
-                await conn.execute(create_sql)
+                # 标识符不能绑定参数，交由当前方言转义。
+                quoted = engine.dialect.identifier_preparer.quote_identifier(db_name)
+                suffix = ' CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci' if db_type == 'mysql' else ''
+                await conn.exec_driver_sql(f'CREATE DATABASE {quoted}{suffix}')
                 logger.info(f"数据库 '{db_name}' 创建成功。")
             else:
                 logger.info(f"数据库 '{db_name}' 已存在，跳过创建。")
@@ -293,8 +327,6 @@ async def _is_fresh_database(engine) -> bool:
 
 async def init_db_tables(app: FastAPI):
     """初始化数据库和表"""
-    from .db_maintainer import sync_database_schema
-    from .migrations import run_migrations, mark_all_migrations_done
 
     # 1. 确保数据库存在
     await _create_db_if_not_exists()
@@ -305,7 +337,11 @@ async def init_db_tables(app: FastAPI):
     engine = app.state.db_engine
 
     # 3. 检测是否为全新数据库（在 create_all 之前检查）
-    is_fresh = await _is_fresh_database(engine)
+    try:
+        is_fresh = await _is_fresh_database(engine)
+    except (DBAPIError, OSError, TimeoutError) as exc:
+        _log_db_connection_error("连接目标数据库", exc)
+        raise DatabaseStartupError("数据库连接失败") from None
 
     # 4. 创建所有表（基于 ORM 模型）
     async with engine.begin() as conn:

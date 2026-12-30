@@ -3,11 +3,24 @@ import logging
 from typing import Any, Callable, Optional
 
 from src.schemas.import_schemas import DanmakuEpisodeCreate
+from src.services.service_container import get_database_service
 from src.utils import clean_xml_string
 from src.utils.danmaku.custom_xml import convert_text_danmaku_to_xml, parse_xml_content
+from src.utils.danmaku.progress import progress_range
+from src.utils.diagnostics.task_exceptions import DanmakuLocked
 from src.workflows.danmaku_import import save_danmaku_for_episode
 
 logger = logging.getLogger(__name__)
+
+
+async def check_manual_import_lock(source_id: int, episode_index: int) -> None:
+    """逐项复查目标源的锁，避免排队或限流重试期间锁定后仍解析 XML 或下载。"""
+    db = get_database_service()
+    async with db.transaction():
+        episode = await db.episode.get_by_source_and_index(source_id, episode_index)
+        locked_id = episode.id if episode and episode.danmakuLocked else None
+    if locked_id is not None:
+        raise DanmakuLocked(locked_id)
 
 
 async def execute_manual_import(
@@ -18,6 +31,7 @@ async def execute_manual_import(
 ) -> str:
     """完成单集抓取与保存，返回文案；任务入口负责暂停与成功状态。"""
     await progress_callback(10, "正在准备导入...")
+    await check_manual_import_lock(source_id, episode_index)
     custom_xml = provider == "custom" and not scraper_provider
     if custom_xml:
         # 视频 URL 缺少真实平台时明确报错，避免当作文本弹幕导入而掩盖抓取失败。
@@ -26,7 +40,6 @@ async def execute_manual_import(
         text = content.strip()
         if not text.startswith("<"):
             text = convert_text_danmaku_to_xml(text)
-        await progress_callback(20, "正在解析XML文件...")
         comments = parse_xml_content(clean_xml_string(text))
         if not comments:
             return "未从XML中解析出任何弹幕。"
@@ -53,7 +66,7 @@ async def execute_manual_import(
                 logger.debug("URL 标题获取失败，使用分集默认标题", exc_info=True)
         final_title = final_title or f"第 {episode_index} 集"
         await rate_limiter.check(effective_provider)
-        comments = await scraper.get_comments(episode_id, progress_callback=progress_callback)
+        comments = await scraper.get_comments(episode_id, progress_callback=progress_range(progress_callback, 20, 89))
         if not comments:
             return "未找到任何弹幕。"
         source_url = content
@@ -61,6 +74,7 @@ async def execute_manual_import(
     # 网络和解析结束后才进入保存事务，不借用任务会话。
     added = await save_danmaku_for_episode(
         None, comments, config_service, fire_threshold=10, force=True,
+        progress_callback=progress_callback,
         create_episode=DanmakuEpisodeCreate(
             anime_id=anime_id, source_id=source_id, episode_index=episode_index,
             title=final_title, url=source_url, provider_episode_id=episode_id,

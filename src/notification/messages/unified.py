@@ -91,6 +91,8 @@ class UnifiedTaskMessage(NotificationMessage):
                 body_parts.append(f"**弹幕数**: {comment_count}")
             if added_count is not None:
                 body_parts.append(f"**新增**: {added_count}")
+            if ctx.context.get('locked_skipped_count'):
+                body_parts.append(f"**锁定跳过**: {ctx.context['locked_skipped_count']} 集")
             if duration is not None:
                 body_parts.append(f"**耗时**: {duration}秒")
             if error:

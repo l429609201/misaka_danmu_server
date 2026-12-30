@@ -2,9 +2,11 @@
 import logging
 from xml.etree import ElementTree
 
+from src.utils.diagnostics.telemetry import download_timer
 from src.utils.misc.common import clean_xml_string
 
 
+@download_timer('parseMs')
 def parse_scraper_xml(text: str, logger: logging.Logger) -> ElementTree.Element:
     """优先解析原文；仅在失败且含 XML 非法字符时清理并重试一次。"""
     try:

@@ -693,6 +693,7 @@ export const BatchManagePage = () => {
         okButtonProps={{ danger: true, loading: operationLoading }}>
         <div className="py-4">
           <p className="mb-4" dangerouslySetInnerHTML={{ __html: t('incrementalRefresh.deleteConfirmContent', { count: `<strong>${selectedSourceIds.length}</strong>` }) }} />
+          <p className="mb-2 text-red-500">{t('episodePage.deleteLockWarning')}</p>
           <Checkbox checked={deleteFiles} onChange={e => setDeleteFiles(e.target.checked)}>{t('incrementalRefresh.deleteFilesToo')}</Checkbox>
           <p className="text-gray-500 text-sm mt-2">{deleteFiles ? t('incrementalRefresh.deleteWithFiles') : t('incrementalRefresh.deleteRecordOnly')}</p>
         </div>
@@ -937,5 +938,4 @@ const BindingModal = ({ sourceId, sourceBindings, scheduledTasks: taskList, bind
     </Modal>
   )
 }
-
 

@@ -229,6 +229,7 @@ export const AnimeDetail = () => {
           {t('animePage.deleteSelectedConfirm', { count: selectedRows.length })}
           <br />
           {t('animePage.deleteBatchHint')}
+          <div className="text-red-500">{t('episodePage.deleteLockWarning')}</div>
           <div className="flex items-center gap-2 mt-3">
             <span>{t('animePage.deleteAlsoFiles')}</span>
             <Switch
@@ -266,6 +267,7 @@ export const AnimeDetail = () => {
           {t('animePage.deleteSingleConfirm')}
           <br />
           {t('animePage.deleteSingleHint')}
+          <div className="text-red-500">{t('episodePage.deleteLockWarning')}</div>
           <div className="flex items-center gap-2 mt-3">
             <span>{t('animePage.deleteAlsoFiles')}</span>
             <Switch
@@ -302,6 +304,7 @@ export const AnimeDetail = () => {
           {t('animePage.incrementalConfirm', { title: animeDetail.title })}
           <br />
           {t('animePage.incrementalHint')}
+          <div>{t('episodePage.skipLocked')}</div>
         </div>
       ),
       okText: t('common.confirm'),
@@ -324,7 +327,7 @@ export const AnimeDetail = () => {
       title: t('animePage.fullRefreshTitle'),
       zIndex: 1002,
       content: (
-        <div>{t('animePage.fullRefreshConfirm', { title: animeDetail.title })}</div>
+        <div>{t('animePage.fullRefreshConfirm', { title: animeDetail.title })}<div>{t('episodePage.skipLocked')}</div></div>
       ),
       okText: t('common.confirm'),
       cancelText: t('common.cancel'),

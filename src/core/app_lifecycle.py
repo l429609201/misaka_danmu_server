@@ -5,7 +5,6 @@ why：从 main.py 抽离约 230 行的 lifespan 启动/关闭流程，main.py �
 调用 run_startup / run_shutdown。此处为 1:1 忠实迁移，初始化顺序与依赖注入保持完全一致。
 """
 
-import os
 import time
 import asyncio
 import secrets
@@ -18,9 +17,10 @@ from fastapi import FastAPI
 from src.core import settings
 from src.core.default_configs import get_default_configs
 # C4 完成：缓存层统一为 CacheService，init_cache_backend 和 CacheManager 已废弃
-from src.services.cache_service import init_cache_service, close_cache_service
+from src.services.cache_service import init_cache_service, close_cache_service, get_cache_service
 # C5/C6：配置层统一为 ConfigService，旧配置管理器命名已完全移除
 from src.services.config_service import init_config_service
+from src.services.rust_acceleration_service import RUST_ACCEL_KEY, RUST_DISABLED_KEY, get_rust_acceleration_service
 # C7：数据访问层统一为 DatabaseService（Repository 模式）
 from src.services.service_container import (
     init_database_service, close_database_service,
@@ -104,6 +104,7 @@ from src.ai.assistant.skill_manager import set_skills_base_dir, get_skill_manage
 from src.ai.assistant.builtin_skills import cleanup_legacy_builtin_files
 from src.core.logging_setup import setup_logging
 from src.services.performance_collector import PerformanceCollector
+from src.utils.diagnostics import telemetry
 from src.internal_tasks.performance_collection import PerformanceCollectionTask
 from src.ai.assistant.tools.db_tools import init_llm_db_tools
 from src.ai.assistant.api_gateway import validate_whitelist
@@ -167,11 +168,16 @@ async def _apply_tunnel_from_channels(app: FastAPI):
     )
 
 
-async def cleanup_task(app: FastAPI):
+async def cleanup_task(app: FastAPI) -> None:
     """定期清理过期缓存和 OAuth 状态。"""
     while True:
         try:
-            await asyncio.sleep(3600)  # 每小时清理一次
+            # 复用原有循环：内存每分钟回收，数据库和 OAuth 仍按小时清理。
+            for _ in range(60):
+                await asyncio.sleep(60)
+                cache = get_cache_service()
+                if cache is not None:
+                    cache.prune_expired_memory()
             db = get_database_service()
             async with db.transaction():
                 # Repository 使用事务上下文中的会话，不再传入已不存在的旧式 session 参数。
@@ -186,20 +192,21 @@ async def cleanup_task(app: FastAPI):
 async def run_startup(app: FastAPI):
     """应用启动逻辑（原 main.py lifespan yield 之前部分，1:1 迁移）。"""
 
-    setup_logging()
-    logger.info(f"Misaka Danmaku API 版本 {APP_VERSION} 正在启动...")
-
-    # 创建必要的目录
-    _ensure_required_directories()
-
-    # 初始化技能目录并加载用户自制技能（config/skills/*/SKILL.md）
-    _init_skills()
+    # 数据库离线重试时不能反复注册日志处理器、重新加载技能。
+    if not getattr(app.state, 'startup_prepared', False):
+        setup_logging()
+        logger.info(f"Misaka Danmaku API 版本 {APP_VERSION} 正在启动...")
+        _ensure_required_directories()
+        _init_skills()
+        app.state.startup_prepared = True
 
     # init_db_tables 处理数据库创建、引擎和会话工厂的创建
     try:
         await init_db_tables(app)
     except DatabaseStartupError:
-        os._exit(1)
+        # 启动门禁负责重试，不能直接退出或重新开放安装。
+        await close_db_engine(app)
+        raise
     session_factory = app.state.db_session_factory
 
     # 组合根先初始化统一数据库入口，启动业务 SQL 也经服务事务。
@@ -232,6 +239,26 @@ async def run_startup(app: FastAPI):
 
     # 使用 ConfigService 注册默认配置
     await config_service.register_defaults(default_configs)
+    # 诊断是可选能力，异常配置不影响业务初始化，也不改写用户配置。
+    try:
+        collecting = await config_service.get('diagnosticsEnabled', 'true')
+        sample_rate = float(await config_service.get('diagnosticsSampleRate', '0.05'))
+        if not 0 <= sample_rate <= 1:
+            raise ValueError('诊断采样率超出范围')
+        telemetry.configure(enabled=str(collecting).lower() == 'true', sample_rate=sample_rate)
+    except Exception:
+        telemetry.configure(enabled=False)
+        logger.warning('诊断配置无法读取或无效，本次启动关闭任务摘要采集')
+    # 只在启动及配置提交时刷新，纯计算工具不反向访问服务层。
+    app.state.rust_service = get_rust_acceleration_service()
+    enabled = await config_service.get(RUST_ACCEL_KEY, 'false')
+    disabled = await config_service.get(RUST_DISABLED_KEY, '["fallback_match_scores"]')
+    try:
+        app.state.rust_service.configure_disabled(app.state.rust_service.parse_disabled(disabled))
+    except ValueError:
+        logger.warning('Rust 分项配置无效，本次启动使用 Python，不覆盖已保存配置')
+        enabled = 'false'
+    app.state.rust_service.configure(enabled)
     logger.info("配置服务层（ConfigService）已初始化")
 
     # 初始化 TransportManager

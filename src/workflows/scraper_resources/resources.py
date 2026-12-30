@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from src.services.file_storage_service import get_file_storage_service
+from src.services.file_storage_service import get_file_storage_service, wait_for_settlement
 
 from src._version import APP_VERSION
 from src.core.env import is_docker_environment as _is_docker_environment
@@ -412,6 +412,9 @@ async def verify_scraper_package(
         return problems
 
     errors.extend(await asyncio.to_thread(_verify_files))
+    if errors:
+        # 静态校验失败的文件不能继续导入探测。
+        return False, errors
 
     # ── 4. 各源 min_server_version（import 探测，最可靠） ──
     incompatible = await check_scraper_compat_in_dir(check_dir)
@@ -466,61 +469,25 @@ async def backup_scrapers(
 
         # 备份同样是权威文件的生成入口：只保留通过校验的源，一个都没有就不动现有备份，
         # 避免用空/不可信的版本文件覆盖一份可用备份。
-        manifest, rejected = ScraperVersionManager.finalize_verified_manifest(manifest, scrapers_dir)
+        expected = set(manifest.get('sources', {}))
+        manifest, rejected = await asyncio.to_thread(ScraperVersionManager.finalize_verified_manifest, manifest, scrapers_dir)
         for name, reason in rejected.items():
             logger.warning(f"弹幕源 {name} 校验未通过，不纳入备份：{reason}")
         if manifest is None:
             logger.warning("运行目录没有通过校验的弹幕源，跳过备份（保留现有备份）")
             return {"message": "运行目录没有通过校验的弹幕源，未执行备份（现有备份保持不变）", "count": 0}
 
-        # 搬运权威文件与二进制到备份目录（clear_dst 先清空同类旧文件，保留 backup_metadata.json）
-        # 使用统一搬运工具，只搬 scraper_manifest.json + *.so/*.pyd，不搬 legacy 文件
-        backup_count = ScraperVersionManager.copy_scraper_files(
-            scrapers_dir, BACKUP_DIR, clear_dst=True
-        )
-
-        # 收集已备份二进制的元数据（供接口返回）
-        backed_files = []
-        sources = manifest.get("sources", {})
-        for file in get_file_storage_service().resource_iterdir(BACKUP_DIR):
-            if not get_file_storage_service().resource_is_file(file) or file.suffix not in ['.so', '.pyd']:
-                continue
-
-            # 从文件名提取弹幕源名称
-            scraper_name = file.name.split('.')[0]
-
-            file_info = {
-                "name": file.name,
-                "scraper": scraper_name,
-                "size": get_file_storage_service().resource_stat(file).st_size,
-                "modified": datetime.fromtimestamp(get_file_storage_service().resource_stat(file).st_mtime).isoformat()
-            }
-
-            # 添加版本号（从 manifest 的 sources 中查找）
-            if scraper_name in sources:
-                file_info["version"] = sources[scraper_name].get("version", "unknown")
-
-            backed_files.append(file_info)
-
-        # 备份 scraper_manifest.json（使用 ScraperVersionManager）
-        if manifest:
-            # 如果有新的 package_data，更新 manifest
-            if package_data is not None:
-                manifest["version"] = package_data.get("version", manifest.get("version", "unknown"))
-                if package_data.get("min_server_version"):
-                    manifest["min_server_version"] = package_data["min_server_version"]
-                manifest["updated_at"] = datetime.now().isoformat()
-
-            # 保存到备份目录
-            ScraperVersionManager.save_manifest(manifest, BACKUP_DIR)
-            logger.info("已备份 scraper_manifest.json")
-        else:
-            logger.warning("无 manifest 数据，无法备份版本信息")
-
-        # 读取 manifest 的版本号（用于元数据）
-        package_version = manifest.get("version", "unknown") if manifest else None
-        if not package_version and package_data is not None:
-            package_version = package_data.get("version")
+        if rejected or set(manifest['sources']) != expected:
+            raise ValueError('运行目录校验不完整，保留原备份')
+        if package_data is not None:
+            manifest['version'] = package_data.get('version', manifest.get('version', 'unknown'))
+            if package_data.get('min_server_version'):
+                manifest['min_server_version'] = package_data['min_server_version']
+            manifest['updated_at'] = datetime.now().isoformat()
+        backup_count = await wait_for_settlement(asyncio.to_thread(
+            ScraperVersionManager.copy_scraper_files, scrapers_dir, BACKUP_DIR,
+            clear_dst=True, verified_manifest=manifest,
+        ))
 
         logger.info(f"用户 '{current_user.username}' 备份了 {backup_count} 个弹幕源文件到 {BACKUP_DIR}")
         return {"message": f"成功备份 {backup_count} 个文件", "count": backup_count}
@@ -556,12 +523,15 @@ async def restore_scrapers(
         )
         for name, reason in backup_rejected.items():
             logger.error(f"备份中的弹幕源 {name} 校验未通过：{reason}")
-        if not backup_valid:
-            raise ValueError("备份中没有任何通过校验的弹幕源，已拒绝还原")
+        if not backup_valid or backup_rejected or set(backup_valid) != set(manifest['sources']):
+            raise ValueError('备份校验不完整，已拒绝还原')
 
         # 还原文件（使用统一搬运工具）
         # 原来通配 .json 会把 backup_metadata.json 一并还原到运行目录，造成污染
-        restore_count = ScraperVersionManager.copy_scraper_files(BACKUP_DIR, scrapers_dir)
+        restore_count = await wait_for_settlement(asyncio.to_thread(
+            ScraperVersionManager.copy_scraper_files, BACKUP_DIR, scrapers_dir, clear_dst=True,
+        ))
+        resource_version_cache.clear()
 
         if restore_count == 0:
             raise FileNotFoundError("备份目录为空")
@@ -819,208 +789,62 @@ def _find_matching_asset(
     return None
 
 
-def _purge_legacy_version_files(target_dir: Path) -> None:
-    """清除目录中的 legacy 版本文件（package.json / versions.json）。
-
-    why: 新架构只以 scraper_manifest.json 为权威。历史版本或旧代码路径可能在备份目录
-    留下这两个文件，它们不属于搬运范围、也不会被同名覆盖，滞留后会被误当作版本依据，
-    造成备份目录显示的版本与实际 .so 不一致。
-    """
-    for name in ("package.json", "versions.json"):
-        stale = target_dir / name
-        if get_file_storage_service().resource_exists(stale):
-            try:
-                get_file_storage_service().resource_unlink(stale)
-                logger.info(f"已清除备份目录的 legacy 文件: {name}")
-            except OSError as e:
-                logger.warning(f"清除 legacy 文件 {name} 失败: {e}")
-
-
-def _persist_new_version_to_backup(
-    extract_dir: Path,
-    release_version: str,
-    remote_package_json: Optional[Dict] = None,
-) -> None:
-    """将临时目录中解压好的新版弹幕源持久化到备份目录（覆盖运行 .so 之前调用）。
-
-    why(断无限重启循环)：备份目录是唯一持久化的位置，且重启恢复逻辑依据
-    backup/scraper_manifest.json 的 updated_at 判定是否需要恢复。必须在覆盖运行中的 .so
-    （可能 native crash）之前，就把新版 .so + scraper_manifest.json 落盘到备份目录；
-    否则一旦覆盖时崩溃，backup 仍是旧版 → 重启后回退 → 轮询又发现新版 → 无限循环。
-
-    scraper_manifest.json 的 updated_at 必须写为当前时间且版本号为新版，确保重启后
-    backup.updated_at > scrapers.updated_at 时恢复到的是新版本。
-
-    Args:
-        remote_package_json: 下载前从远端仓库预拉取的 package.json 内容（dict）。
-            why：全量包（tar.gz）通常不内置 package.json 和 versions.json，
-            此时 scrapers_versions/scrapers_hashes 全为空，_verify_backup_version
-            校验失败 → 循环重启。用远端数据兜底可确保写出完整的 backup/scraper_manifest.json。
-    """
-    get_file_storage_service().resource_mkdir(BACKUP_DIR, parents=True, exist_ok=True)
-
-    # 1) 从临时目录的 package.json/versions.json 生成 scraper_manifest.json
-    # why: 新架构下，只保留 scraper_manifest.json 作为唯一权威文件
-    tmp_package_file = extract_dir / "package.json"
-    tmp_versions_file = extract_dir / "versions.json"
-
-    # 生成 manifest（优先使用临时目录的文件，远端 package.json 作为兜底）
-    try:
-        manifest = ScraperVersionManager.extract_manifest_from_legacy(
-            tmp_package_file,
-            tmp_versions_file,
-            extract_dir
-        )
-
-        # 更新全局版本号
-        # why: release_version 来自 asset_info['version']，实际是 Release 的 tag_name。
-        #  1) 按 tag 下载时可能为空字符串；
-        #  2) 测试通道使用固定标签（如 test / nightly），标签名不是版本号。
-        # 这两种情况下直接赋值都会抹掉 extract_manifest_from_legacy 从包内 versions.json
-        # 提取到的真实版本（如 2.3.0），导致权威文件 version 写成 "test"、前端"本地版本"
-        # 显示为分支名，且后续所有版本比较失效。因此仅当标签本身是语义版本时才覆盖。
-        if release_version and is_semantic_version(release_version):
-            manifest["version"] = release_version
-        elif release_version:
-            logger.info(
-                f"标签 '{release_version}' 非语义版本（通常是测试通道标签），"
-                f"保留包内真实版本: {manifest.get('version') or '未知'}"
-            )
-        manifest["updated_at"] = datetime.now().isoformat()
-
-        # 如果临时目录没有版本信息，使用远端 package.json 兜底
-        if remote_package_json and (not manifest.get("sources") or not manifest.get("min_server_version")):
-            if not manifest.get("min_server_version"):
-                manifest["min_server_version"] = remote_package_json.get("min_server_version")
-
-            # 从远端 package.json 提取各源版本信息
-            platform_key = get_platform_key()
-            for scraper_name, scraper_info in (remote_package_json.get("resources", {}) or {}).items():
-                if isinstance(scraper_info, dict):
-                    if scraper_name not in manifest["sources"]:
-                        manifest["sources"][scraper_name] = {}
-
-                    manifest["sources"][scraper_name]["version"] = scraper_info.get("version")
-
-                    # 提取哈希
-                    hashes = scraper_info.get("hashes", {})
-                    if platform_key in hashes:
-                        manifest["sources"][scraper_name]["hash"] = hashes[platform_key]
-
-            logger.info(f"全量包内无版本文件，已用远端 package.json 兜底生成 manifest（{len(manifest['sources'])} 个源）")
-
-        # 列表内文件校验通过（至少一个）才生成权威文件，否则整包拒绝
-        manifest, _ = ScraperVersionManager.finalize_verified_manifest(manifest, extract_dir)
-        if manifest is None:
-            raise ValueError("更新包内没有任何通过校验的弹幕源（不在列表/缺版本/哈希或架构不符）")
-
-        # 保存 manifest 到临时目录（后续会被复制）
-        ScraperVersionManager.save_manifest(manifest, extract_dir)
-
-        # 删除临时目录中的 legacy 文件
-        # why: 新架构只保留 scraper_manifest.json，package.json 和 versions.json 仅用于生成 manifest
-        if get_file_storage_service().resource_exists(tmp_package_file):
-            get_file_storage_service().resource_unlink(tmp_package_file)
-            logger.info("已删除临时目录的 package.json")
-        if get_file_storage_service().resource_exists(tmp_versions_file):
-            get_file_storage_service().resource_unlink(tmp_versions_file)
-            logger.info("已删除临时目录的 versions.json")
-
-    except Exception as e:
-        logger.error(f"生成 manifest 失败: {e}", exc_info=True)
-        raise
-
-    # 2) 搬运临时目录的权威文件与二进制到备份目录
-    # 使用统一搬运工具，不再依赖"legacy 文件已被删除"这一前置条件
-    # clear_dst=True: 复制前先清空备份目录的同类旧文件。
-    # why: 覆盖式写入只能盖住同名文件，历史遗留的 package.json / versions.json
-    # 不在搬运范围内，会永久滞留在备份目录并被误当作版本依据。
-    backup_count = ScraperVersionManager.copy_scraper_files(
-        extract_dir, BACKUP_DIR, clear_dst=True
-    )
-    _purge_legacy_version_files(BACKUP_DIR)
-
-    logger.info(f"已将新版 {release_version} 持久化到备份目录: {backup_count} 个文件, {len(manifest.get('sources', {}))} 个源")
-
-
 def _get_deferred_overlay_dir(scrapers_dir: Optional[Path] = None) -> Path:
-    """推迟覆盖时使用的临时目录（存放已解压待生效的新版文件）"""
-    base = scrapers_dir if scrapers_dir is not None else _get_scrapers_dir()
-    return base / ".tmp_update"
+    """取得全量更新的暂存目录。"""
+    return (scrapers_dir or _get_scrapers_dir()) / '.tmp_update'
 
 
-def _overlay_extract_dir_to_scrapers(
-    extract_dir: Path,
-    scrapers_dir: Path,
-    old_files: Optional[set] = None,
-    new_files: Optional[set] = None,
-) -> int:
-    """把临时目录里的新版文件覆盖到运行目录，并清理不再存在于新包中的旧 .so/.pyd
-
-    危险操作：覆盖后进程内存中的旧模块与磁盘新二进制不一致，调用方必须紧接着重启，
-    中间不要再执行业务代码。
-
-    注意：临时目录中应该只包含 scraper_manifest.json 和 .so/.pyd 文件，
-    package.json 和 versions.json 已在生成 manifest 后被删除。
-    """
-    # 使用统一搬运工具：只搬 manifest + 二进制
-    try:
-        overlay_count = ScraperVersionManager.copy_scraper_files(extract_dir, scrapers_dir)
-    except Exception as e:
-        logger.warning(f"覆盖运行目录失败: {e}")
-        overlay_count = 0
-
-    # 覆盖成功后，清理不再存在于新包中的旧文件
-    if old_files and overlay_count > 0:
-        stale_files = old_files - (new_files or set())
-        for stale_name in stale_files:
-            try:
-                get_file_storage_service().resource_unlink(scrapers_dir / stale_name, missing_ok=True)
-                logger.info(f"清理旧文件: {stale_name}")
-            except Exception as e:
-                logger.warning(f"清理旧文件 {stale_name} 失败: {e}")
-
-    # 清理运行目录中的 legacy 文件（如果存在）
-    # why: 新架构只保留 scraper_manifest.json 作为唯一权威文件
-    try:
-        legacy_files = ["package.json", "versions.json"]
-        for legacy_file in legacy_files:
-            legacy_path = scrapers_dir / legacy_file
-            if get_file_storage_service().resource_exists(legacy_path):
-                get_file_storage_service().resource_unlink(legacy_path)
-                logger.info(f"已删除运行目录的 legacy 文件: {legacy_file}")
-    except Exception as e:
-        logger.warning(f"清理运行目录 legacy 文件失败: {e}")
-
-    # 清理临时目录
-    get_file_storage_service().resource_rmtree(extract_dir, ignore_errors=True)
-    return overlay_count
+def _prepare_release_manifest(stage: Path, tag: str, remote: Optional[Dict]) -> None:
+    """仅在暂存区整合清单，禁止用仓库最新版本覆盖历史包的元数据。"""
+    manager = ScraperVersionManager
+    manifest = manager.load_manifest(stage) or manager.extract_manifest_from_legacy(
+        stage / 'package.json', stage / 'versions.json', stage,
+    )
+    remote = remote or {}
+    version = manifest.get('version')
+    if not version or version == 'unknown':
+        version = tag if is_semantic_version(tag) else remote.get('version')
+    if not version or version == 'unknown':
+        raise ValueError('全量包缺少有效版本号')
+    manifest['version'] = version
+    manifest['updated_at'] = datetime.now().isoformat()
+    sources = manifest.setdefault('sources', {})
+    platform = manager.get_platform_key()
+    if str(remote.get('version') or version).lstrip('v') == str(version).lstrip('v'):
+        if not manifest.get('min_server_version'):
+            manifest['min_server_version'] = remote.get('min_server_version') or remote.get('min_fetchable_version')
+        for name, info in (remote.get('resources') or remote.get('sources') or {}).items():
+            if not isinstance(info, dict) or (info.get('files') and platform not in info['files']):
+                continue
+            entry = sources.setdefault(name, {})
+            if not entry.get('version'):
+                entry['version'] = info.get('version')
+            if not (entry.get('hashes') or {}).get(platform) and not entry.get('hash'):
+                entry['hash'] = (info.get('hashes') or {}).get(platform) or info.get('hash')
+    verified, rejected = manager.finalize_verified_manifest(manifest, stage)
+    required = {name for name, info in sources.items() if info.get('hash') or
+                (info.get('hashes') or {}).get(platform) or (info.get('files') or {}).get(platform)}
+    if not verified or rejected or required - verified['sources'].keys():
+        raise ValueError(f'全量包校验失败或文件缺失：{rejected}')
+    if not manager.save_manifest(verified, stage):
+        raise OSError('暂存全量包清单失败')
 
 
-def apply_deferred_overlay(scrapers_dir: Optional[Path] = None) -> int:
-    """应用被推迟的覆盖操作（供 executor 在「SSE 终态已发送 + 即将重启」时调用）
-
-    Returns:
-        覆盖的文件数；无待应用内容时返回 0
-    """
-    target_dir = scrapers_dir if scrapers_dir is not None else _get_scrapers_dir()
-    extract_dir = _get_deferred_overlay_dir(target_dir)
-    if not get_file_storage_service().resource_is_dir(extract_dir):
-        logger.warning("没有待应用的更新（临时目录不存在），跳过覆盖")
-        return 0
-
-    # 运行目录里现存的 .so/.pyd，用于覆盖后清理已从新包中移除的旧文件
-    old_files = {
-        f.name for f in get_file_storage_service().resource_glob(target_dir, "*")
-        if get_file_storage_service().resource_is_file(f) and f.suffix in ['.so', '.pyd']
-    }
-    new_files = {
-        f.name for f in get_file_storage_service().resource_glob(extract_dir, "*")
-        if get_file_storage_service().resource_is_file(f) and f.suffix in ['.so', '.pyd']
-    }
-    overlay_count = _overlay_extract_dir_to_scrapers(extract_dir, target_dir, old_files, new_files)
-    logger.info(f"已应用推迟的更新: {overlay_count} 个文件")
-    return overlay_count
+def apply_deferred_overlay(scrapers_dir: Optional[Path] = None, *, backup_only: bool = False) -> int:
+    """发布已校验的全量包；双目录发布失败时共同补偿。"""
+    live = scrapers_dir or _get_scrapers_dir()
+    stage = _get_deferred_overlay_dir(live)
+    manifest = ScraperVersionManager.load_manifest(stage)
+    valid, rejected = ScraperVersionManager.verify_sources(stage, manifest)
+    if rejected or not valid or valid.keys() != manifest['sources'].keys():
+        raise ValueError('全量包暂存目录不完整，取消发布')
+    count = ScraperVersionManager.copy_scraper_files(
+        stage, BACKUP_DIR, clear_dst=True, mirror_dir=None if backup_only else live,
+    )
+    if not count:
+        raise ValueError('没有可部署的弹幕源')
+    get_file_storage_service().resource_rmtree(stage, ignore_errors=True)
+    return count
 
 
 async def _download_and_extract_release(
@@ -1041,16 +865,8 @@ async def _download_and_extract_release(
         headers: HTTP 请求头
         proxy: 代理URL
         progress_callback: 进度回调函数
-        defer_overlay: 为 True 时只解压到临时目录并完成持久化，不覆盖运行目录的 .so。
-            why: 覆盖正在被加载的 .so 后，进程内存中是旧模块而磁盘已是新二进制，
-            此后任何延迟 import / 未加载符号的访问都可能 segfault（表现为 SSE 心跳
-            永久消失、前端卡住）。因此对齐逐文件更新路径的做法——把覆盖动作推迟到
-            最后，等 SSE 终态消息发完，紧邻重启时再执行。
-        remote_package_json: 下载前从远端预拉取的 package.json 内容，透传给
-            _persist_new_version_to_backup 作为生成权威文件时的兜底数据源。
-
-    Returns:
-        是否成功
+        defer_overlay: 为 True 时只暂存校验，调用方决定是否发布。
+        remote_package_json: 同版本远端清单，补齐包内缺失的版本和哈希。
     """
 
     download_url = asset_info['download_url']
@@ -1102,6 +918,7 @@ async def _download_and_extract_release(
                                 else:
                                     await progress_callback(f"正在下载压缩包... 已下载 {mb:.1f} MB")
                         archive_content = b"".join(chunks)
+                        chunks.clear()  # 解压期间不再持有整份分块副本
                         logger.info(f"压缩包下载完成: {len(archive_content)} 字节")
                         if progress_callback:
                             await progress_callback(
@@ -1170,19 +987,7 @@ async def _download_and_extract_release(
         except Exception as e:
             logger.warning(f"解压前版本检查失败（宽松放行）: {e}")
 
-        # 记录旧文件列表（解压完成后清理多余的旧文件）
-        old_files = {
-            file.name for file in get_file_storage_service().resource_glob(scrapers_dir, "*")
-            if file.suffix in ['.so', '.pyd']
-        }
-
-        # 方案A(断无限重启循环)：先解压到临时目录，持久化 backup 落盘新版后，
-        # 才覆盖运行目录里正在被加载的 .so。
-        # why: 直接 write_bytes 覆盖运行中的 .so 在 ARM64/uvloop 下易触发 native crash，
-        # 崩溃点若发生在"写 versions.json + 备份到持久化目录"之前，会导致 scrapers 已是
-        # 新版 .so 但 versions.json/backup 仍是旧版 → 重启后从旧 backup 恢复 → 轮询又发现
-        # 新版 → 无限下载重启循环。将危险的覆盖操作放到持久化之后，即使覆盖时崩溃，重启后
-        # backup 已是新版，恢复的就是新版，循环终结。
+        # 先暂存，只有完整通过校验后才允许发布。
         extract_dir = _get_deferred_overlay_dir(scrapers_dir)
         try:
             if get_file_storage_service().resource_exists(extract_dir):
@@ -1194,7 +999,6 @@ async def _download_and_extract_release(
 
         # 解压新文件到临时目录（不碰运行中的 .so）
         extracted_count = 0
-        new_files = set()
 
         # 判断压缩包类型
         if filename.endswith('.tar.gz') or filename.endswith('.tgz'):
@@ -1228,12 +1032,9 @@ async def _download_and_extract_release(
                         if file_obj:
                             file_content = file_obj.read()
                             if len(file_content) == 0 and base_name.endswith(('.so', '.pyd')):
-                                logger.warning(f"跳过 0 字节文件: {base_name}")
-                                continue
+                                raise ValueError(f"全量包包含空文件: {base_name}")
                             get_file_storage_service().resource_write_bytes(target_path, file_content)
                             extracted_count += 1
-                            if base_name.endswith(('.so', '.pyd')):
-                                new_files.add(base_name)
                             logger.debug(f"解压: {base_name} ({len(file_content)} 字节)")
         else:
             # 处理 zip 格式
@@ -1260,12 +1061,9 @@ async def _download_and_extract_release(
                         # 读取并写入文件（同步写入，避免 asyncio.to_thread 在 ARM64+uvloop 下触发 native crash）
                         file_content = zip_ref.read(zip_info.filename)
                         if len(file_content) == 0 and base_name.endswith(('.so', '.pyd')):
-                            logger.warning(f"跳过 0 字节文件: {base_name}")
-                            continue
+                            raise ValueError(f"全量包包含空文件: {base_name}")
                         get_file_storage_service().resource_write_bytes(target_path, file_content)
                         extracted_count += 1
-                        if base_name.endswith(('.so', '.pyd')):
-                            new_files.add(base_name)
                         logger.debug(f"解压: {base_name} ({len(file_content)} 字节)")
 
         logger.info(f"解压完成（临时目录）: 共 {extracted_count} 个文件")
@@ -1286,6 +1084,9 @@ async def _download_and_extract_release(
         # 校验与解压共享服务实现，避免反向导入执行器。
 
         expected_version = str(asset_info.get('version', '')).lstrip('v')
+        await wait_for_settlement(asyncio.to_thread(
+            _prepare_release_manifest, extract_dir, expected_version, remote_package_json,
+        ))
         verify_passed, verify_errors = await verify_scraper_package(
             extract_dir,
             expected_version=expected_version or None
@@ -1300,44 +1101,11 @@ async def _download_and_extract_release(
 
         logger.info(f"✓ 新版本文件校验通过（{extracted_count} 个文件，版本 {expected_version or '未知'}）")
 
-        # ========== 关键顺序（断循环）：先把新版持久化到 backup 目录，再覆盖运行目录 ==========
-        # why: 只有 backup 目录（/app/config/scrapers_backup）是持久化的。必须保证在覆盖
-        # 运行中的 .so（可能 native crash）之前，backup 已是新版；这样即便覆盖时崩溃，重启后
-        # 恢复逻辑读到的 backup 就是新版，不会回退到旧版触发无限重启循环。
-        if progress_callback:
-            await progress_callback("正在备份新版本到持久化目录...")
-        try:
-            release_version = str(asset_info.get('version', '')).lstrip('v')
-            _persist_new_version_to_backup(
-                extract_dir, release_version, remote_package_json
-            )
-        except Exception as persist_err:
-            logger.error(f"持久化新版到备份目录失败，取消覆盖运行目录以避免版本回退循环: {persist_err}", exc_info=True)
-            get_file_storage_service().resource_rmtree(extract_dir, ignore_errors=True)
-            return False
-
-        # defer_overlay: 不在此处覆盖运行目录，交由调用方在「SSE 终态已发送 + 即将重启」时执行。
-        # why: 覆盖正在加载的 .so 之后再跑任何业务代码都有 segfault 风险，会导致 SSE 心跳
-        # 永久消失、前端卡在中间状态。此处保留临时目录供后续 _apply_deferred_overlay 使用。
         if defer_overlay:
-            logger.info(f"已解压并持久化新版（{extracted_count} 个文件），覆盖运行目录已推迟至重启前")
-            if progress_callback:
-                await progress_callback(f"新版本已就绪: {extracted_count} 个文件")
             return True
-
-        # 持久化完成后，才覆盖运行目录里正在被加载的 .so（危险操作放最后）
         if progress_callback:
             await progress_callback("正在应用更新...")
-        overlay_count = _overlay_extract_dir_to_scrapers(extract_dir, scrapers_dir, old_files, new_files)
-
-        # 清理临时目录
-        get_file_storage_service().resource_rmtree(extract_dir, ignore_errors=True)
-
-        logger.info(f"更新已应用到运行目录: {overlay_count} 个文件")
-        if progress_callback:
-            await progress_callback(f"解压完成: {extracted_count} 个文件")
-
-        return overlay_count > 0
+        return bool(await wait_for_settlement(asyncio.to_thread(apply_deferred_overlay, scrapers_dir)))
 
     except zipfile.BadZipFile:
         logger.error("ZIP 压缩包格式错误")
@@ -1348,5 +1116,3 @@ async def _download_and_extract_release(
     except Exception as e:
         logger.error(f"下载或解压失败: {e}", exc_info=True)
         return False
-
-

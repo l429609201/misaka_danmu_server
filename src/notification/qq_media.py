@@ -107,6 +107,9 @@ class QQMedia:
                 if status == 204:
                     return {}
                 data = await response.json(content_type=None)
+                # QQ 撤回成功可返回 HTTP 200 空正文，aiohttp 将其解析为 None。
+                if method == "DELETE" and status == 200 and data is None:
+                    return {}
         except QQMediaError:
             raise
         except TimeoutError:
@@ -124,6 +127,13 @@ class QQMedia:
     async def post(self, target: str, is_group: bool, payload: dict) -> dict:
         """发送一次单聊或群聊消息；不因超时或断连重复投递。"""
         return await self._request("发送消息", _conversation(target, is_group) + "/messages", payload)
+
+    async def recall(self, target: str, is_group: bool, message_id: str) -> None:
+        """撤回指定会话内已确认发送的机器人消息。"""
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", message_id):
+            raise QQMediaError("QQ 消息 ID 无效")
+        path = f"{_conversation(target, is_group)}/messages/{message_id}"
+        await self._request("撤回消息", path, method="DELETE")
 
     @staticmethod
     async def _put(signed_url: str, raw: bytes, mime: str, md5: str) -> None:

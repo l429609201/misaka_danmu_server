@@ -16,6 +16,7 @@ import { getConfig } from '@/apis'
 import { usePetMachine } from './pet/usePetMachine'
 import { AssistantEntry } from './AssistantEntry'
 import { AssistantPanel } from './AssistantPanel'
+import { useAppearance } from './pet/useAppearance'
 import { MyIcon } from '../MyIcon'
 import { useTaskNotifier } from './useTaskNotifier'
 import { noticeRemainingMs } from './taskNotifierState'
@@ -34,6 +35,7 @@ export function AssistantWidget() {
   }, [setPetVisible])
   // 助手总开关以后端配置为准（默认关闭，只有明确为 true 才显示）
   const [assistantEnabled, setAssistantEnabled] = useAtom(assistantEnabledAtom)
+  const appearance = useAppearance(assistantEnabled)
   useEffect(() => {
     getConfig(ASSISTANT_ENABLED_CONFIG_KEY)
       .then(res => setAssistantEnabled(res?.data?.value === 'true'))
@@ -79,23 +81,31 @@ export function AssistantWidget() {
   }, [])
 
   const handleNotify = useCallback((text, kind, detail) => {
+    // 积压的旧消息不应持续占用内存或在数分钟后打扰用户。
+    if (noticeQueue.current.length >= 12) noticeQueue.current.shift()
     noticeQueue.current.push({ ...detail, body: detail?.body || text, kind })
     showNextNotice()
   }, [showNextNotice])
 
   useEffect(() => {
-    if (!open) showNextNotice()
-  }, [open, showNextNotice])
+    if (!assistantEnabled || !petVisible) {
+      clearTimeout(noticeTimer.current)
+      activeNotice.current = null
+      noticeQueue.current.length = 0
+      setNotice(null)
+    } else if (!open) showNextNotice()
+  }, [open, assistantEnabled, petVisible, showNextNotice])
 
   // 页面内的即时事件（如主页搜索完成）通过全局事件投递气泡，不必等任务轮询。
   useEffect(() => {
+    if (!assistantEnabled || !petVisible) return
     const onPageNotify = event => {
       const { text, kind = 'done', title, body } = event.detail || {}
       if (text) handleNotify(text, kind, { title, body })
     }
     window.addEventListener('assistant-notify', onPageNotify)
     return () => window.removeEventListener('assistant-notify', onPageNotify)
-  }, [handleNotify])
+  }, [handleNotify, assistantEnabled, petVisible])
 
   const handleActivity = useCallback(phase => machineRef.current?.activity?.(phase), [])
 
@@ -115,9 +125,8 @@ export function AssistantWidget() {
     }
   }, [])
 
-  // 面板打开时仍检测任务，气泡暂存至收起后展示，避免完成事件漏报。
-  // 总开关关闭时停止任务轮询
-  useTaskNotifier({ enabled: assistantEnabled && !open, onNotify: handleNotify, onActivity: handleActivity, t })
+  // 简洁按钮不显示气泡，不必为它持续轮询任务列表。
+  useTaskNotifier({ enabled: assistantEnabled && petVisible && !open, onNotify: handleNotify, onActivity: handleActivity, t })
 
   // 总开关关闭：整个助手（形象/按钮/面板）都不渲染
   if (!assistantEnabled) return null
@@ -127,6 +136,7 @@ export function AssistantWidget() {
       {/* 面板打开时隐藏入口，避免形象重叠 */}
       {!open && petVisible && (
         <AssistantEntry
+          pet={appearance.pet}
           state={machine.state}
           isMobile={isMobile}
           onOpen={openPanel}
@@ -146,6 +156,7 @@ export function AssistantWidget() {
         </button>
       )}
       <AssistantPanel
+        appearance={appearance}
         open={open}
         onClose={closePanel}
         machine={machine}

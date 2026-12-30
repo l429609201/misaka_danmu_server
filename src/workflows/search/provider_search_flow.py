@@ -14,6 +14,7 @@ why：WebUI 首页搜索（api/ui/search.py）与控制 API 搜索（api/control
 
 import asyncio
 import logging
+from time import perf_counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -407,6 +408,7 @@ async def _apply_ai_correction(
     timer,
     profiler,
     user: Any,
+    auxiliary_types: dict[str, str] | None = None,
 ) -> List[Any]:
     """应用 AI 类型与季度映射修正。
 
@@ -429,6 +431,7 @@ async def _apply_ai_correction(
         prefetched_metadata = None
         prefetched_seasons = None
         if prefetch_task:
+            wait_start = perf_counter()
             try:
                 prefetched_full = await prefetch_task
                 if isinstance(prefetched_full, dict):
@@ -436,6 +439,7 @@ async def _apply_ai_correction(
                     prefetched_seasons = prefetched_full.get("seasons_info")
             except Exception as e:
                 logger.warning(f"预热数据获取失败: {e}")
+            logger.info('映射等待预热耗时 %.1fms', (perf_counter() - wait_start) * 1000)
 
         mapping_result = await correct_search_results(
             search_title=search_title,
@@ -446,6 +450,7 @@ async def _apply_ai_correction(
             similarity_threshold=60.0,
             prefetched_metadata_results=prefetched_metadata,
             prefetched_seasons_info=prefetched_seasons,
+            auxiliary_types=auxiliary_types,
             user=user,
         )
 
@@ -597,6 +602,7 @@ async def execute_provider_search(
             results = await _apply_ai_correction(
                 search_title, results, metadata_manager, ai_matcher,
                 prefetch_task, timer, profiler, user,
+                auxiliary_types=aux_title_type_map if enable_type_classification else None,
             )
     finally:
         if prefetch_task is not None:

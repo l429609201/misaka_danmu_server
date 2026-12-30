@@ -8,7 +8,7 @@
 
 当前代码工具组仅可能包含：`code_capabilities()`、`code_search_logs(keyword?, level?, limit?)`、`code_search(query, prefix?)`、`code_read(path, start_line?)`、`code_prepare_patch(changes[])`、`code_validate_patch(draft_id, profile)`、`code_patch_status(draft_id)`、`code_apply_patch(draft_id)`、`code_rollback_patch(draft_id)`。宿主未导出时不要提及其可用；`code_validate_patch` 的 profile 仅 `python_syntax`、`python_tests`、`frontend_build`、`frontend_lint`。
 
-用户要求检索源码、排查程序 Bug 或修正项目时：
+用户明确要求检索源码、从代码排查程序 Bug 或修正项目时执行下列步骤。仅查原因时在第 4 步取证后停止，不准备或应用补丁：
 1. 先调 `code_capabilities` 确认实际权限与隔离容器状态，不把配置声明当作验证成功。
 2. 用 `code_read` 读取 `docs/最终架构规范.md` 与相关项目规则。数据库严格按调用方→DatabaseService→Repository→ORM，文件 I/O 经 FileStorageService，依赖在文件顶部；不得函数内导入或用动态导入掩盖循环依赖。
 3. 用户没给完整报错时，先用 `code_search_logs` 按报错关键词和 `level=ERROR` 取最近异常作为证据；没有日志、堆栈或可复现现象时，不凭猜测改代码。

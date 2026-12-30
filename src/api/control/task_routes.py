@@ -1,12 +1,11 @@
 """
 外部控制API - 任务管理路由
-包含: /tasks/*
 """
 
 import logging
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, status
 
 from src.services.service_container import get_database_service
 from src.schemas.ui_models import TaskInfo
@@ -16,27 +15,28 @@ from src.schemas.control import ControlActionResponse, ExecutionTaskResponse
 from .dependencies import get_task_manager
 
 # 数据库访问统一在路由内开启事务，不把依赖工厂作为 session 传入。
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
-
-
-@router.get("/tasks", response_model=List[TaskInfo], summary="获取后台任务列表")
+@operation("task", "list", 200, "读", response_model=List[TaskInfo], summary='获取后台任务列表')
 async def get_tasks(
     search: Optional[str] = Query(None, description="按标题搜索"),
     status: str = Query("all", description="按状态过滤: all, in_progress, completed"),
+    cursor: int = Query(0, ge=0, le=1_000_000),
+    limit: int = Query(20, ge=1, le=100),
 ) -> List[TaskInfo]:
     """获取后台任务列表，保持外部 API 的列表响应契约。"""
     db = get_database_service()
     async with db.transaction():
         paginated_result = await db.task.get_paginated_tasks(
-            search=search, status_filter=status, queue_type="all", page=1, page_size=1000,
+            search=search, status_filter=status, queue_type="all", page=1, page_size=limit + 1, cursor=cursor,
         )
     return [TaskInfo.model_validate(t) for t in paginated_result["list"]]
 
 
-@router.get("/tasks/{taskId}", response_model=TaskInfo, summary="获取单个任务状态")
+@operation("task", "detail", 200, "读", response_model=TaskInfo, summary='获取单个任务状态')
 async def get_task_status(taskId: str) -> TaskInfo:
     """获取单个后台任务的详细状态。"""
     db = get_database_service()
@@ -47,7 +47,7 @@ async def get_task_status(taskId: str) -> TaskInfo:
     return TaskInfo.model_validate(task_details)
 
 
-@router.delete("/tasks/{taskId}", response_model=ControlActionResponse, summary="删除一个历史任务")
+@operation("task", "delete", 200, "高危", response_model=ControlActionResponse, summary='删除一个历史任务')
 async def delete_task(
     taskId: str,
     force: bool = False,
@@ -93,7 +93,7 @@ async def delete_task(
         return {"message": "任务可能已被处理或不存在于历史记录中。"}
 
 
-@router.post("/tasks/{taskId}/abort", response_model=ControlActionResponse, summary="中止正在运行的任务")
+@operation("task", "abort", 200, "高危", response_model=ControlActionResponse, summary='中止正在运行的任务')
 async def abort_task(
     taskId: str,
     force: bool = False,
@@ -124,7 +124,7 @@ async def abort_task(
         return {"message": "中止任务的请求已发送。"}
 
 
-@router.post("/tasks/{taskId}/pause", response_model=ControlActionResponse, summary="暂停正在运行的任务")
+@operation("task", "pause", 200, "写", response_model=ControlActionResponse, summary='暂停正在运行的任务')
 async def pause_task(taskId: str, task_manager: TaskManager = Depends(get_task_manager)):
     """暂停一个当前正在运行的任务。任务将在下一次进度更新时暂停。"""
     if not await task_manager.pause_task(taskId):
@@ -132,7 +132,7 @@ async def pause_task(taskId: str, task_manager: TaskManager = Depends(get_task_m
     return {"message": "任务已暂停。"}
 
 
-@router.post("/tasks/{taskId}/resume", response_model=ControlActionResponse, summary="恢复已暂停的任务")
+@operation("task", "resume", 200, "写", response_model=ControlActionResponse, summary='恢复已暂停的任务')
 async def resume_task(taskId: str, task_manager: TaskManager = Depends(get_task_manager)):
     """恢复一个已暂停的任务。"""
     if not await task_manager.resume_task(taskId):
@@ -140,7 +140,7 @@ async def resume_task(taskId: str, task_manager: TaskManager = Depends(get_task_
     return {"message": "任务已恢复。"}
 
 
-@router.get("/tasks/{taskId}/execution", response_model=ExecutionTaskResponse, summary="获取调度任务触发的执行任务ID和状态")
+@operation("task", "execution", 200, "读", response_model=ExecutionTaskResponse, summary='获取调度任务触发的执行任务ID和状态')
 async def get_execution_task_id(taskId: str) -> ExecutionTaskResponse:
     """
     在调用 `/import/auto` 等接口后，使用返回的调度任务ID来查询其触发的、

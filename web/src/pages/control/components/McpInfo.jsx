@@ -1,5 +1,6 @@
-﻿import { Card, Collapse, Typography, Alert } from 'antd'
+﻿import { Card, Alert } from 'antd'
 import { ApiOutlined, ThunderboltOutlined, SafetyOutlined, ToolOutlined } from '@ant-design/icons'
+import { DomainExamples } from './DomainExamples'
 import { useTranslation } from 'react-i18next'
 
 export const McpInfo = () => {
@@ -85,82 +86,7 @@ export const McpInfo = () => {
         <div className="mb-2 text-sm text-gray-600 dark:text-gray-400">
           {t('control.mcpToolsDesc')}
         </div>
-        <Collapse size="small" items={[
-          {
-            key: 'search-import',
-            label: t('control.mcpCatSearch'),
-            children: (
-              <ul className="text-xs space-y-1 list-disc pl-4 m-0">
-                <li>{t('control.mcpCatSearch1')}</li>
-                <li>{t('control.mcpCatSearch2')}</li>
-                <li>{t('control.mcpCatSearch3')}</li>
-                <li>{t('control.mcpCatSearch4')}</li>
-              </ul>
-            ),
-          },
-          {
-            key: 'library',
-            label: t('control.mcpCatLibrary'),
-            children: (
-              <ul className="text-xs space-y-1 list-disc pl-4 m-0">
-                <li>{t('control.mcpCatLibrary1')}</li>
-                <li>{t('control.mcpCatLibrary2')}</li>
-                <li>{t('control.mcpCatLibrary3')}</li>
-                <li>{t('control.mcpCatLibrary4')}</li>
-              </ul>
-            ),
-          },
-          {
-            key: 'token',
-            label: t('control.mcpCatToken'),
-            children: (
-              <ul className="text-xs space-y-1 list-disc pl-4 m-0">
-                <li>{t('control.mcpCatToken1')}</li>
-                <li>{t('control.mcpCatToken2')}</li>
-                <li>{t('control.mcpCatToken3')}</li>
-              </ul>
-            ),
-          },
-          {
-            key: 'task',
-            label: t('control.mcpCatTask'),
-            children: (
-              <ul className="text-xs space-y-1 list-disc pl-4 m-0">
-                <li>{t('control.mcpCatTask1')}</li>
-                <li>{t('control.mcpCatTask2')}</li>
-                <li>{t('control.mcpCatTask3')}</li>
-              </ul>
-            ),
-          },
-          {
-            key: 'config',
-            label: t('control.mcpCatConfig'),
-            children: (
-              <ul className="text-xs space-y-1 list-disc pl-4 m-0">
-                <li>{t('control.mcpCatConfig1')}</li>
-                <li>{t('control.mcpCatConfig2')}</li>
-                <li>{t('control.mcpCatConfig3')}</li>
-              </ul>
-            ),
-          },
-          {
-            key: 'logs',
-            label: t('control.mcpCatLog'),
-            children: (
-              <ul className="text-xs space-y-1 list-disc pl-4 m-0">
-                <li>{t('control.mcpCatLog1')}</li>
-                <li>{t('control.mcpCatLog2')}</li>
-                <li>{t('control.mcpCatLog3')}</li>
-              </ul>
-            ),
-          },
-        ]} />
-      </Card>
-
-      <Card size="small">
-        <div className="text-xs text-gray-500 dark:text-gray-400">
-          <strong>{t('control.mcpTipPrefix')}</strong>{t('control.mcpTipContent')} <Typography.Text code>MCP:</Typography.Text> {t('control.mcpTipSuffix')}
-        </div>
+        <DomainExamples mcp />
       </Card>
     </div>
   )

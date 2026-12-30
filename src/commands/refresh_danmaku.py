@@ -278,6 +278,9 @@ class RefreshDanmakuCommand(CommandHandler):
         for ep in episodes:
             count = ep["commentCount"] or 0
             status = "已缓存" if count > 0 else "未缓存"
+            # 保留已锁集的原始序号，避免指令选中另一集。
+            if ep["danmakuLocked"]:
+                status += " | 已锁定"
             episode_list.append({
                 "index": len(episode_list) + 1,
                 "episodeId": ep["id"],
@@ -426,6 +429,13 @@ class RefreshDanmakuCommand(CommandHandler):
                 image_url
             )
 
+        if info["danmakuLocked"]:
+            return self.error_response(
+                "弹幕已锁定，未提交刷新任务",
+                f"分集: {episode_title}\n请在媒体库中确认解锁并刷新。",
+                image_url,
+            )
+
         # 提交刷新任务
         try:
             unique_key = f"refresh-episode-{episode_id}"
@@ -472,5 +482,4 @@ class RefreshDanmakuCommand(CommandHandler):
                 f"错误详情: {str(e)}",
                 image_url
             )
-
 

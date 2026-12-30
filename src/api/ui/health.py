@@ -4,17 +4,18 @@
 - 首页系统健康总览
 - 配置完整性评分
 """
-import glob
+import asyncio
 import json
 import logging
-import os
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 
-from src.services.service_container import get_database_service
+from src.schemas.health import SetupStatus
+from src.services.service_container import get_database_service, get_file_storage_service
 from src.services.config_service import ConfigService
 from src.api.dependencies import get_config_service
 from src.core import get_now
@@ -142,6 +143,24 @@ async def reset_scraper_health_stats() -> Dict[str, str]:
 
 # ==================== 系统健康总览 ====================
 
+def _get_backup_status() -> Dict[str, Any]:
+    """通过文件服务读取备份元数据，避免路由直接访问文件系统。"""
+    storage = get_file_storage_service()
+    try:
+        files = storage.resource_glob(Path("config/backups"), "*.gz")
+        if not files:
+            return {}
+        latest = max(map(storage.resource_stat, files), key=lambda stat: stat.st_mtime)
+        return {
+            "lastBackup": datetime.fromtimestamp(latest.st_mtime).isoformat(),
+            "totalBackups": len(files),
+            "latestSize": latest.st_size,
+        }
+    except OSError:
+        logger.debug("读取备份状态失败", exc_info=True)
+        return {}
+
+
 @router.get("/system-health/summary", summary="首页系统健康总览")
 async def get_system_health_summary(
     config_service: ConfigService = Depends(get_config_service),
@@ -170,21 +189,7 @@ async def get_system_health_summary(
         episode_counts = await db.health_query.get_episode_counts(today_start)
         config_counts = await db.health_query.get_config_counts()
 
-    # 最近备份
-    backup_status = {}
-    try:
-        backup_dir = os.path.join("config", "backups")
-        if os.path.exists(backup_dir):
-            files = sorted(glob.glob(os.path.join(backup_dir, "*.gz")), key=os.path.getmtime, reverse=True)
-            if files:
-                latest = files[0]
-                backup_status = {
-                    "lastBackup": datetime.fromtimestamp(os.path.getmtime(latest)).isoformat(),
-                    "totalBackups": len(files),
-                    "latestSize": os.path.getsize(latest),
-                }
-    except Exception:
-        pass
+    backup_status = await asyncio.to_thread(_get_backup_status)
 
     # 沿用原接口口径：todayNewDanmaku 实际表示今日抓取的分集数。
     config_score = await _calc_config_score(config_service, config_counts)
@@ -208,6 +213,29 @@ async def get_dashboard_overview(
 
 
 # ==================== 配置完整性评分 ====================
+
+@router.get("/system-health/setup", summary="获取初始配置状态")
+async def get_setup_status(
+    config_service: ConfigService = Depends(get_config_service),
+    scraper_manager: ScraperManager = Depends(get_scraper_manager),
+) -> SetupStatus:
+    """返回登录用户的配置检查结果，不向外部服务发起探测。"""
+    db = get_database_service()
+    async with db.transaction():
+        flags = await db.health_query.get_setup_flags(get_now())
+
+    # 配置缓存未命中时会独立开启事务，必须在查询结束后读取。
+    domain = await config_service.get("custom_api_domain", "")
+    match = await config_service.get("matchFallbackEnabled", "false")
+    search = await config_service.get("searchFallbackEnabled", "false")
+    return SetupStatus(
+        token=flags["token"], fresh=flags["fresh"],
+        domain=bool(str(domain or "").strip()),
+        sources=scraper_manager.has_enabled_scrapers,
+        fallbackMatch=str(match).strip().lower() == "true",
+        fallbackSearch=str(search).strip().lower() == "true",
+    )
+
 
 async def _calc_config_score(config_service: ConfigService, counts: Dict[str, int]) -> dict:
     """根据仓储计数和配置服务计算评分，不持有数据库会话。"""

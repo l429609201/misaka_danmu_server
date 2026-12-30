@@ -33,3 +33,11 @@ class TaskPauseForRateLimit(Exception):
         self.retry_after_seconds = retry_after_seconds
         self.message = message
         super().__init__(message)
+
+
+class DanmakuLocked(Exception):
+    """下载期间锁状态改变或目标受保护，交由调用方按业务跳过。"""
+
+    def __init__(self, episode_id: int) -> None:
+        self.episode_id = episode_id
+        super().__init__(f'分集 {episode_id} 弹幕已锁定或锁定状态已变化，跳过更新')

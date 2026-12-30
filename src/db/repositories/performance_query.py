@@ -11,10 +11,10 @@ from typing import Optional, Dict, Any, List
 from datetime import datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select, and_, desc, func, cast, delete, Float, Integer
+from sqlalchemy import select, and_, desc, func, cast, delete, extract, Float, Integer
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..orm_models import SystemMetric, PerformanceAlert, TaskPerfEvent
+from ..orm_models import SystemMetric, PerformanceAlert, TaskHistory, TaskPerfEvent
 from src.core.timezone import get_now
 
 logger = logging.getLogger(__name__)
@@ -41,6 +41,38 @@ class PerformanceQueryRepository:
 
     def __init__(self, session: AsyncSession):
         self._session = session
+
+    async def diagnostic_task(self, task_id: str, since: datetime, offset: int, limit: int) -> dict[str, Any]:
+        """只投影状态、派生关系与计时；不加载任务参数、标题或错误正文。"""
+        task = TaskHistory
+        event = TaskPerfEvent
+        summary = select(task.taskId, task.parentTaskId, task.status, task.createdAt, task.finishedAt)
+        parent = (await self._session.execute(summary.where(task.taskId == task_id))).mappings().first()
+        children = summary.where(task.parentTaskId == task_id, task.createdAt >= since).order_by(
+            task.createdAt, task.taskId).offset(offset).limit(limit)
+        steps = select(event.stepName, event.durationMs, event.success, event.totalDurationMs).where(
+            event.correlationId == task_id, event.createdAt >= since).order_by(event.id).offset(offset).limit(limit)
+        return {
+            'task': dict(parent) if parent else None,
+            'children': [dict(row) for row in (await self._session.execute(children)).mappings()],
+            'steps': [dict(row) for row in (await self._session.execute(steps)).mappings()],
+        }
+
+    async def diagnostic_memory(self, instance: str, since: datetime, until: datetime,
+                                minutes: int) -> list[dict[str, Any]]:
+        """数据库先按分钟桶汇总，每个指标最多 1441 桶；缺测的时间段不补零。"""
+        metric = SystemMetric
+        stamp = metric.collectedAt
+        # 用整数余数对齐分钟，避免各数据库时间戳函数和时区转换的差异。
+        minute = cast(extract('minute', stamp), Integer)
+        bucket = minute - minute % minutes
+        stmt = select(metric.metricName, func.min(stamp), func.max(stamp), func.count(metric.valueInt),
+                      func.min(metric.valueInt), func.max(metric.valueInt)).where(
+            metric.serverInstance == instance, stamp.between(since, until), metric.valueInt.is_not(None),
+            metric.metricName.in_(['process_rss_bytes', 'active_tasks']),
+        ).group_by(metric.metricName, extract('day', stamp), extract('hour', stamp), bucket).order_by(func.min(stamp))
+        return [dict(name=name, first=first, last=last, count=count, low=low, high=high)
+                for name, first, last, count, low, high in await self._session.execute(stmt)]
 
     async def record_metric(
         self,

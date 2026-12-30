@@ -124,8 +124,10 @@ def apply_single_episode_filter(
             )
         filtered = kept
 
-    for i, episode in enumerate(filtered):
-        episode.episodeIndex = i + 1
+    # 增量获取可能只返回第 20 集；没有实际删除分集时必须保留源站集号。
+    if filtered_out:
+        for i, episode in enumerate(filtered, start=1):
+            episode.episodeIndex = i
 
     return (filtered, filtered_out) if return_filtered else filtered
 

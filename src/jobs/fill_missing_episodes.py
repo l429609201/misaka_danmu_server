@@ -10,6 +10,7 @@ from src.services.task_manager import TaskSuccess
 from src.services.performance_service import profile_flow
 from src.schemas.performance import FLOW_FILL_MISSING_EPISODES
 from src.tasks.refresh import fill_missing_task
+from src.utils.danmaku.progress import progress_range
 from src.workflows.supplement_episodes import get_episodes_routed
 
 
@@ -183,16 +184,15 @@ class FillMissingEpisodesJob(BaseJob):
             provider_name = source["provider_name"]
             missing_count = remote_count - db_count
 
-            fill_progress = 70 + int(((j + 1) / len(to_fill)) * 25)
-            await progress_callback(fill_progress, f"补全中: {title} (缺 {missing_count} 集) ({j + 1}/{len(to_fill)})")
+            # 扫描已推进到 75%，子任务只能占用本来源的份额。
+            fill_progress = progress_range(progress_callback, 75 + j * 20 / len(to_fill),
+                                           75 + (j + 1) * 20 / len(to_fill),
+                                           f'补全 [{j + 1}/{len(to_fill)}] {title}：')
+            await fill_progress(0, f'缺 {missing_count} 集')
 
             try:
                 # 使用独立 session，每个源的补全互不影响
                 async with self._session_factory() as fill_session:
-                    # 创建一个静默的进度回调（不覆盖主任务进度）
-                    async def _noop_progress(p: int, d: str) -> None:
-                        pass
-
                     await fill_missing_task(
                         sourceId=source_id,
                         session=fill_session,
@@ -201,7 +201,7 @@ class FillMissingEpisodesJob(BaseJob):
                         config_service=self.config_service,
                         rate_limiter=self.rate_limiter,
                         metadata_manager=self.metadata_manager,
-                        progress_callback=_noop_progress,
+                        progress_callback=fill_progress,
                         animeTitle=title,
                         title_recognition_manager=self.title_recognition_manager,
                     )

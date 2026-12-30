@@ -6,6 +6,7 @@ import { Layout } from './Layout.jsx'
 import { LayoutLogin } from './LayoutLogin.jsx'
 
 import { Home } from '@/pages/home'
+import { Initialize } from '@/pages/initialize'
 import { Login } from '@/pages/login'
 import { Search } from '@/pages/search'
 import { ApiTest } from '@/pages/api-test'
@@ -97,6 +98,11 @@ export const router = createBrowserRouter([
         element: <CommentDetail />,
       },
     ],
+  },
+  {
+    path: RoutePaths.INITIALIZE,
+    element: <LayoutLogin />,
+    children: [{ index: true, element: <Initialize /> }],
   },
   {
     path: RoutePaths.LOGIN,

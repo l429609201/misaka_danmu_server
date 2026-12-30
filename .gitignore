@@ -24,25 +24,26 @@ src/scrapers/*
 !src/scrapers/base.py
 .augment/rules/rule-name.md
 tests/*
-# 通知投递与业务结果回归使用隔离替身，可随源码保留。
-!tests/test_qq_images.py
-!tests/test_qq_media.py
-!tests/test_qq_delivery.py
-!tests/test_notification_channel_snapshot.py
-!tests/test_notification_delivery_receipts.py
-!tests/test_task_notification_routing.py
-!tests/test_notification_surge.py
-!tests/test_task_manager_failure_notifications.py
-!tests/test_batch_refresh_import_outcomes.py
-!tests/test_media_task_outcomes.py
-!tests/test_fallback_outcomes.py
-!tests/test_resumed_match_outcomes.py
+!tests/test_danmaku_references.py
 venv/*
 .pids/
 docs/*
 web/scripts/*
 # 嵌套git仓库
 misaka-relay/
+/rust/.github/workflows/
+/rust/target/
 FEATURE_IDEAS.md
 AGENTS.md
 .sanshu-memory/memories.json
+rust/tests/*
+# 仅保留可复现的原生对照基准和回归，不纳入构建产物。
+!rust/tests/benchmark_native.py
+!rust/tests/test_projection.py
+!rust/tests/test_play_search_opt.py
+!rust/tests/test_runtime_stats.py
+!rust/tests/test_bili_batch.py
+!rust/tests/test_compute_budget.py
+!rust/tests/test_merge_latency.py
+!rust/tests/test_xml_compact.py
+!rust/tests/test_plans.py

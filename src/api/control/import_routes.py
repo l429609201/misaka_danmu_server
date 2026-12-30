@@ -1,6 +1,5 @@
 """
 外部控制API - 导入相关路由
-包含: /import/auto, /import/direct, /import/edited, /import/xml, /import/url, /episodes
 """
 
 import hashlib
@@ -8,7 +7,7 @@ import logging
 from typing import List, Union
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import Depends, HTTPException, Query, Request, status
 
 from src.services.ai_service import AIService
 from src.core import get_now
@@ -53,13 +52,12 @@ from .dependencies import (
 )
 
 from src.workflows.supplement_episodes import get_episodes_routed
+from .registry import operation
+
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
-
-
-@router.post("/import/auto", status_code=status.HTTP_202_ACCEPTED, summary="全自动搜索并导入", response_model=ControlTaskResponse)
+@operation("danmaku", "autoImport", 202, "写", summary='全自动搜索并导入', response_model=ControlTaskResponse)
 async def auto_import(
     request: Request,
     searchType: AutoImportSearchType = Query(..., description="搜索类型。可选值: 'keyword', 'tmdb', 'tvdb', 'douban', 'imdb', 'bangumi'。"),
@@ -221,7 +219,7 @@ async def auto_import(
 
 
 
-@router.get("/search", response_model=ControlSearchResponse, response_model_exclude_defaults=True, summary="搜索媒体")
+@operation("search", "media", 200, "外查", response_model=ControlSearchResponse, response_model_exclude_defaults=True, summary='搜索媒体')
 async def search_media(
     keyword: str,
     season: int | None = Query(None, description="要搜索的季度 (可选)"),
@@ -274,7 +272,7 @@ async def search_media(
 
 
 
-@router.post("/import/direct", status_code=status.HTTP_202_ACCEPTED, summary="直接导入搜索结果", response_model=ControlTaskResponse)
+@operation("danmaku", "directImport", 202, "写", summary='直接导入搜索结果', response_model=ControlTaskResponse)
 async def direct_import(
     payload: ControlDirectImportRequest,
     task_manager: TaskManager = Depends(get_task_manager),
@@ -305,7 +303,7 @@ async def direct_import(
         raise HTTPException(status_code=500, detail="无法解析缓存的搜索结果。")
 
     if not (0 <= payload.resultIndex < len(cached_results)):
-        raise HTTPException(status_code=400, detail="提供的 result_index 无效。")
+        raise HTTPException(status_code=400, detail="提供的 resultIndex 无效。")
 
     item_to_import = cached_results[payload.resultIndex]
 
@@ -380,10 +378,10 @@ async def direct_import(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="提交任务时发生内部错误。")
 
 
-@router.get("/episodes", summary="获取搜索结果的分集列表")
+@operation("search", "episodes", 200, "外查", summary='获取搜索结果的分集列表')
 async def get_episodes(
     searchId: str = Query(..., description="来自/search接口的searchId"),
-    result_index: int = Query(..., ge=0, description="要获取分集的结果的索引"),
+    resultIndex: int = Query(..., ge=0, description="要获取分集的结果的索引"),
     includeFiltered: int = Query(0, ge=0, le=1, description="是否返回被过滤的分集：0=否(默认，仅返回保留分集数组)，1=是(返回 {episodes, filteredEpisodes} 对象)"),
     manager: ScraperManager = Depends(get_scraper_manager),
 ) -> Union[List[ProviderEpisodeInfo], EpisodesWithFilteredResponse]:
@@ -411,10 +409,10 @@ async def get_episodes(
     except Exception:
         raise HTTPException(status_code=500, detail="无法解析缓存的搜索结果。")
 
-    if not (0 <= result_index < len(cached_results)):
-        raise HTTPException(status_code=400, detail="提供的 result_index 无效。")
+    if not (0 <= resultIndex < len(cached_results)):
+        raise HTTPException(status_code=400, detail="提供的 resultIndex 无效。")
 
-    item_to_fetch = cached_results[result_index]
+    item_to_fetch = cached_results[resultIndex]
 
     try:
         result = await get_episodes_routed(manager,
@@ -434,7 +432,7 @@ async def get_episodes(
 
 
 
-@router.post("/import/edited", status_code=status.HTTP_202_ACCEPTED, summary="导入编辑后的分集列表", response_model=ControlTaskResponse)
+@operation("danmaku", "editedImport", 202, "写", summary='导入编辑后的分集列表', response_model=ControlTaskResponse)
 async def edited_import(
     payload: ControlEditedImportRequest,
     task_manager: TaskManager = Depends(get_task_manager),
@@ -464,7 +462,7 @@ async def edited_import(
         raise HTTPException(status_code=500, detail="无法解析缓存的搜索结果。")
 
     if not (0 <= payload.resultIndex < len(cached_results)):
-        raise HTTPException(status_code=400, detail="提供的 result_index 无效。")
+        raise HTTPException(status_code=400, detail="提供的 resultIndex 无效。")
 
     item_to_import = cached_results[payload.resultIndex]
 
@@ -576,7 +574,7 @@ async def edited_import(
 
 
 
-@router.post("/import/xml", status_code=status.HTTP_202_ACCEPTED, summary="从XML/文本导入弹幕", response_model=ControlTaskResponse)
+@operation("danmaku", "importXml", 202, "写", summary='从XML/文本导入弹幕', response_model=ControlTaskResponse)
 async def xml_import(
     payload: ControlXmlImportRequest,
     task_manager: TaskManager = Depends(get_task_manager),
@@ -596,6 +594,9 @@ async def xml_import(
     db = get_database_service()
     async with db.transaction():
         source_info = await db.source.get_anime_source_info(payload.sourceId)
+        # XML 强制覆盖也不能绕过分集锁。
+        if source_info and payload.episodeIndex in await db.episode.get_locked_indices(payload.sourceId):
+            raise HTTPException(status_code=409, detail="该分集弹幕已锁定，请先解锁再导入。")
     if not source_info:
         raise HTTPException(status_code=404, detail=f"数据源 ID: {payload.sourceId} 未找到。")
 
@@ -634,7 +635,7 @@ async def xml_import(
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="提交任务时发生内部错误。")
 
 
-@router.post("/import/url", status_code=status.HTTP_202_ACCEPTED, summary="从URL导入", response_model=ControlTaskResponse)
+@operation("danmaku", "importUrl", 202, "写", summary='从URL导入', response_model=ControlTaskResponse)
 async def url_import(
     payload: ControlUrlImportRequest,
     task_manager: TaskManager = Depends(get_task_manager),
@@ -654,6 +655,9 @@ async def url_import(
     db = get_database_service()
     async with db.transaction():
         source_info = await db.source.get_anime_source_info(payload.sourceId)
+        # 只检查目标来源，不影响其他来源相同集号的导入。
+        if source_info and payload.episodeIndex in await db.episode.get_locked_indices(payload.sourceId):
+            raise HTTPException(status_code=409, detail="该分集弹幕已锁定，请先解锁再导入。")
     if not source_info:
         raise HTTPException(status_code=404, detail=f"数据源 ID: {payload.sourceId} 未找到。")
 
@@ -662,6 +666,9 @@ async def url_import(
     anime_title = source_info["title"]
 
     scraper = manager.get_scraper(provider_name)
+    # 仅受理目标源登记过的视频站点，拒绝无关链接。
+    if not payload.url.startswith(('http://', 'https://')) or manager.get_scraper_by_domain(payload.url) is not scraper:
+        raise HTTPException(422, '链接与目标来源不匹配')
     if not hasattr(scraper, 'get_info_from_url'):
         raise HTTPException(status_code=400, detail=f"数据源 '{provider_name}' 不支持从URL导入。")
 

@@ -4,28 +4,79 @@
 - 运行环境诊断 (39)
 合并为一个诊断页面
 """
+import asyncio
 import logging
 import os
 import platform
 import re
 import sys
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime
+from importlib.util import find_spec
 from typing import Any, Dict, List
 
-from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict
+from starlette.exceptions import HTTPException
 
 from src._version import APP_VERSION
-from src.core import get_now
+from src.core import get_now, settings
 from src.api.auth import get_current_user
+from src.schemas import User
 from src.services.cache_service import get_cache_service
+from src.services.diagnostic_service import DiagnosticService
 from src.core.env import is_docker_environment
-from src.db.database import get_db_type
+from src.services import log_manager
 
 logger = logging.getLogger(__name__)
 # 诊断数据只供已登录用户查看，所有处理函数共享同一个受保护的路由器。
 router = APIRouter(dependencies=[Depends(get_current_user)])
+
+
+class DiagnosticRequest(BaseModel):
+    """不接受身份参数；内部参数由各动作模型校验。"""
+
+    model_config = ConfigDict(extra='forbid', strict=True)
+    action: str
+    arguments: dict[str, Any]
+
+
+class DiagnosticRoute(APIRoute):
+    """仅转换新诊断端点的认证和校验错误，不影响旧页面协议。"""
+
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        """阻断 FastAPI 默认的错误输入回显。"""
+        handler = super().get_route_handler()
+
+        async def dispatch(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except RequestValidationError:
+                code, reason, headers = 422, 'invalid_argument', None
+            except HTTPException as exc:
+                code, headers = exc.status_code, exc.headers
+                reason = {401: 'unauthorized', 403: 'forbidden', 429: 'rate_limited',
+                          503: 'unavailable'}.get(code, 'invalid_request')
+            return JSONResponse({'code': code, 'data': None, 'missing': [
+                {'field': None, 'reason': reason, 'message': '无法受理该诊断请求'}]}, status_code=code, headers=headers)
+
+        return dispatch
+
+
+async def query_diagnostic(payload: DiagnosticRequest, user: User = Depends(get_current_user)) -> JSONResponse:
+    """Web 会话独立鉴权，只有初始化管理员能读诊断摘要。"""
+    if user.username != (settings.admin.initial_user or 'admin'):
+        raise HTTPException(status_code=403)
+    result = await DiagnosticService().query(payload.action, payload.arguments)
+    headers = {'Retry-After': str(result['retryAfter'])} if result.get('retryAfter') else None
+    return JSONResponse(result, status_code=result['code'], headers=headers)
+
+
+router.add_api_route('/diagnostic', query_diagnostic, methods=['POST'], route_class_override=DiagnosticRoute)
 
 
 # ==================== Models ====================
@@ -89,21 +140,10 @@ async def get_environment_info(request: Request) -> EnvironmentInfo:
     config_dir = os.path.join(os.getcwd(), "config")
     logs_dir = os.path.join(config_dir, "logs")
     is_docker = is_docker_environment()
-    uvloop_enabled = False
-    try:
-        import uvloop
-        uvloop_enabled = True
-    except ImportError:
-        pass
+    uvloop_enabled = find_spec('uvloop') is not None
 
-    # 运行时读取：直接从 engine URL 获取真实数据库类型
-    db_type = get_db_type()
-    try:
-        engine = getattr(request.app.state, "db_engine", None)
-        if engine is not None:
-            db_type = engine.url.get_dialect().name
-    except Exception:
-        pass
+    # 仅展示配置类型，不在 UI 层访问数据库引擎。
+    db_type = settings.database.type.lower()
 
     # 从服务公开属性读取实际后端，兼容服务协调的混合缓存模式。
     try:
@@ -147,24 +187,19 @@ async def get_environment_info(request: Request) -> EnvironmentInfo:
 async def analyze_logs(
     hours: int = 24,
     max_lines: int = 5000,
-):
+) -> List[Dict[str, Any]]:
     """分析最近的日志文件，自动识别常见错误并给出建议"""
     results: Dict[str, Dict] = {}
-    log_dir = os.path.join(os.getcwd(), "config", "logs")
-    if not os.path.exists(log_dir):
-        return []
-
     now = get_now()
-    for fname in os.listdir(log_dir):
+    for metadata in await asyncio.to_thread(log_manager.list_log_files):
+        fname = metadata['name']
         if not fname.endswith(".log"):
             continue
-        fpath = os.path.join(log_dir, fname)
         try:
-            mtime = datetime.fromtimestamp(os.path.getmtime(fpath))
+            mtime = datetime.fromtimestamp(metadata['modified'])
             if (now - mtime).total_seconds() > hours * 3600 * 2:
                 continue
-            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                lines = f.readlines()[-max_lines:]
+            lines = (await asyncio.to_thread(log_manager.read_log_file, fname, min(5000, max(1, max_lines))))['lines']
             for line in lines:
                 for err_type, pattern, suggestion in ERROR_PATTERNS:
                     if pattern.search(line):
@@ -177,7 +212,8 @@ async def analyze_logs(
                                 "suggestion": suggestion,
                             }
                         results[err_type]["count"] += 1
-                        results[err_type]["latestMessage"] = line.strip()[:200]
+                        # 只输出固定类别，禁止把可能含令牌、路径的原始日志返回页面。
+                        results[err_type]["latestMessage"] = err_type
                         ts_match = re.match(r"\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}", line)
                         if ts_match:
                             results[err_type]["latestTime"] = ts_match.group()

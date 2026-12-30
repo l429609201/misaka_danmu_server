@@ -37,12 +37,15 @@ import os
 import shutil
 import stat
 import tempfile
+from threading import RLock
 from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
-from typing import AsyncIterator, Awaitable, List, Optional, Set, TypeVar
+from typing import AsyncIterator, Awaitable, BinaryIO, Iterator, List, Optional, Set, TypeVar
 
 from src.core.env import is_docker_environment as _is_docker_environment
+from src.services._storage.path_identity import stored_path
+from src.services._storage.reference_index import ReferenceIndex
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -160,6 +163,11 @@ class FileStorageService:
         return path.is_dir()
 
     @staticmethod
+    def resource_walk(path: str) -> Iterator[tuple[str, list[str], list[str]]]:
+        """供工作线程按原目录顺序遍历资源，不跟随目录符号链接。"""
+        return os.walk(path)
+
+    @staticmethod
     def resource_iterdir(path: Path) -> List[Path]:
         """枚举目录内容。"""
         return list(path.iterdir())
@@ -178,6 +186,11 @@ class FileStorageService:
     def resource_read_text(path: Path, *args: object, **kwargs: object) -> str:
         """读取文本，保留原编码参数。"""
         return path.read_text(*args, **kwargs)
+
+    @staticmethod
+    def resource_open_binary(path: Path) -> BinaryIO:
+        """向工作线程提供可寻址的只读流，由调用方用 with 关闭。"""
+        return path.open('rb')
 
     @staticmethod
     def resource_read_bytes(path: Path) -> bytes:
@@ -233,9 +246,78 @@ class FileStorageService:
         path.rmdir()
 
     @staticmethod
+    def atomic_resource_copy(source: Path, target: Path) -> None:
+        """同目录换入新文件，避免截断进程正在映射的旧动态库。"""
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+        try:
+            shutil.copy2(source, temporary)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    @staticmethod
     def resource_copy2(source: Path, target: Path) -> str:
         """复制文件并保留元数据。"""
         return shutil.copy2(source, target)
+
+    _publish_lock = RLock()
+
+    @classmethod
+    def publish_resources(cls, changes: dict[Path, Path | bytes | None]) -> None:
+        """按顺序发布资源；先准备全部新文件和旧快照，失败逆序补偿。None 表示移除。"""
+        with cls._publish_lock:
+            stages: dict[Path, Path] = {}
+            snapshots: dict[Path, Path | None] = {}
+            applied: list[Path] = []
+            retained: set[Path] = set()
+            try:
+                for target, source in changes.items():
+                    parent = target.parent
+                    if parent not in stages:
+                        parent.mkdir(parents=True, exist_ok=True)
+                        stages[parent] = Path(tempfile.mkdtemp(dir=parent, prefix='.publish-'))
+                    stage = stages[parent]
+                    if target.is_symlink() or (target.exists() and not target.is_file()):
+                        raise ValueError(f'部署目标不是普通文件：{target}')
+                    snapshots[target] = None
+                    if target.exists():
+                        previous = stage / ('old-' + target.name)
+                        try:
+                            os.link(target, previous)
+                        except OSError:
+                            shutil.copy2(target, previous)
+                        snapshots[target] = previous
+                    incoming = stage / ('new-' + target.name)
+                    if isinstance(source, bytes):
+                        incoming.write_bytes(source)
+                    elif source is not None:
+                        shutil.copy2(source, incoming)
+
+                for target, source in changes.items():
+                    if source is None:
+                        target.unlink(missing_ok=True)
+                    else:
+                        os.replace(stages[target.parent] / ('new-' + target.name), target)
+                    applied.append(target)
+            except BaseException as error:
+                for target in reversed(applied):
+                    try:
+                        previous = snapshots[target]
+                        if previous is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            os.replace(previous, target)
+                    except OSError:
+                        retained.add(stages[target.parent])
+                        logging.exception('恢复资源失败，保留快照：%s', stages[target.parent])
+                if retained:
+                    raise RuntimeError(f'资源更新失败且未完全恢复，快照：{retained}') from error
+                raise
+            finally:
+                for stage in stages.values():
+                    if stage not in retained:
+                        shutil.rmtree(stage, ignore_errors=True)
 
     @staticmethod
     def resource_rmtree(path: Path, *args: object, **kwargs: object) -> None:
@@ -421,7 +503,7 @@ class FileStorageService:
         """在调用方独占的记录中保存原内容，再执行原子覆盖。"""
         path = path.absolute()
         if path not in backups:
-            exists = self.exists(path)
+            exists = await asyncio.to_thread(self.exists, path)
             original = await self.read_text(path) if exists else None
             if exists and original is None:
                 raise OSError(f"无法备份文件：{path}")
@@ -493,97 +575,37 @@ class FileStorageService:
         """
         if not web_path:
             return None
-
-        # 统一的路径穿越拦截：任何形态的输入都不允许包含 ..
-        if '..' in web_path:
-            logger.warning(f"检测到路径穿越尝试，已拒绝: {web_path}")
-            return None
-
-        # Docker 标准路径: /app/config/... → 映射进 CONFIG_DIR 并校验边界
-        if web_path.startswith('/app/config/'):
-            relative_path = web_path[len('/app/config/'):]
-            if relative_path.startswith('/'):
-                logger.warning(f"非法的相对片段，已拒绝: {web_path}")
-                return None
-            result_path = CONFIG_DIR / relative_path
-            # 校验解析后仍在 CONFIG_DIR 之内，防止符号链接等绕过
-            try:
-                result_path.resolve().relative_to(CONFIG_DIR.resolve())
-            except ValueError:
-                logger.warning(f"路径穿越检测：{web_path} 解析到 CONFIG_DIR 之外")
-                return None
-            return result_path
-
-        # 图片缓存 Web 路径: /data/images/... 由 src/frontend.py 挂载自 config/image，
-        # 必须映射回 CONFIG_DIR/image；否则会落入下方"绝对路径"分支被当成 /data/images 真实目录，
-        # 导致图片清理任务认为所有海报都未被引用而整批删除。
-        if web_path.startswith('/data/images/'):
-            relative_path = web_path[len('/data/images/'):]
-            if not relative_path or relative_path.startswith('/'):
-                logger.warning(f"非法的图片路径片段，已拒绝: {web_path}")
-                return None
-            image_dir = CONFIG_DIR / 'image'
-            result_path = image_dir / relative_path
-            try:
-                result_path.resolve().relative_to(image_dir.resolve())
-            except ValueError:
-                logger.warning(f"路径穿越检测：{web_path} 解析到图片目录之外")
-                return None
-            return result_path
-
-        # 其他 /app/ 前缀路径 → 剥离前缀（保留原 crud/danmaku.py 的兼容行为）
-        if web_path.startswith('/app/'):
-            return self._validated_path(web_path[5:], web_path)
-
-        # Windows 项目迁移到非 Windows 环境后，仅映射 config 内的文件，保留相对目录。
-        if os.name != 'nt' and len(web_path) >= 3 and web_path[1] == ':' and web_path[2] in ('/', '\\'):
-            normalized = web_path.replace('\\', '/')
-            _, separator, relative_path = normalized.partition('/config/')
-            if separator:
-                result_path = self._validated_path(CONFIG_DIR / relative_path, web_path)
-                if result_path is None:
-                    return None
-                try:
-                    result_path.resolve().relative_to(CONFIG_DIR.resolve())
-                except ValueError:
-                    logger.warning(f"路径穿越检测：{web_path} 解析到 CONFIG_DIR 之外")
-                    return None
-                return result_path
-
-        # 绝对路径：Windows (D:\...) 或 Linux/Mac (/...)
-        if web_path.startswith('/') or (len(web_path) >= 2 and web_path[1] == ':'):
-            return self._validated_path(web_path, web_path)
-
-        # 兼容旧的相对路径格式
-        if '/danmaku/' in web_path or '\\danmaku\\' in web_path:
-            sep = '/danmaku/' if '/danmaku/' in web_path else '\\danmaku\\'
-            relative_part = web_path.split(sep, 1)[1]
-            return self._validated_path(DANMAKU_BASE_DIR / relative_part, web_path)
-        if '/custom_danmaku/' in web_path:
-            relative_part = web_path.split('/custom_danmaku/', 1)[1]
-            return self._validated_path(relative_part, web_path)
-
-        logger.warning(f"无法从 Web 路径解析文件系统路径: {web_path}")
+        try:
+            mapped = stored_path(web_path, CONFIG_DIR, DANMAKU_BASE_DIR)
+            if mapped is not None:
+                path, root = mapped
+                canonical = path.resolve()
+                if root is None or canonical.is_relative_to(root.resolve()):
+                    return path
+        except (OSError, RuntimeError, ValueError):
+            pass
+        logger.warning("路径无效或超出允许目录，已拒绝: %s", web_path)
         return None
 
-    @staticmethod
-    def _validated_path(candidate, original: str) -> Optional[Path]:
-        """构造 Path 并验证其可被解析，无效时返回 None。
+    async def select_danmaku_target(
+        self, path: Path, episode_id: int, episodes: dict[int, str], local: list[str],
+    ) -> Path:
+        """一次线程切换完成引用扫描、目标检查与冲突分离，不占用计算池。"""
+        def select() -> Path:
+            index = ReferenceIndex(episodes, local, CONFIG_DIR, DANMAKU_BASE_DIR, episode_id)
+            return index.select(path, episode_id)
 
-        Args:
-            candidate: 候选路径（str 或 Path）
-            original: 原始 Web 路径，仅用于日志
+        return await asyncio.to_thread(select)
 
-        Returns:
-            合法的 Path；路径非法时返回 None
-        """
-        try:
-            result_path = Path(candidate)
-            result_path.resolve()
-            return result_path
-        except (OSError, RuntimeError, ValueError):
-            logger.warning(f"无效路径，已拒绝: {original}")
-            return None
+    async def unreferenced_danmaku(
+        self, paths: set[Path], episodes: dict[int, str], local: list[str],
+    ) -> set[Path]:
+        """同一轮清理只建一次身份索引；检查失败时不返回部分结果。"""
+        def check() -> set[Path]:
+            index = ReferenceIndex(episodes, local, CONFIG_DIR, DANMAKU_BASE_DIR)
+            return {path for path in paths if not index.references(path)}
+
+        return await asyncio.to_thread(check)
 
     # ==================== 读取 ====================
 
@@ -1148,4 +1170,3 @@ def get_file_storage_service() -> FileStorageService:
     if _file_storage_service is None:
         _file_storage_service = FileStorageService()
     return _file_storage_service
-

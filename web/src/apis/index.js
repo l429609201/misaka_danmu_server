@@ -24,6 +24,7 @@ export const getReleaseHistory = (limit = 10) =>
 
 /** 获取 Docker 状态 */
 export const getDockerStatus = () => api.get('/api/ui/docker/status')
+export const getNativeStatus = () => api.get('/api/ui/config/native/status')
 
 /** 获取容器资源使用统计 */
 export const getDockerStats = () => api.get('/api/ui/docker/stats')
@@ -808,6 +809,7 @@ export const getEpisodes = data => {
   return api.get(`/api/ui/library/source/${data.sourceId}/episodes`, {
     page: data.page,
     pageSize: data.pageSize,
+    danmakuLocked: data.danmakuLocked,
   })
 }
 
@@ -822,9 +824,15 @@ export const manualImportEpisode = data =>
 export const deleteAnimeEpisode = data =>
   api.post('/api/ui/library/episodes/delete-bulk', { episodeIds: data.episodeIds, deleteFiles: data.deleteFiles !== false })
 
-/** 刷新集弹幕 */
-export const refreshEpisodeDanmaku = data =>
-  api.post(`/api/ui/library/episode/${data.id}/refresh`)
+/** 单集和批量共用同一个设置接口，解锁不触发刷新。 */
+export const setEpisodeDanmakuLock = ({ episodeIds, locked }) =>
+  api.patch('/api/ui/episodes/danmaku-lock', { episodeIds, locked })
+
+/** 仅明确确认解锁时传入看到的锁版本，避免覆盖后来重新加的锁。 */
+export const refreshEpisodeDanmaku = ({ id, unlockAndRefresh, lockVersion }) => {
+  const query = unlockAndRefresh ? `?unlockAndRefresh=true&lockVersion=${encodeURIComponent(lockVersion)}` : ''
+  return api.post(`/api/ui/library/episode/${id}/refresh${query}`)
+}
 
 /** 批量刷新集弹幕 */
 export const refreshEpisodesBulk = data =>
@@ -887,7 +895,11 @@ export const refreshControlApiKey = () =>
   api.post('/api/ui/config/externalApiKey/regenerate')
 
 /** apikey 访问日志 */
-export const getControlApiKeyLog = () => api.get('api/ui/external-logs')
+export const getControlApiKeyLog = () => api.get('/api/ui/external-logs')
+
+/** 使用当前登录身份查询单次任务，不向页面注入外部控制密钥。 */
+export const getTaskDiagnostic = (action, taskId, cursor, signal) =>
+  api.post('/api/ui/diagnostic', { action, arguments: { taskId, cursor } }, { signal, timeout: 5000 })
 
 /** 识别词管理 */
 export const getRecognition = () =>
@@ -1356,6 +1368,7 @@ export const matchTrace = (data) => api.post('/api/ui/debug/match-trace', data)
 export const getScraperHealthStats = () => api.get('/api/ui/system-health/scraper-stats')
 export const resetScraperHealthStats = () => api.post('/api/ui/system-health/scraper-stats/reset')
 export const getSystemHealthSummary = () => api.get('/api/ui/system-health/summary')
+export const getSetupStatus = () => api.get('/api/ui/system-health/setup')
 export const getDashboardOverview = () => api.get('/api/ui/dashboard/overview')
 export const getConfigScore = () => api.get('/api/ui/system-health/config-score')
 export const getAnimePriority = () => api.get('/api/ui/system-health/anime-priority')

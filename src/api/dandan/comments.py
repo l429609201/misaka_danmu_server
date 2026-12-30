@@ -13,8 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
 # 薄路由只依赖响应 Schema，不再导入已删除的数据库模型兼容层。
 from src.schemas.dandan import comment as models
 from src.workflows.comments.danmaku_flow import get_comments_for_dandan as workflow_get_comments_for_dandan
-from src.workflows.comments.timing_rules import apply_playback_timing_rules
-from src.workflows.comments.danmaku_flow import scale_playback_response
+from src.workflows.comments.timing_rules import PlaybackTiming, PlaybackTimingError
 from src.utils.danmaku.timing import scale_timestamp
 from src.workflows.comments.external_flow import get_external_comments_from_url as workflow_get_external_comments
 from .route_handler import get_token_from_path, DandanApiRoute
@@ -84,23 +83,12 @@ async def get_comments_for_dandan(
             raise HTTPException(422, str(exc)) from exc
     elif sourceDurationSeconds is not None:
         raise HTTPException(422, "固定偏移不需要片长")
-    result = await workflow_get_comments_for_dandan(
-        episodeId=episodeId,
-        token=token,
-        chConvert=chConvert,
-        fromTime=fromTime,
-        withRelated=withRelated,
-        # 后备流程需要请求上下文来获取会话工厂。
-        request=request,
-        async_mode=async_mode
-    )
     try:
-        if targetDurationSeconds is not None:
-            if sourceDurationSeconds == targetDurationSeconds:
-                return result
-            return scale_playback_response(result, sourceDurationSeconds, targetDurationSeconds)
-        return await apply_playback_timing_rules(result, episodeId, mode=mode,
-                                                offset_seconds=offsetSeconds,
-                                                source_duration_seconds=sourceDurationSeconds)
-    except ValueError as exc:
+        # 校时由流程选择执行时点，避免合并结果在路由再次偏移。
+        return await workflow_get_comments_for_dandan(
+            episodeId=episodeId, token=token, chConvert=chConvert, fromTime=fromTime,
+            withRelated=withRelated, request=request, async_mode=async_mode,
+            timing=PlaybackTiming(mode, offsetSeconds, sourceDurationSeconds, targetDurationSeconds),
+        )
+    except PlaybackTimingError as exc:
         raise HTTPException(422, str(exc)) from exc

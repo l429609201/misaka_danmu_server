@@ -23,8 +23,7 @@ import {
 } from 'antd'
 import { useEffect, useState, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
-import Cookies from 'js-cookie'
-import { fetchEventSource } from '@microsoft/fetch-event-source'
+import { fetchWithSession, openEventStream, subscribeSSE } from '../../../apis/sse'
 import {
   biliLogout,
   getbiliLoginQrcode,
@@ -244,7 +243,7 @@ export const Scrapers = () => {
   const [loading, setLoading] = useState(false)
   const [list, setList] = useState([])
   const [, setActiveItem] = useState(null)
-  const eventSourceRef = useRef(null)
+  const downloadStreamRef = useRef(null)
   // 设置窗口
   const [open, setOpen] = useState(false)
   // 设置类型
@@ -354,52 +353,22 @@ export const Scrapers = () => {
     loadFullReplaceConfig()
 
     // 建立 SSE 日志流, 根据相关事件自动刷新版本信息
-    const token = Cookies.get('danmu_token')
-    if (token) {
-      const abortController = new AbortController()
-      eventSourceRef.current = abortController
-
-      fetchEventSource('/api/ui/logs/stream', {
-        signal: abortController.signal,
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
-        onopen: async response => {
-          if (!response.ok) {
-            throw new Error(`连接失败: ${response.status}`)
-          }
-        },
-        onmessage: event => {
-          const data = event.data || ''
-          if (!data) return
-
-          // 监听与弹幕源加载/重载/还原相关的日志, 自动刷新版本信息
-          if (
-            data.includes('弹幕源') &&
-            (data.includes('成功加载了') || data.includes('成功重载了') || data.includes('成功从备份重载了'))
-          ) {
-            loadVersionInfo()
-          }
-        },
-        onerror: error => {
-          console.error('版本信息 SSE 连接错误:', error)
-          throw error
-        },
-      }).catch(error => {
-        if (error.name !== 'AbortError') {
-          console.error('版本信息 SSE 流错误:', error)
+    const unsubscribe = subscribeSSE('/api/ui/logs/stream', {
+      onmessage: ({ data }) => {
+        if (
+          data.includes('弹幕源') &&
+          (data.includes('成功加载了') || data.includes('成功重载了') || data.includes('成功从备份重载了'))
+        ) {
+          loadVersionInfo()
         }
-      })
-    } else {
-      console.warn('未找到 danmu_token, 跳过版本信息 SSE 监听')
-    }
+      },
+      onerror: error => console.error('版本信息 SSE 连接错误:', error),
+    })
 
     // 清理函数:组件卸载时关闭SSE连接
     return () => {
-      if (eventSourceRef.current) {
-        eventSourceRef.current.abort()
-        eventSourceRef.current = null
-      }
+      unsubscribe()
+      downloadStreamRef.current?.abort()
       // 同时取消下载任务
       if (currentDownloadTaskId.current) {
         cancelScraperDownload(currentDownloadTaskId.current).catch(() => {})
@@ -562,25 +531,22 @@ export const Scrapers = () => {
 
   // 通过 SSE 订阅下载任务进度
   const subscribeDownloadProgress = (taskId) => {
-    const token = Cookies.get('danmu_token')
-    if (!token) {
-      messageApi.error(t('scrapers.noAuthToken'))
-      setLoadingResources(false)
-      return
-    }
+    downloadStreamRef.current?.abort()
+    const controller = new AbortController()
+    downloadStreamRef.current = controller
 
     // 标记任务是否已完成（用于忽略连接断开错误）
     let taskCompleted = false
+    const showManualRestart = () => {
+      messageApi.warning(t('scrapers.manualRestartRequired'), 10)
+      setDownloadProgress(prev => ({ ...prev, visible: false, isRestarting: false }))
+      setLoadingResources(false)
+    }
 
-    fetchEventSource(`/api/ui/scrapers/download/progress/${taskId}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-      onopen: async response => {
-        if (!response.ok) {
-          throw new Error(`连接失败: ${response.status}`)
-        }
+    openEventStream(`/api/ui/scrapers/download/progress/${taskId}`, {
+      signal: controller.signal,
+      onclose: () => {
+        if (!taskCompleted) throw new Error('下载进度流已断开')
       },
       onmessage: event => {
         try {
@@ -617,7 +583,9 @@ export const Scrapers = () => {
               const failedCount = data.failed_count || 0
 
               // 只更新进度显示，完成逻辑统一在 done 消息中处理
-              if (data.need_restart) {
+              if (data.manual_restart) {
+                setDownloadProgress(prev => ({ ...prev, progress: 100, message: t('scrapers.manualRestartRequired') }))
+              } else if (data.need_restart) {
                 setDownloadProgress(prev => ({
                   ...prev,
                   progress: 100,
@@ -704,6 +672,11 @@ export const Scrapers = () => {
               throw new Error('任务完成，停止 SSE')
             }
 
+            // 手动重启不会自动离线，不进入两分钟轮询。
+            if (data.manual_restart) {
+              showManualRestart()
+              throw new Error('任务完成，停止 SSE')
+            }
             // 检查是否需要重启
             if (data.need_restart) {
               messageApi.info(t('scrapers.scraperUpdateDoneRestart'))
@@ -756,9 +729,17 @@ export const Scrapers = () => {
                   await new Promise(resolve => setTimeout(resolve, 1000))
                 }
 
-                // 如果服务一直没停止，可能重启很快，继续等待恢复
+                // SSE 完成后 Docker 仍可能拒绝重启，不能把一直在线误判成恢复成功。
                 if (!serviceWentDown) {
-                  // 服务似乎没有停止，可能重启非常快，继续检测
+                  try {
+                    const status = await fetchWithSession(`/api/ui/scrapers/download/cached-status/${taskId}`, {
+                      signal: AbortSignal.timeout(3000),
+                    })
+                    if (status.ok && (await status.json()).data?.manual_restart) {
+                      showManualRestart()
+                      return
+                    }
+                  } catch { /* 重启过程中查询失败，继续检测恢复。 */ }
                 }
 
                 // 第二阶段：等待服务恢复
@@ -901,9 +882,8 @@ export const Scrapers = () => {
           // SSE 断开时，尝试查询缓存的任务状态（可能是容器重启导致的断开）
 
           // 使用 fetch 直接查询，避免 axios 拦截器的影响
-          const token = Cookies.get('danmu_token')
-          fetch(`/api/ui/scrapers/download/cached-status/${taskId}`, {
-            headers: { Authorization: `Bearer ${token}` }
+          fetchWithSession(`/api/ui/scrapers/download/cached-status/${taskId}`, {
+            signal: controller.signal,
           })
             .then(res => res.json())
             .then(result => {
@@ -916,7 +896,10 @@ export const Scrapers = () => {
                   const skippedCount = data.skipped_count || 0
 
 
-                  if (data.need_restart) {
+                  if (data.manual_restart) {
+                    showManualRestart()
+                    return
+                  } else if (data.need_restart) {
                     // 容器正在重启，不在这里刷新，让 checkServiceReady() 处理
                     setDownloadProgress(prev => ({
                       ...prev,
@@ -994,6 +977,7 @@ export const Scrapers = () => {
               }
             })
             .catch(fetchError => {
+              if (controller.signal.aborted) return
               console.error('查询缓存状态失败:', fetchError)
               // 查询失败，可能是容器正在重启，显示友好提示
               messageApi.warning(t('scrapers.connectionLostRefresh'))
@@ -2069,7 +2053,7 @@ export const Scrapers = () => {
             <div className="mb-2 text-sm text-gray-600">
               {t('scrapers.resourceRepoDesc')}
             </div>
-            <div className={`flex gap-2 ${isMobile ? 'flex-col' : 'flex-row'}`}>
+            <div data-setup="sources" className={`flex gap-2 ${isMobile ? 'flex-col' : 'flex-row'}`}>
               <Input
                 placeholder={t('scrapers.repoUrlPlaceholder')}
                 value={resourceRepoUrl}
@@ -2227,6 +2211,7 @@ export const Scrapers = () => {
                     size="small"
                     danger
                     onClick={async () => {
+                      downloadStreamRef.current?.abort()
                       if (currentDownloadTaskId.current) {
                         try {
                           await cancelScraperDownload(currentDownloadTaskId.current)

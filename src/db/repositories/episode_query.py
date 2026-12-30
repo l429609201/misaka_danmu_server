@@ -33,6 +33,38 @@ class EpisodeQueryRepository:
         """
         self._session = session
 
+    async def list_playback_sources(self, episode_id: int, related: bool) -> List[Dict[str, Any]]:
+        """一次取得播放快照；作品 ID 已固定季度，不以同名或外部编号联表。"""
+        stmt = (
+            select(
+                Episode.id, Episode.episodeIndex, Episode.danmakuFilePath,
+                Episode.fetchedAt, Episode.commentCount, AnimeSource.providerName,
+                Episode.danmakuLocked, Episode.lockVersion,
+                Anime.id.label('animeId'), Anime.title.label('animeTitle'),
+                Anime.season, Anime.imageUrl, Anime.localImagePath,
+            )
+            .select_from(Episode)
+            .join(AnimeSource, AnimeSource.id == Episode.sourceId)
+            .join(Anime, Anime.id == AnimeSource.animeId)
+        )
+        if related:
+            anchor = aliased(Episode)
+            origin = aliased(AnimeSource)
+            # 始终保留显式请求用于单源播放；扩展项只能来自已启用平台。
+            stmt = (
+                stmt.join(origin, origin.animeId == Anime.id)
+                .join(anchor, and_(anchor.sourceId == origin.id, anchor.id == episode_id,
+                                   anchor.episodeIndex == Episode.episodeIndex))
+                .outerjoin(Scraper, Scraper.providerName == AnimeSource.providerName)
+                .add_columns(Scraper.isEnabled)
+                .where(or_(Episode.id == episode_id, Scraper.isEnabled.is_(True)))
+                .order_by(case((Episode.id == episode_id, 0), else_=1), AnimeSource.sourceOrder, Episode.id)
+            )
+        else:
+            stmt = stmt.where(Episode.id == episode_id)
+        result = await self._session.execute(stmt)
+        return [dict(row) for row in result.mappings()]
+
     async def count_by_anime_ids(self, anime_ids: List[int]) -> Dict[int, int]:
         """批量统计作品下所有数据源的分集数，保留重复集数计数。"""
         if not anime_ids:
@@ -49,7 +81,8 @@ class EpisodeQueryRepository:
     async def list_by_anime_id_for_command(self, anime_id: int) -> List[Dict[str, Any]]:
         """按集数排序返回作品的分集快照，供播放器指令选择。"""
         stmt = (
-            select(Episode.id, Episode.title, Episode.episodeIndex, Episode.commentCount)
+            select(Episode.id, Episode.title, Episode.episodeIndex, Episode.commentCount,
+                   Episode.danmakuLocked, Episode.lockVersion)
             .join(AnimeSource, Episode.sourceId == AnimeSource.id)
             .where(AnimeSource.animeId == anime_id)
             .order_by(Episode.episodeIndex)
@@ -65,6 +98,7 @@ class EpisodeQueryRepository:
                 Episode.id.label("episodeId"),
                 Episode.title.label("episodeTitle"),
                 Episode.episodeIndex.label("episodeNumber"), Episode.commentCount,
+                Episode.danmakuLocked, Episode.lockVersion,
                 func.coalesce(Anime.title, "").label("animeTitle"),
                 AnimeSource.animeId,
             )
@@ -179,13 +213,16 @@ class EpisodeQueryRepository:
             "mediaId": source.mediaId,
             "sourceUrl": episode.sourceUrl,
             "danmakuFilePath": episode.danmakuFilePath,
+            "danmakuLocked": episode.danmakuLocked,
+            "lockVersion": episode.lockVersion,
         }
 
     async def get_episodes_by_source(
         self,
         source_id: int,
         page: int = 1,
-        page_size: int = 5000
+        page_size: int = 5000,
+        danmaku_locked: bool | None = None,
     ) -> Dict[str, Any]:
         """
         获取数据源的所有分集（分页）
@@ -196,21 +233,26 @@ class EpisodeQueryRepository:
             source_id: 数据源ID
             page: 页码（从1开始）
             page_size: 每页数量
+            danmaku_locked: 指定锁状态，默认不过滤
 
         Returns:
-            {"list": [...], "total": int, "page": int, "page_size": int}
+            total 为筛选后数量，sourceTotal 和 lockedCount 始终为整个来源的统计。
         """
-        # 查询总数
-        count_stmt = select(func.count()).select_from(Episode).where(Episode.sourceId == source_id)
-        total_result = await self._session.execute(count_stmt)
-        total = total_result.scalar_one()
+        # 同一次聚合取全源数量，避免筛选和翻页改变锁定统计。
+        count_stmt = select(
+            func.count(), func.count(case((Episode.danmakuLocked.is_(True), 1)))
+        ).where(Episode.sourceId == source_id)
+        source_total, locked_count = (await self._session.execute(count_stmt)).one()
+        total = source_total
+        stmt = select(Episode).where(Episode.sourceId == source_id)
+        if danmaku_locked is not None:
+            stmt = stmt.where(Episode.danmakuLocked.is_(danmaku_locked))
+            total = locked_count if danmaku_locked else source_total - locked_count
 
         # 查询分页数据
         offset = (page - 1) * page_size
         stmt = (
-            select(Episode)
-            .where(Episode.sourceId == source_id)
-            .order_by(Episode.episodeIndex)
+            stmt.order_by(Episode.episodeIndex)
             .limit(page_size)
             .offset(offset)
         )
@@ -226,11 +268,15 @@ class EpisodeQueryRepository:
                     "sourceUrl": ep.sourceUrl,
                     "danmakuFilePath": ep.danmakuFilePath,
                     "commentCount": ep.commentCount or 0,
+                    "danmakuLocked": ep.danmakuLocked,
+                    "lockVersion": ep.lockVersion,
                     "fetchedAt": ep.fetchedAt.isoformat() if ep.fetchedAt else None,
                 }
                 for ep in episodes
             ],
             "total": total,
+            "lockedCount": locked_count,
+            "sourceTotal": source_total,
             "page": page,
             "page_size": page_size,
         }
@@ -410,6 +456,8 @@ class EpisodeQueryRepository:
                 "episodeNumber": row.Episode.episodeIndex,
                 "animeTitle": row.animeTitle,
                 "commentCount": row.Episode.commentCount or 0,
+                "danmakuLocked": row.Episode.danmakuLocked,
+                "lockVersion": row.Episode.lockVersion,
             }
             for row in rows
         ]
@@ -421,6 +469,9 @@ class EpisodeQueryRepository:
         episode_number: Optional[int] = None,
         season_number: Optional[int] = None,
         anime_id: Optional[int] = None,
+        *,
+        candidate_ids: Optional[List[int]] = None,
+        first_only: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         按作品标题（含别名）、可选集数/季度检索库内分集，供弹弹 /search/episodes 使用。
@@ -439,6 +490,8 @@ class EpisodeQueryRepository:
                 Anime.type.label("type"),
                 Anime.imageUrl.label("imageUrl"),
                 Anime.createdAt.label("startDate"),
+                # 同一作品、同一平台也可能对应多个媒体条目，分集须按实际来源归组。
+                AnimeSource.id.label("sourceId"),
                 Episode.id.label("episodeId"),
                 Episode.episodeIndex.label("episodeIndex"),
                 # 电影只有一集，用"<源> 源"区分多源，与旧版展示保持一致
@@ -470,6 +523,10 @@ class EpisodeQueryRepository:
         if anime_id is not None:
             stmt = stmt.where(Anime.id == anime_id)
 
+        # 作品搜索仅判定候选中是否有目标集，不逐作品取回全部匹配记录。
+        if candidate_ids is not None:
+            stmt = stmt.where(Anime.id.in_(candidate_ids))
+
         # 去掉空格并统一全角冒号后做包含匹配，兼容"进击的巨人：最终季"等写法
         normalized_like_title = f"%{clean_title.replace('：', ':').replace(' ', '')}%"
         stmt = stmt.where(or_(*[
@@ -479,7 +536,10 @@ class EpisodeQueryRepository:
                 AnimeAlias.aliasCn1, AnimeAlias.aliasCn2, AnimeAlias.aliasCn3,
             )
         ]))
-        stmt = stmt.order_by(func.length(Anime.title), Scraper.displayOrder, Episode.episodeIndex)
+        if first_only:
+            stmt = stmt.limit(1)
+        else:
+            stmt = stmt.order_by(func.length(Anime.title), Scraper.displayOrder, Episode.episodeIndex)
         result = await self._session.execute(stmt)
         return [dict(row) for row in result.mappings().all()]
 
@@ -575,6 +635,8 @@ class EpisodeQueryRepository:
                 AnimeSource.mediaId,
                 Episode.providerEpisodeId,
                 Episode.danmakuFilePath,
+                Episode.danmakuLocked,
+                Episode.lockVersion,
                 Episode.episodeIndex
             )
             .join(AnimeSource, Episode.sourceId == AnimeSource.id)

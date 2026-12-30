@@ -3,7 +3,7 @@
 import time
 from datetime import timedelta
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -38,6 +38,11 @@ class BangumiOAuthProvider(OAuthProvider):
     async def authorize_url(self, redirect_uri: str, state: str) -> str:
         """生成平台授权地址，state 由通用服务持有。"""
         config = await self._config()
+        # 使用与前端相同的完整地址绑定 state，避免配置变更后发起错误的授权。
+        saved = await get_config_service().get("bangumiRedirectUri", "")
+        parsed = urlsplit(redirect_uri)
+        if (saved and saved != redirect_uri) or not parsed.path.endswith("/bgm-oauth-callback") or parsed.query:
+            raise ValueError("请检查并保存 Bangumi 回调地址")
         return "https://bgm.tv/oauth/authorize?" + urlencode({"client_id": config["client_id"],
             "response_type": "code", "redirect_uri": redirect_uri, "state": state})
 
@@ -53,10 +58,12 @@ class BangumiOAuthProvider(OAuthProvider):
                 "client_secret": config["client_secret"], "code": code, "redirect_uri": payload["redirect_uri"]})
             response.raise_for_status()
             token = response.json()
-            response = await client.get("https://api.bgm.tv/v0/me", headers={"Authorization": f"Bearer {token['access_token']}"})
+            response = await client.get("https://api.bgm.tv/v0/me", headers={"Authorization": f"Bearer {token['access_token']}", "User-Agent": "DanmuApiServer/1.0"})
             response.raise_for_status()
             user = response.json()
-        avatar = user.get("avatar", {}).get("large")
+        if not user.get("id"):
+            raise ValueError("Bangumi 未返回有效用户 ID")
+        avatar = (user.get("avatar") or {}).get("large")
         if avatar and avatar.startswith("//"):
             avatar = "https:" + avatar
         return {"accessToken": token["access_token"], "refreshToken": token.get("refresh_token"),
@@ -80,8 +87,8 @@ class BangumiOAuthProvider(OAuthProvider):
     async def refresh(self, credentials: dict[str, Any]) -> dict[str, Any]:
         """使用授权时的回调地址轮换凭证。"""
         config = await self._config()
-        if not credentials.get("redirectUri"):
-            raise ValueError("授权记录缺少回调地址，请重新授权")
+        if not credentials.get("redirectUri") or credentials["redirectUri"] == "https://danmu-api.misaka10876.top":
+            raise ValueError("需要使用自己的 Bangumi 应用重新授权")
         async with httpx.AsyncClient(timeout=30, proxy=config["proxy"]) as client:
             response = await client.post("https://bgm.tv/oauth/access_token", data={
                 "grant_type": "refresh_token", "client_id": config["client_id"],

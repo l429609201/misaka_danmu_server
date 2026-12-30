@@ -13,7 +13,7 @@ Skill 管理器（参考 MoviePilot v3 设计）
        name: import-anime-batch
        version: 1
        description: 何时该用这个技能（给 LLM 判断触发时机）
-       allowed-tools: search_media import_selected
+       allowed-tools: operation_catalog library_operation
        enabled: true
        ---
        # 正文：详细操作步骤/流程/注意事项（给 LLM 当作业指导书）

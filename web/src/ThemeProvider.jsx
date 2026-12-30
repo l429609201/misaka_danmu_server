@@ -263,7 +263,8 @@ export function ThemeProvider({ children }) {
 
   // 初始化：若 localStorage 没有壁纸地址，从后端获取默认值
   useEffect(() => {
-    if (localStorage.getItem('wallpaperUrl')) return
+    // 首次安装尚无数据库，不能请求鉴权配置。
+    if (location.pathname === '/initialize' || localStorage.getItem('wallpaperUrl')) return
     getConfig('wallpaperAcgUrl').then(res => {
       const url = res?.data?.value || ''
       if (url) {

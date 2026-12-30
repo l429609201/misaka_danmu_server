@@ -3,6 +3,7 @@ import { ErrorFallback } from '../components/ErrorFallback.jsx'
 import { Outlet } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { Header, getSidebarWidth } from './Header.jsx'
+import HealthCenter from '@/pages/home/components/HealthOverview'
 import { AssistantWidget } from '../components/assistant/AssistantWidget.jsx'
 import { useAtomValue, useSetAtom } from 'jotai'
 import { isMobileAtom, userinfoAtom, sidebarCollapsedAtom } from '../../store/index.js'
@@ -76,7 +77,7 @@ export const Layout = () => {
           </div>
         </div>
       ) : (
-        <>
+        <HealthCenter>
           <Header />
           <div
             className={classNames({
@@ -94,7 +95,7 @@ export const Layout = () => {
           </div>
           {/* 全局看板娘助手：认证通过后挂载，全站右下角可用 */}
           <AssistantWidget />
-        </>
+        </HealthCenter>
       )}
     </ErrorBoundary>
   )

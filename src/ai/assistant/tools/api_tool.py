@@ -1,22 +1,22 @@
 """
-御坂助手 · API 网关工具（call_api / list_api_operations）
+御坂助手 · 只读控制领域与站内专用 UI 白名单
 ------------------------------------------------------------
-对齐 MoviePilot v3 `app/agent/tools/impl/api.py` 的单一网关设计：
-不再为每个业务功能手写一个工具，而是由 AI 提交 operation_id + 结构化参数，
-网关解析成固定的方法与路径，走内部 ASGI 调用复用路由层全部业务校验。
-
-带来的差别：后端新增接口后，只需在 api_gateway/policy.py 加一条白名单，
-助手立即可用，无需再写 Python 工具函数。
+控制领域仅调用应用注入的共享分发器，不透传凭据，不回调 HTTP。
+订阅、日历等未纳入外部控制的专用操作仍经固定 UI 路由及确认卡执行。
 
 安全边界：
-- AI 只能提交 operation_id，不能提交 URL、HTTP 方法、认证头或令牌。
+- AI 只提交短动作或站内白名单 operation_id，不接收 URL、HTTP 方法、认证头或令牌作为路由。
 - 未在白名单登记的 operation 一律拒绝（默认拒绝原则）。
 - 写操作权限为 WRITE，由 agent 先向用户说明再执行。
 - 返回值仍走 registry 的 sanitize_output 出口脱敏。
 """
 
-import logging
-from typing import Any, Dict
+import re
+from functools import partial
+from typing import Any, Awaitable, Callable, Dict
+
+from src.core.config import settings
+from src.schemas.auth import User
 
 from ..api_gateway import (
     ApiExecutionError,
@@ -30,27 +30,74 @@ from ..api_gateway import (
 from ..security_gateway import ToolPermission
 from .base import Tool, registry
 
-logger = logging.getLogger(__name__)
+VisibleDomains = Callable[[str, bool], dict[str, str]]
+Dispatch = Callable[..., Awaitable[dict]]
+_DOMAIN_LABELS = {
+    "catalog": "操作目录：list 按关键词查摘要，describe 按 domain 和 action 查单项契约",
+    "library": "媒体库作品、来源和分集", "task": "后台任务及执行状态",
+    "scheduler": "定时任务和最近结果", "diagnostic": "性能、下载分段、来源与 Rust 诊断",
+    "scraper": "弹幕源状态", "system": "系统设置摘要", "danmaku": "分集弹幕摘要",
+}
 
 
-def _build_operation_catalog() -> str:
-    """把白名单操作拼成给 AI 看的操作目录（进入工具描述）。"""
-    lines = []
-    for op in list_exposed_operations():
-        label = EFFECT_LABELS.get(op.effect, "操作")
-        mark = "⚠️不可逆" if is_destructive(op.effect) else label
-        lines.append(f"- `{op.operation_id}`（{mark}）：{op.summary}")
-    return "\n".join(lines)
+def _admin(context: dict) -> bool | None:
+    """只接受站内鉴权产生的用户对象；身份缺失或会话归属不符时拒绝。"""
+    user = context.get("current_user")
+    if not isinstance(user, User) or context.get("owner_id") != user.id:
+        return None
+    return user.username == (settings.admin.initial_user or "admin")
+
+
+def _visible(discover: VisibleDomains, domain: str, name: str, context: dict) -> bool:
+    admin = _admin(context)
+    return admin is not None and discover("ai", admin).get(domain) == name
+
+
+async def _dispatch(dispatch: Dispatch, domain: str, payload: dict, context: dict) -> dict:
+    """固定渠道和领域，动作权限及业务参数由共享注册表再次校验。"""
+    admin = _admin(context)
+    if admin is None:
+        return {"error": "需要站内登录"}
+    action = payload.get("action")
+    if (set(payload) != {"action", "arguments"} or not isinstance(action, str)
+            or not re.fullmatch(r"[a-z][a-zA-Z0-9]*", action)
+            or not isinstance(payload["arguments"], dict)):
+        return {"error": "仅接受短 action 与 arguments 对象，请按操作目录修正参数"}
+    return await dispatch(domain, action, payload["arguments"], channel="ai", admin=admin)
+
+
+def register_api_gateway_tools(visible_domains: VisibleDomains, dispatch: Dispatch) -> None:
+    """由应用入口注入领域目录和执行器；只注册 AI 渠道有权发现的只读入口。"""
+    for domain, name in visible_domains("ai", True).items():
+        label = _DOMAIN_LABELS[domain]
+        registry.register(Tool(
+            name=name, description=f"只读查询{label}",
+            parameters={
+                "type": "object", "additionalProperties": False,
+                "required": ["action", "arguments"],
+                "properties": {
+                    "action": {"type": "string", "pattern": "^[a-z][a-zA-Z0-9]*$"},
+                    "arguments": {"type": "object"},
+                },
+            },
+            permission=ToolPermission.READ_ONLY,
+            domain_visible=partial(_visible, visible_domains, domain, name),
+            executor=partial(_dispatch, dispatch, domain),
+            running_label=f"正在查询{label.split('：')[0]}",
+        ))
 
 
 async def _list_api_operations(
     arguments: Dict[str, Any], context: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """列出全部可用 operation 及其参数说明，供 AI 选择正确的操作与参数。"""
-    keyword = (arguments.get("keyword") or "").strip().lower()
+    """按需查询专用操作，禁止空关键词一次性拉取完整目录。"""
+    keyword = arguments.get("keyword")
+    if not isinstance(keyword, str) or not keyword.strip():
+        return {"error": "缺少查询关键词"}
+    keyword = keyword.strip().lower()
     items = []
     for op in list_exposed_operations():
-        if keyword and keyword not in op.operation_id.lower() and keyword not in op.summary.lower():
+        if keyword not in op.operation_id.lower() and keyword not in op.summary.lower():
             continue
         items.append({
             "operationId": op.operation_id,
@@ -145,21 +192,20 @@ async def _call_api(arguments: Dict[str, Any], context: Dict[str, Any]) -> Dict[
     return payload
 
 
-def register_api_gateway_tools() -> None:
-    """注册 API 网关工具：list_api_operations（只读）+ call_api（按操作分级）。"""
+def register_ui_tools() -> None:
+    """注册非外部控制的 UI 白名单工具，按需查询，不内联目录。"""
     registry.register(Tool(
         name="list_api_operations",
         description=(
-            "列出助手可以代为执行的系统操作清单（operationId + 参数说明）。"
-            "当用户要求你「帮我创建/修改/删除某项配置」，而你不确定有没有对应操作、"
-            "或不确定参数怎么传时，先调此工具查询，不要直接回答做不到。"
+            "按关键词查站内专用操作及参数（订阅、日历、媒体服务器等），不含控制领域。"
         ),
         parameters={
             "type": "object",
+            "required": ["keyword"],
             "properties": {
                 "keyword": {
                     "type": "string",
-                    "description": "按关键词过滤（如 token、配置），留空则返回全部",
+                    "description": "按关键词过滤（如订阅、日历）",
                 },
             },
         },
@@ -170,10 +216,7 @@ def register_api_gateway_tools() -> None:
     registry.register(Tool(
         name="call_api",
         description=(
-            "执行一个系统操作（走内部接口，复用后台的全部校验规则）。"
-            "你只能提交 operation_id 与结构化参数，不能提交 URL 或 HTTP 方法。\n"
-            "涉及写入、修改、删除的操作会先暂停并等待用户在确认卡上明确授权。\n\n"
-            "当前可用操作：\n" + _build_operation_catalog()
+            "仅执行 list_api_operations 返回的站内专用操作，写入须经确认卡；不可代调控制领域。"
         ),
         parameters={
             "type": "object",
@@ -184,7 +227,7 @@ def register_api_gateway_tools() -> None:
                 },
                 "path_params": {
                     "type": "object",
-                    "description": "路径参数，如 {\"token_id\": 3}",
+                    "description": "路径参数",
                 },
                 "query": {
                     "type": "object",

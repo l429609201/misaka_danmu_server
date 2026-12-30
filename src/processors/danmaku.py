@@ -19,7 +19,8 @@ from typing import List, Dict, Any, Optional, Tuple
 from src.core.env import is_docker_environment
 from src.services.file_storage_service import get_file_storage_service
 from src.utils.misc.common import handle_danmaku_likes
-from src.utils.danmaku.xml_generator import generate_xml_from_comments, normalize_p_attr
+from src.services.rust_acceleration_service import get_rust_acceleration_service
+from src.utils.danmaku.p_fields import normalize_p_attr
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +97,7 @@ class DanmakuProcessor:
         add_source_tag: bool = True
     ) -> str:
         """委托共享生成器输出九段 XML，保留处理器原有公共参数。"""
-        return generate_xml_from_comments(
+        return get_rust_acceleration_service().generate_xml(
             comments, episode_id, provider_name, chat_server,
             source_tag='' if add_source_tag else None,
         )

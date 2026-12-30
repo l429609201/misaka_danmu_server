@@ -36,7 +36,9 @@ from fastapi import HTTPException
 
 # ✅ 统一在文件头部导入 ORM 模型
 from src.db import orm_models
-from src.db.database import get_db_session
+from src.core.config import DatabaseConfig
+from src.db.database import get_db_session, probe_installation
+from src.utils.diagnostics.task_exceptions import DanmakuLocked
 
 # ✅ 改为从 src.db.repositories 导入（新实现）
 from src.db.repositories import (
@@ -153,6 +155,12 @@ class DatabaseService:
     ```
     """
 
+    @staticmethod
+    async def probe_setup(config: DatabaseConfig) -> bool:
+        """在全局会话工厂创建前，用独立短连接确认已有用户。"""
+        async with asyncio.timeout(10):
+            return await probe_installation(config)
+
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]):
         """
         初始化数据库服务
@@ -242,6 +250,8 @@ class DatabaseService:
                     logger.exception("事务回滚未确认完成，禁止自动恢复关联文件")
                 if commit_started:
                     logger.error("数据库提交结果未知，需核查数据库及关联文件", exc_info=True)
+                elif isinstance(exc, DanmakuLocked):
+                    logger.debug('锁定保护跳过本次写入：%s', exc)
                 elif isinstance(exc, HTTPException):
                     logger.debug("事务业务异常：%s", exc.detail)
                 elif exc.__class__.__name__ == "RateLimitExceededError":
