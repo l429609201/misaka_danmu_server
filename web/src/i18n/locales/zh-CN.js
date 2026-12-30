@@ -4494,8 +4494,8 @@ export default {
     tabApiDoc: '领域 API',
 
     // ApiDoc.jsx
-    apiDocTitle: '领域接口与示例',
-    apiDocLink: '文档链接',
+    apiDocTitle: 'API 文档',
+    apiDocLink: '新窗口打开文档',
 
     // ApiKey.jsx
     apiKeyRefreshTitle: '刷新API key',

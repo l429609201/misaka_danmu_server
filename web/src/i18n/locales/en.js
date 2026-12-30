@@ -3951,8 +3951,8 @@ Singer 2024 => {[rules=extra|pure version|preview|behind the scenes]}`,
     tabApiDoc: 'Domain APIs',
 
     // ApiDoc.jsx
-    apiDocTitle: 'Domain APIs and examples',
-    apiDocLink: 'Doc Link',
+    apiDocTitle: 'API Documentation',
+    apiDocLink: 'Open docs in new window',
 
     // ApiKey.jsx
     apiKeyRefreshTitle: 'Refresh API key',

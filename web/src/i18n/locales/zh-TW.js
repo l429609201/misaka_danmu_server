@@ -3945,8 +3945,8 @@ export default {
     tabApiDoc: '領域 API',
 
     // ApiDoc.jsx
-    apiDocTitle: '領域介面與範例',
-    apiDocLink: '文件連結',
+    apiDocTitle: 'API 文件',
+    apiDocLink: '在新視窗開啟文件',
 
     // ApiKey.jsx
     apiKeyRefreshTitle: '重新整理API key',
