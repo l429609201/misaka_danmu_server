@@ -1,14 +1,16 @@
 //! 仅返回原始索引或格式化字段，随机选择和对象构造留给 Python。
 #[cfg(feature = "python")]
-use regex::RegexBuilder;
+use crate::plan::LastPlan;
+#[cfg(feature = "python")]
+use regex::{Regex, RegexBuilder};
 
-pub fn sample(attrs: &[String], target: usize) -> Option<Vec<usize>> {
+pub fn sample(attrs: &[impl AsRef<str>], target: usize) -> Option<Vec<usize>> {
     if target >= attrs.len() || target == 0 {
         return None;
     }
     let mut times = Vec::with_capacity(attrs.len());
     for (i, p) in attrs.iter().enumerate() {
-        let t = p.split(',').next()?.parse::<f64>().ok()?;
+        let t = p.as_ref().split(',').next()?.parse::<f64>().ok()?;
         if !t.is_finite() {
             return None;
         }
@@ -51,13 +53,12 @@ pub fn sample(attrs: &[String], target: usize) -> Option<Vec<usize>> {
 }
 
 pub fn output(p: &str) -> Option<String> {
-    let normalized = crate::danmaku::normalize(p, None, None)?;
-    let mut f = normalized.split(',');
-    let mut s = format!("{},{},{}", f.next()?, f.next()?, f.nth(1)?);
-    let tag = f.nth(2)?;
-    if tag.starts_with('[') {
+    // 所有字段仍需校验，但不再生成并拆分九段中间字符串。
+    let f = crate::danmaku::fields(p, None, None)?;
+    let mut s = format!("{},{},{}", f.time, f.mode, f.color);
+    if f.tag.starts_with('[') {
         s.push(',');
-        s.push_str(tag);
+        s.push_str(&f.tag);
     }
     Some(s)
 }
@@ -88,12 +89,12 @@ pub fn repeats(texts: &[String], threshold: u64) -> Option<Vec<usize>> {
 }
 
 /// 单项和组合播放共用同一字面量匹配规则，保留采样后的顺序。
-pub fn retain_literals(indices: &mut Vec<usize>, texts: &[String], words: &[String]) {
+pub fn retain_literals(indices: &mut Vec<usize>, texts: &[impl AsRef<str>], words: &[String]) {
     retain_counted(indices, texts, words, None);
 }
 pub fn retain_counted(
     indices: &mut Vec<usize>,
-    texts: &[String],
+    texts: &[impl AsRef<str>],
     words: &[String],
     counter: Option<&crate::ProgressCounter>,
 ) {
@@ -105,23 +106,27 @@ pub fn retain_counted(
     };
     // 多词合成一次匹配；限制编译内存，超限或无正则依赖时沿用逐词查找。
     #[cfg(feature = "python")]
-    if words.len() > 1 && words.iter().map(String::len).sum::<usize>() <= 4096 {
-        let pattern = words
-            .iter()
-            .map(|w| regex::escape(w))
-            .collect::<Vec<_>>()
-            .join("|");
-        if let Ok(re) = RegexBuilder::new(&pattern).size_limit(1 << 20).build() {
+    if (2..=4096).contains(&words.len()) && words.iter().map(String::len).sum::<usize>() <= 4096 {
+        // 按完整词序列比较，避免转义及分隔符歧义。单词仍用 contains。
+        static LAST: LastPlan<Vec<String>, Regex> = LastPlan::new();
+        if let Some(re) = LAST.get(words, true, || {
+            let pattern = words
+                .iter()
+                .map(|w| regex::escape(w))
+                .collect::<Vec<_>>()
+                .join("|");
+            RegexBuilder::new(&pattern).size_limit(1 << 20).build().ok()
+        }) {
             indices.retain(|&i| {
                 note();
-                !re.is_match(&texts[i])
+                !re.is_match(texts[i].as_ref())
             });
             return;
         }
     }
     indices.retain(|&i| {
         note();
-        !words.iter().any(|w| texts[i].contains(w))
+        !words.iter().any(|w| texts[i].as_ref().contains(w))
     });
 }
 
@@ -136,10 +141,7 @@ mod tests {
     use super::*;
     #[test]
     fn boundaries() {
-        assert_eq!(
-            sample(&["180".into(), "0".into(), "360".into(), "1".into()], 2),
-            Some(vec![1, 0])
-        );
+        assert_eq!(sample(&["180", "0", "360", "1"], 2), Some(vec![1, 0]));
         assert_eq!(
             output("1,1,25,123,0,0,[demo],0,0").unwrap(),
             "1,1,123,[demo]"

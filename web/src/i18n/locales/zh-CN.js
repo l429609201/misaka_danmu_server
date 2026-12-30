@@ -241,7 +241,9 @@ export default {
     title: 'Rust 加速', missing: '组件未安装或不兼容', features: '可用计算能力',
     error: '加速设置保存失败', retry: '组件状态读取失败，点击重试',
     refresh: '刷新加速状态与统计', unavailable: '不可用',
-    statsHint: '统计自当前进程启动后累计。总开关和分项均开启时，不限输入规模，优先使用 Rust。关闭时跳过；组件不可用、输入不支持或执行出错时回退。',
+    statsHint: '自当前进程启动后累计。直接调用 = 命中 + 回退 + 跳过，错误计入回退。组合覆盖不增加子项调用或命中。完整 JSON 解码使用 pydantic-core；路径解码使用项目扩展。',
+    active: 'Rust 加速已启用', inactive: 'Rust 加速未生效', engineHits: '命中引擎', coveredBy: '组合覆盖',
+    external: '外部库解码', externalHint: '独立统计直接解码与兼容回退中的解码，不计入 Rust 命中。B 站 Protobuf 消息解码不等于字段提取。',
     calls: '调用', hits: '命中', fallbacks: '回退', errors: '错误',
     skipped: '跳过', time: '原生总耗时',
     providerCalls: '各来源调用次数',
@@ -262,6 +264,7 @@ export default {
       filter_regex: '正则表达式过滤', repeat_indices: '重复弹幕检测', format_output: '播放器输出格式化',
     },
     reasons: {
+      prefer_reference: '优先使用参考实现', exception: '结果转换异常',
       disabled: '总开关关闭', operation_disabled: '分项关闭', component_disabled: '组合步骤关闭', not_needed: '无需处理',
       missing_extension: '未加载扩展', missing_operation: '扩展缺少此能力', api_mismatch: '接口版本不符', error: '原生调用出错',
       unsupported: '原生不支持', unsupported_input: '输入不兼容', unsupported_regex: '规则不兼容', explicit_format: '指定解析协议',

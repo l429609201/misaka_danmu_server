@@ -1,7 +1,7 @@
 """显式批量调用，None 表示不支持本次输入，空列表表示成功。"""
 from typing import Any
 
-from .runtime import mark, resolve
+from .runtime import mark, resolve, supports_compact_xml
 
 
 def generate_xml(comments: list[dict[str, Any]], episode_id: int, provider: str | None,
@@ -11,6 +11,9 @@ def generate_xml(comments: list[dict[str, Any]], episode_id: int, provider: str 
     if func is None or not provider or not server or type(episode_id) is not int or type(comments) is not list:
         return None
     try:
+        # 新扩展按批读取字典，旧版仍使用原三元组协议。
+        if supports_compact_xml():
+            return func(comments, episode_id, provider, server, tag, compact=True)
         rows = [(c.get('p'), c.get('m', ''), str(c['cid']) if c.get('cid') is not None else None)
                 for c in comments]
         return func(rows, episode_id, provider, server, tag)
@@ -25,6 +28,8 @@ def parse_xml(content: str) -> list[dict[str, Any]] | None:
     if func is None:
         return None
     try:
+        if supports_compact_xml():
+            return func(content, compact=True)
         rows = func(content)
     except (TypeError, UnicodeError):
         return None

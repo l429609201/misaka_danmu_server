@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar, copy_context
+from functools import partial
 from sys import getsizeof
 from typing import Any, TypeVar
 from weakref import WeakValueDictionary
@@ -100,26 +101,50 @@ async def parsing_payload(data: Any) -> AsyncIterator[None]:
             await lease.acquire()
 
 
-async def process_comment_batch(rows: Any, transform: Callable, *, independent: bool = False) -> Any:
-    """全局去重或排序只做一次；有竞争时独立大列表按连续三片处理。"""
+def _compute_slots() -> asyncio.Semaphore:
     loop = asyncio.get_running_loop()
     slots = _batch_slots.get(id(loop))
     if slots is None:
         slots = _batch_slots[id(loop)] = asyncio.Semaphore(PARSE_CONCURRENCY)
+    return slots
 
-    async def compute(part: Any) -> Any:
-        # 线程已开始时无法强制终止，取消只丢弃本次结果，不派发后续分片。
-        async with slots:
-            return await loop.run_in_executor(_BATCH_POOL, copy_context().run, transform, part)
+
+async def run_compute(fn: Callable[..., _V], /, *args: Any, **kwargs: Any) -> _V:
+    """来源解析、播放及其 Python 回退共用计算线程；取消等待不提前释放执行名额。"""
+    loop = asyncio.get_running_loop()
+    slots = _compute_slots()
+    await slots.acquire()
+    try:
+        future = _BATCH_POOL.submit(copy_context().run, partial(fn, *args, **kwargs))
+    except BaseException:
+        slots.release()
+        raise
+
+    def finished(_: Any) -> None:
+        # 等待方可能已取消并关闭循环，线程完成后不再向已关闭的循环投递。
+        if not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(slots.release)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+
+    future.add_done_callback(finished)
+    return await asyncio.wrap_future(future, loop=loop)
+
+
+async def process_comment_batch(rows: Any, transform: Callable, *, independent: bool = False) -> Any:
+    """全局去重或排序只做一次；有竞争时独立大列表按连续三片处理。"""
+    slots = _compute_slots()
 
     async with parsing_payload(rows):
         if not independent or not isinstance(rows, list) or len(rows) < _SHARD_ROWS or not slots.locked():
-            return await compute(rows)
+            return await run_compute(transform, rows)
         # Python 纯计算受 GIL 限制，分片是为了避免某一集独占执行器，不并发复制三份输入。
         result = []
         for i in range(3):
             part = rows[len(rows) * i // 3:len(rows) * (i + 1) // 3]
-            result.extend(await compute(part))
+            result.extend(await run_compute(transform, part))
         return result
 
 

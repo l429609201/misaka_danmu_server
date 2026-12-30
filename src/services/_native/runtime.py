@@ -1,11 +1,12 @@
 """进程内原生能力、执行策略和固定大小的累计统计，不保存参数或返回对象。"""
 import platform
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import wraps
 from threading import Lock
 from time import perf_counter_ns
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from src.utils.danmaku.progress import current_work
 from src.utils.diagnostics import telemetry
@@ -34,7 +35,61 @@ _operations = _payload_ops + ('generate_xml', 'parse_xml', 'normalize_batch', 's
                'parse_danmaku_xml', 'decode_json', 'decompress', 'parse_filename')
 _disabled: frozenset[str] = frozenset()
 _lock = Lock()
-_stats = {name: dict(hits=0, fallbacks=0, skipped=0, errors=0, ns=0, prepare=0, finish=0, reasons={}, providers={}) for name in _operations}
+_stats = {name: dict(hits=0, fallbacks=0, skipped=0, errors=0, ns=0, prepare=0, finish=0,
+                     reasons={}, providers={}, engineHits={}, coveredBy={}) for name in _operations}
+_decoders = {engine: dict(calls=0, errors=0, providers={})
+             for engine in ('Google Protobuf', 'BeautifulSoup / lxml', 'ElementTree')}
+
+
+def _count_source(counts: dict[str, int], provider: str) -> None:
+    # 仅保存有上限的来源标识，不保存参数、响应正文或消息类型。
+    key = provider if provider in counts or len(counts) < 128 else 'other'
+    counts[key] = counts.get(key, 0) + 1
+
+
+@contextmanager
+def external_decode(engine: str, source: str) -> Iterator[None]:
+    """外部库解码独立计数，不进入扩展能力、命中率或回退分母。"""
+    failed = True
+    try:
+        yield
+        failed = False
+    finally:
+        with _lock:
+            row = _decoders[engine]
+            row['calls'] += 1
+            row['errors'] += int(failed)
+            _count_source(row['providers'], source)
+
+
+def _covered(name: str, engine: str, args: tuple[Any, ...]) -> tuple[str, ...]:
+    # 只登记成功组合中确实走过的分支，不能由开关或能力列表推断调用。
+    if name == 'playback_pipeline' and len(args) in (4, 5):
+        attrs = args[0]
+        limit, words, pattern = args[-3:]
+        if not attrs:
+            return ()
+        steps = ['normalize_batch']
+        if 0 < limit < len(attrs):
+            steps.append('sample_indices')
+        if pattern is not None:
+            steps.append('filter_regex')
+        elif words:
+            steps.append('filter_literals')
+        return tuple(steps)
+    if name == 'extract_json':
+        return ('decode_json',)
+    if name == 'extract_embedded_json' or engine == 'convert_grouped':
+        return ('decode_json', 'extract_json')
+    if name == 'convert_danmaku' and len(args) == 8:
+        return {'json': ('decode_json', 'extract_json'), 'xml': ('extract_xml',),
+                'protobuf': ('extract_protobuf',)}.get(args[1], ())
+    return ()
+
+
+def supports_compact_xml() -> bool:
+    """旧扩展不接受紧凑 XML 参数，仅显式声明支持时启用。"""
+    return getattr(_extension, 'COMPACT_XML', False) is True
 
 
 def set_disabled(names: frozenset[str]) -> None:
@@ -63,6 +118,8 @@ class _Call:
     elapsed: int = 0
     reason: str = 'unsupported_input'
     provider: str | None = None
+    engine: str = 'misaka_danmu_rust'
+    covered: tuple[str, ...] = ()
 
     def publish(self) -> None:
         """一次业务调用只发布一次，耗时包含回退处理，不持有业务数据。"""
@@ -71,21 +128,24 @@ class _Call:
         finish = end - self.start - prepare - self.elapsed
         reason = self.reason
         decision = ('hit' if reason == 'hit' else 'skipped' if reason in
-                    ('disabled', 'operation_disabled', 'not_needed', 'component_disabled') else 'fallback')
+                    ('disabled', 'operation_disabled', 'not_needed', 'component_disabled', 'prefer_reference') else 'fallback')
         with _lock:
             row = _stats[self.name]
             row[{'hit': 'hits', 'skipped': 'skipped', 'fallback': 'fallbacks'}[decision]] += 1
-            row['errors'] += int(reason == 'error')
+            row['errors'] += int(reason in ('error', 'exception'))
             row['ns'] += self.elapsed
             row['prepare'] += prepare
             row['finish'] += finish
             reasons = row['reasons']
             reasons[reason] = reasons.get(reason, 0) + 1
             if self.provider:
-                # 仅累计来源标识，不保存 URL、参数、响应正文或无限增长的标签。
-                counts = row['providers']
-                key = self.provider if self.provider in counts or len(counts) < 128 else 'other'
-                counts[key] = counts.get(key, 0) + 1
+                _count_source(row['providers'], self.provider)
+            if decision == 'hit':
+                engines = row['engineHits']
+                engines[self.engine] = engines.get(self.engine, 0) + 1
+                for step in self.covered:
+                    parents = _stats[step]['coveredBy']
+                    parents[self.name] = parents.get(self.name, 0) + 1
         telemetry.record('rust', operation=self.name, provider=self.provider, size=self.size, decision=decision, reason=reason,
                          nativeMs=self.elapsed / 1e6, prepareMs=prepare / 1e6, finishMs=finish / 1e6,
                          adapterMs=(prepare + finish) / 1e6, fullMs=(end - self.start) / 1e6)
@@ -104,6 +164,11 @@ def tracked(name: str) -> Callable:
             token = _current.set(call)
             try:
                 return fn(*args, **kwargs)
+            except Exception:
+                # 绑定成功但结果转换抛错时，不能发布命中或组合覆盖。
+                if call.reason == 'hit':
+                    call.reason = 'exception'
+                raise
             finally:
                 _current.reset(token)
                 if not call.entered and call.reason not in ('missing_extension', 'api_mismatch', 'missing_operation'):
@@ -121,6 +186,16 @@ def mark(reason: str) -> None:
     call = _current.get()
     if call and call.reason in ('unsupported_input', 'hit'):
         call.reason = reason
+
+
+def compact_playback() -> Callable | None:
+    """新扩展直接返回保留行；调用仍经组合操作的开关和统计。"""
+    return getattr(_extension, 'playback_rows', None)
+
+
+def compact_merge(*, rows: bool = False) -> Callable | None:
+    """按扩展能力选择直接写回或紧凑索引；旧扩展继续使用原有合并策略。"""
+    return getattr(_extension, 'merge_rows' if rows else 'merge_indices', None)
 
 
 def supports_title_ratio() -> bool:
@@ -150,6 +225,10 @@ def resolve(name: str, size: int | None = None, *, implementation: Callable | No
         # 同一项内可复用已有的 Rust 库；组件版本、能力检查及分项开关仍统一生效。
         if implementation is not None:
             func = implementation
+            if name == 'decode_json':
+                call.engine = 'pydantic-core'
+            elif name == 'convert_danmaku' and func is getattr(_extension, 'convert_grouped', None):
+                call.engine = 'convert_grouped'
         def measured(*args: Any, **kwargs: Any) -> Any:
             call.entered = perf_counter_ns()
             try:
@@ -169,13 +248,17 @@ def resolve(name: str, size: int | None = None, *, implementation: Callable | No
                             work.watch(counter, unit)
                             kwargs['counter'] = counter
                 result = func(*args, **kwargs)
+                call.elapsed = perf_counter_ns() - call.entered
                 call.reason = 'hit' if result is not None else 'unsupported'
+                if result is not None and name in ('playback_pipeline', 'extract_json', 'extract_embedded_json', 'convert_danmaku'):
+                    call.covered = _covered(name, call.engine, args)
                 return result
             except (TypeError, ValueError, OverflowError, RuntimeError, OSError):
                 call.reason = 'error'
                 return None
             finally:
-                call.elapsed = perf_counter_ns() - call.entered
+                if not call.elapsed:
+                    call.elapsed = perf_counter_ns() - call.entered
                 if standalone:
                     call.publish()
         return measured
@@ -189,8 +272,10 @@ def status() -> dict[str, Any]:
     supported = [key for key in _operations if getattr(_extension, 'API_VERSION', None) == 1
                  and callable(getattr(_extension, key, None))]
     with _lock:
-        snapshot = {name: dict(row, reasons=row['reasons'].copy(), providers=row['providers'].copy())
+        snapshot = {name: dict(row, reasons=row['reasons'].copy(), providers=row['providers'].copy(),
+                               engineHits=row['engineHits'].copy(), coveredBy=row['coveredBy'].copy())
                     for name, row in _stats.items()}
+        decoders = {name: dict(row, providers=row['providers'].copy()) for name, row in _decoders.items()}
     for name, row in snapshot.items():
         row['calls'] = row['hits'] + row['fallbacks'] + row['skipped']
         native, prepare, finish = row.pop('ns'), row.pop('prepare'), row.pop('finish')
@@ -198,6 +283,6 @@ def status() -> dict[str, Any]:
                    adapterMs=(prepare + finish) / 1e6, fullMs=(native + prepare + finish) / 1e6)
     disabled = _disabled
     return dict(configured=_enabled, available=bool(supported), enabled=_enabled and bool(set(supported) - disabled),
-                architecture=platform.machine(), disabled=sorted(disabled), statistics=snapshot,
+                architecture=platform.machine(), disabled=sorted(disabled), statistics=snapshot, externalDecoders=decoders,
                 api_version=getattr(_extension, 'API_VERSION', None),
                 version=getattr(_extension, 'VERSION', None), capabilities=supported, import_error=_error)

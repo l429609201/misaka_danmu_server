@@ -8,6 +8,7 @@ from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import Message
 
 from src.services._native import payload as native
+from src.services._native.runtime import external_decode
 from src.utils.parsing import payload as tools
 from src.utils.parsing.scraper_xml import parse_scraper_xml
 
@@ -87,7 +88,8 @@ def parse_payload(data: bytes | str, *, source: str, format: str, operation: str
         if stage:
             stage(f'兼容解析 {format.upper()} 数据', 15 if compression else 0, 30)
     if format == 'html':
-        tree = BeautifulSoup(data, 'lxml')
+        with external_decode('BeautifulSoup / lxml', source):
+            tree = BeautifulSoup(data, 'lxml')
         if operation == 'decode':
             return tree
         if operation == 'extract':
@@ -105,7 +107,9 @@ def parse_payload(data: bytes | str, *, source: str, format: str, operation: str
         if not isinstance(cls, type) or not issubclass(cls, Message) or not isinstance(data, bytes):
             raise ValueError('需要 Protobuf 消息类和字节输入')
         message = cls()
-        message.ParseFromString(data)
+        # 具体实现由 Google Protobuf 运行环境决定，不假定 upb，也不算作 Rust 字段提取。
+        with external_decode('Google Protobuf', source):
+            message.ParseFromString(data)
         if operation == 'decode':
             return message
         value = tools.lookup(MessageToDict(message, preserving_proto_field_name=True), parts)
@@ -114,7 +118,8 @@ def parse_payload(data: bytes | str, *, source: str, format: str, operation: str
         if protocol:
             return native.xml_comments(text, source=source, skip_admin=options.get('skip_admin', False),
                                  precision=precision, sort=options.get('sort', True), on_records=on_records)
-        root = parse_scraper_xml(text, _LOG)
+        with external_decode('ElementTree', source):
+            root = parse_scraper_xml(text, _LOG)
         if operation == 'decode':
             return root
         if not path or not fields:

@@ -241,7 +241,9 @@ export default {
     title: 'Rust 加速', missing: '元件未安裝或不相容', features: '可用運算功能',
     error: '加速設定儲存失敗', retry: '元件狀態讀取失敗，點擊重試',
     refresh: '重新整理加速狀態與統計', unavailable: '無法使用',
-    statsHint: '統計自目前處理程序啟動後累計。總開關與分項均開啟時，不限輸入規模，優先使用 Rust。關閉時略過；元件無法使用、輸入不支援或執行出錯時回退。',
+    statsHint: '自目前處理程序啟動後累計。直接呼叫 = 命中 + 回退 + 略過，錯誤計入回退。組合涵蓋不增加子項呼叫或命中。完整 JSON 解碼使用 pydantic-core；路徑解碼使用專案擴充套件。',
+    active: 'Rust 加速已啟用', inactive: 'Rust 加速未生效', engineHits: '命中引擎', coveredBy: '組合涵蓋',
+    external: '外部程式庫解碼', externalHint: '獨立統計直接解碼與相容回退中的解碼，不計入 Rust 命中。B 站 Protobuf 訊息解碼不等於欄位擷取。',
     calls: '呼叫', hits: '命中', fallbacks: '回退', errors: '錯誤',
     skipped: '略過', time: '原生總耗時',
     providerCalls: '各來源呼叫次數',
@@ -262,6 +264,7 @@ export default {
       filter_regex: '正規表示式過濾', repeat_indices: '重複彈幕偵測', format_output: '播放器輸出格式化',
     },
     reasons: {
+      prefer_reference: '優先使用參考實作', exception: '結果轉換異常',
       disabled: '總開關關閉', operation_disabled: '分項關閉', component_disabled: '組合步驟關閉', not_needed: '無需處理',
       missing_extension: '未載入擴充套件', missing_operation: '擴充套件缺少此功能', api_mismatch: '介面版本不符', error: '原生呼叫出錯',
       unsupported: '原生不支援', unsupported_input: '輸入不相容', unsupported_regex: '規則不相容', explicit_format: '指定解析協定',

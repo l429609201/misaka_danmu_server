@@ -1,67 +1,123 @@
 //! 声明式批处理只输出所需字段；无法保证与参考实现一致时整批回退。
 use crate::{
     payload::{checked_json, to_python},
+    plan::LastPlan,
     tick, ProgressCounter,
 };
-use prost_reflect::{DescriptorPool, DynamicMessage, ReflectMessage, Value as Proto};
+use prost_reflect::{
+    DescriptorPool, DynamicMessage, FieldDescriptor, MessageDescriptor, ReflectMessage,
+    Value as Proto,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 use scraper::{Html, Selector};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+// 只保留最近一套小型描述；完整字节匹配确保同名协议更新后不会复用旧定义。
+fn descriptor_pool(bytes: &[u8]) -> Option<Arc<DescriptorPool>> {
+    static LAST: LastPlan<Vec<u8>, DescriptorPool> = LastPlan::new();
+    LAST.get(bytes, bytes.len() <= 64 * 1024, || {
+        DescriptorPool::decode(bytes).ok()
+    })
+}
 
 const MAX: usize = 500_000;
 type Fields = Vec<(String, String)>;
-fn specs(fields: &Value) -> Option<Fields> {
-    fields
-        .as_object()?
-        .iter()
-        .map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
-        .collect()
+fn specs(fields: &str) -> Option<Arc<Fields>> {
+    // 此处仅解析通用字符串映射，根路径、格式校验和协议绑定仍属于本次请求。
+    static LAST: LastPlan<String, Fields> = LastPlan::new();
+    LAST.get(fields, fields.len() <= 8192, || {
+        serde_json::from_str::<Value>(fields)
+            .ok()?
+            .as_object()?
+            .iter()
+            .map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect()
+    })
 }
 type Counter<'a> = Option<&'a ProgressCounter>;
-fn get<'a>(mut value: &'a Value, path: &str) -> &'a Value {
-    if !path.is_empty() {
-        for k in path.split('.') {
-            value = &value[k];
-        }
+fn parts(path: &str) -> Vec<&str> {
+    if path.is_empty() {
+        Vec::new()
+    } else {
+        path.split('.').collect()
+    }
+}
+fn get<'a>(mut value: &'a Value, path: &[&str]) -> &'a Value {
+    for &k in path {
+        value = &value[k];
     }
     value
 }
 fn project(root: &Value, path: &str, fields: &Fields, c: Counter) -> Option<Vec<Value>> {
-    let rows = get(root, path).as_array()?;
+    let rows = get(root, &parts(path)).as_array()?;
     if rows.len() > MAX {
         return None;
     }
+    let paths: Vec<_> = fields.iter().map(|(k, v)| (k, parts(v))).collect();
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
-        let mut obj = Map::new();
-        for (key, spec) in fields {
-            obj.insert(key.clone(), get(row, spec).clone());
+        let mut obj = Map::with_capacity(fields.len());
+        for (key, spec) in &paths {
+            obj.insert((*key).clone(), get(row, spec).clone());
         }
         out.push(Value::Object(obj));
         tick(c, i, rows.len());
     }
     Some(out)
 }
-// 仅转换选中的 Protobuf 字段，避免生成整棵中间 JSON 以及未请求的嵌套对象。
-fn proto_field(msg: &DynamicMessage, spec: &str) -> Option<Value> {
-    if msg.descriptor().full_name().starts_with("google.protobuf.")
-        && matches!(
-            msg.descriptor().name(),
-            "Any" | "Timestamp" | "Duration" | "Struct" | "ListValue" | "Value" | "FieldMask"
-        )
-    {
-        return None;
+// 同一 repeated 字段内的消息类型相同，按当前批的真实描述解析一次，不跨协议复用字段号。
+enum ProtoStep {
+    Field(FieldDescriptor),
+    Missing,
+    Unsupported,
+}
+fn proto_path(mut desc: MessageDescriptor, mut spec: &str) -> Vec<ProtoStep> {
+    let mut path = Vec::new();
+    loop {
+        if desc.full_name().starts_with("google.protobuf.")
+            && matches!(
+                desc.name(),
+                "Any" | "Timestamp" | "Duration" | "Struct" | "ListValue" | "Value" | "FieldMask"
+            )
+        {
+            path.push(ProtoStep::Unsupported);
+            break;
+        }
+        let (name, rest) = spec.split_once('.').unwrap_or((spec, ""));
+        let Some(field) = desc.get_field_by_name(name) else {
+            path.push(ProtoStep::Missing);
+            break;
+        };
+        let kind = field.kind();
+        path.push(ProtoStep::Field(field));
+        if name == spec {
+            break;
+        }
+        // 只有父字段存在时才触发不兼容回退。
+        let Some(child) = kind.as_message().filter(|_| !rest.is_empty()) else {
+            path.push(ProtoStep::Unsupported);
+            break;
+        };
+        desc = child.clone();
+        spec = rest;
     }
-    let (name, rest) = spec.split_once('.').unwrap_or((spec, ""));
-    if !msg.has_field_by_name(name) {
+    path
+}
+fn proto_field(msg: &DynamicMessage, path: &[ProtoStep]) -> Option<Value> {
+    let (field, rest) = path.split_first()?;
+    let field = match field {
+        ProtoStep::Missing => return Some(Value::Null),
+        ProtoStep::Unsupported => return None,
+        ProtoStep::Field(field) => field,
+    };
+    if !msg.has_field(field) {
         return Some(Value::Null);
     }
-    let v = msg.get_field_by_name(name)?;
-    if name != spec {
-        if rest.is_empty() {
-            return None;
-        }
+    let v = msg.get_field(field);
+    if !rest.is_empty() {
         return proto_field(v.as_message()?, rest);
     }
     Some(match v.as_ref() {
@@ -89,12 +145,20 @@ fn protobuf(
             Proto::Message(child) => msg = child,
             Proto::List(rows) if parts.peek().is_none() && rows.len() <= MAX => {
                 let total = rows.len();
+                if total == 0 {
+                    return Some(Vec::new());
+                }
+                let desc = rows.first()?.as_message()?.descriptor();
+                let paths: Vec<_> = fields
+                    .iter()
+                    .map(|(key, spec)| (key, proto_path(desc.clone(), spec)))
+                    .collect();
                 let mut out = Vec::with_capacity(total);
                 for (i, row) in rows.into_iter().enumerate() {
-                    let mut obj = Map::new();
+                    let mut obj = Map::with_capacity(fields.len());
                     let item = row.as_message()?;
-                    for (key, spec) in fields {
-                        obj.insert(key.clone(), proto_field(item, spec)?);
+                    for (key, spec) in &paths {
+                        obj.insert((*key).clone(), proto_field(item, spec)?);
                     }
                     out.push(Value::Object(obj));
                     tick(c, i, total);
@@ -106,7 +170,19 @@ fn protobuf(
     }
     None
 }
-fn xml(text: &str, path: &str, fields: &Fields, c: Counter) -> Option<Vec<Value>> {
+type Conversion = (String, bool, usize, bool);
+enum Output {
+    Rows(Vec<Value>),
+    Comments(Vec<(String, String)>),
+}
+
+fn xml(
+    text: &str,
+    path: &str,
+    fields: &Fields,
+    c: Counter,
+    conversion: Option<&Conversion>,
+) -> Option<Output> {
     if text.contains("<!")
         || text.contains("xmlns")
         || path.contains("..")
@@ -140,34 +216,87 @@ fn xml(text: &str, path: &str, fields: &Fields, c: Counter) -> Option<Vec<Value>
             return None;
         }
     }
-    let mut out = Vec::with_capacity(nodes.len());
-    for (i, node) in nodes.iter().enumerate() {
-        let mut obj = Map::new();
+    // 字段语法与具体节点无关，仅需校验一次。
+    if !nodes.is_empty()
+        && fields.iter().any(|(_, spec)| {
+            !spec.starts_with('@')
+                && !spec
+                    .chars()
+                    .all(|v| v.is_alphanumeric() || "_-".contains(v))
+        })
+    {
+        return None;
+    }
+    let rows = nodes.iter().enumerate().map(|(i, node)| {
+        let mut obj = Map::with_capacity(fields.len());
         for (key, spec) in fields {
             let val = if let Some(attr) = spec.strip_prefix('@') {
                 node.attribute(attr)
             } else {
-                if !spec
-                    .chars()
-                    .all(|v| v.is_alphanumeric() || "_-".contains(v))
-                {
-                    return None;
-                }
                 node.children()
                     .find(|n| n.has_tag_name(spec.as_str()))
                     .map(|v| v.text().unwrap_or(""))
             };
             obj.insert(key.clone(), Value::from(val));
         }
-        out.push(Value::Object(obj));
-        tick(c, i, nodes.len());
+        if conversion.is_none() {
+            tick(c, i, nodes.len());
+        }
+        Value::Object(obj)
+    });
+    // 融合转换逐行消费投影，避免同时持有整批字段字典和输出。
+    match conversion {
+        Some((source, ms, prec, sort)) if *prec <= 9 => {
+            convert(rows, None, source, *ms, *prec, *sort, c).map(Output::Comments)
+        }
+        None => Some(Output::Rows(rows.collect())),
+        _ => None,
     }
-    Some(out)
 }
+fn parse_selector(s: &str) -> Option<Selector> {
+    if s.len() > 256
+        || !s
+            .chars()
+            .all(|v| v.is_ascii_alphanumeric() || "-_ .#>".contains(v))
+    {
+        return None;
+    }
+    Selector::parse(s).ok()
+}
+
+type HtmlFields = Vec<(String, Option<Selector>, Option<String>)>;
+fn html_fields(fields: &str) -> Option<Arc<HtmlFields>> {
+    static LAST: LastPlan<String, HtmlFields> = LastPlan::new();
+    LAST.get(fields, fields.len() <= 8192, || {
+        let fields: Value = serde_json::from_str(fields).ok()?;
+        let mut specs = Vec::new();
+        for (key, spec) in fields.as_object()? {
+            let child = match spec.get("selector") {
+                Some(v) if !v.as_str()?.is_empty() => Some(parse_selector(v.as_str()?)?),
+                _ => None,
+            };
+            let attr = match spec.get("attr") {
+                None => None,
+                Some(v) => {
+                    let a = v.as_str()?;
+                    if !matches!(a, "id" | "href" | "src" | "title" | "value" | "alt")
+                        && !a.starts_with("data-")
+                    {
+                        return None;
+                    }
+                    Some(a.to_owned())
+                }
+            };
+            specs.push((key.clone(), child, attr));
+        }
+        Some(specs)
+    })
+}
+
 fn html(
     text: &str,
     selector: &str,
-    fields: &Value,
+    fields: &str,
     c: Counter,
     embedded: bool,
     path: &str,
@@ -176,17 +305,8 @@ fn html(
     if text.contains('\0') || text.contains("<table") || text.contains("<template") {
         return None;
     }
-    let parse = |s: &str| {
-        if s.len() > 256
-            || !s
-                .chars()
-                .all(|v| v.is_ascii_alphanumeric() || "-_ .#>".contains(v))
-        {
-            return None;
-        }
-        Selector::parse(s).ok()
-    };
-    let sel = parse(selector)?;
+    static LAST: LastPlan<String, Selector> = LastPlan::new();
+    let sel = LAST.get(selector, selector.len() <= 256, || parse_selector(selector))?;
     let doc = Html::parse_document(text);
     let nodes: Vec<_> = doc
         .select(&sel)
@@ -201,32 +321,13 @@ fn html(
             return None;
         }
         let json = checked_json(node.inner_html().as_bytes(), None)?;
-        return project(&json, path, &specs(fields)?, c);
+        return project(&json, path, specs(fields)?.as_ref(), c);
     }
-    let mut specs = Vec::new();
-    for (key, spec) in fields.as_object()? {
-        let child = match spec.get("selector") {
-            Some(v) if v.as_str()? != "" => Some(parse(v.as_str()?)?),
-            _ => None,
-        };
-        let attr = match spec.get("attr") {
-            None => None,
-            Some(v) => {
-                let a = v.as_str()?;
-                if !matches!(a, "id" | "href" | "src" | "title" | "value" | "alt")
-                    && !a.starts_with("data-")
-                {
-                    return None;
-                }
-                Some(a)
-            }
-        };
-        specs.push((key, child, attr));
-    }
+    let specs = html_fields(fields)?;
     let mut out = Vec::with_capacity(nodes.len());
     for (i, node) in nodes.iter().enumerate() {
-        let mut obj = Map::new();
-        for (key, child, attr) in &specs {
+        let mut obj = Map::with_capacity(specs.len());
+        for (key, child, attr) in specs.iter() {
             let target = match child {
                 Some(s) => node.select(s).next(),
                 None => Some(*node),
@@ -245,17 +346,17 @@ fn html(
                     Value::String(n.text().map(str::trim).collect())
                 }
             };
-            obj.insert((*key).clone(), v);
+            obj.insert(key.clone(), v);
         }
         out.push(Value::Object(obj));
         tick(c, i, nodes.len());
     }
     Some(out)
 }
-fn scalar(v: &Value) -> Option<String> {
+fn scalar(v: &Value) -> Option<Cow<'_, str>> {
     match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(Cow::Borrowed(s)),
+        Value::Number(n) => Some(Cow::Owned(n.to_string())),
         _ => None,
     }
 }
@@ -267,8 +368,8 @@ fn integer(v: &Value, default: i64) -> Option<i64> {
     }
 }
 // JSON 直接按映射读取每一行，不保留第二份记录树。
-fn convert(
-    rows: &[Value],
+fn convert<T: std::borrow::Borrow<Value>>(
+    rows: impl ExactSizeIterator<Item = T>,
     fields: Option<&Fields>,
     source: &str,
     ms: bool,
@@ -281,9 +382,10 @@ fn convert(
         return None;
     }
     let mut result = Vec::with_capacity(total);
+    // 批量转换前只拆一次路径，行内不重复分词。
     let path = |key: &'static str| match fields {
-        None => Some(key),
-        Some(f) => f.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str()),
+        None => Some(vec![key]),
+        Some(f) => f.iter().find(|(k, _)| k == key).map(|(_, v)| parts(v)),
     };
     let (text_path, time_path, id_path, mode_path, size_path, color_path) = (
         path("text")?,
@@ -293,10 +395,12 @@ fn convert(
         path("size"),
         path("color"),
     );
-    for (i, row) in rows.iter().enumerate() {
-        let field = |spec: Option<&str>| spec.map_or(&Value::Null, |key| get(row, key));
-        let text = get(row, text_path);
-        let stamp_value = get(row, time_path);
+    for (i, row) in rows.enumerate() {
+        let row = row.borrow();
+        let field =
+            |spec: &Option<Vec<&str>>| spec.as_deref().map_or(&Value::Null, |key| get(row, key));
+        let text = get(row, &text_path);
+        let stamp_value = get(row, &time_path);
         if stamp_value.is_null() || text.is_null() {
             tick(c, i, total);
             continue;
@@ -306,7 +410,7 @@ fn convert(
             tick(c, i, total);
             continue;
         }
-        let id_value = field(id_path);
+        let id_value = field(&id_path);
         let t = scalar(stamp_value)?.trim().parse::<f64>().ok()? / if ms { 1000. } else { 1. };
         if !t.is_finite() || t.abs() > 1e9 {
             return None;
@@ -326,14 +430,14 @@ fn convert(
         if time != 0. && time.abs() < 0.0001 {
             return None;
         }
-        let mode = integer(field(mode_path), 1)?;
-        let size = integer(field(size_path), 25)?;
-        let color = integer(field(color_path), 16777215)?;
+        let mode = integer(field(&mode_path), 1)?;
+        let size = integer(field(&size_path), 25)?;
+        let color = integer(field(&color_path), 16777215)?;
         if !(1..=9).contains(&mode) || size < 1 || !(0..=16777215).contains(&color) {
             return None;
         }
         let id = if id_value.is_null() {
-            "0".to_owned()
+            Cow::Borrowed("0")
         } else {
             scalar(id_value)?
         };
@@ -365,27 +469,22 @@ fn extract(
     selector: &str,
     descriptor: &[u8],
     message: &str,
-    conversion: Option<(String, bool, usize, bool)>,
+    conversion: Option<Conversion>,
     counter: Counter,
 ) -> PyResult<Option<Py<PyAny>>> {
-    enum Output {
-        Rows(Vec<Value>),
-        Comments(Vec<(String, String)>),
-    }
     let answer = py.detach(|| {
-        let fields: Value = serde_json::from_str(fields).ok()?;
         let scan = if conversion.is_some() { None } else { counter };
         let rows = match format {
             "html" | "embedded_json" => html(
                 std::str::from_utf8(data).ok()?,
                 selector,
-                &fields,
+                fields,
                 scan,
                 format == "embedded_json",
                 path,
             )?,
             _ => {
-                let fields = specs(&fields)?;
+                let fields = specs(fields)?;
                 match format {
                     "json" => {
                         let (ref source, ms, prec, sort) = conversion?;
@@ -394,7 +493,7 @@ fn extract(
                         }
                         let root = checked_json(data, None)?;
                         return Some(Output::Comments(convert(
-                            get(&root, path).as_array()?,
+                            get(&root, &parts(path)).as_array()?.iter(),
                             Some(&fields),
                             source,
                             ms,
@@ -403,9 +502,17 @@ fn extract(
                             counter,
                         )?));
                     }
-                    "xml" => xml(std::str::from_utf8(data).ok()?, path, &fields, scan)?,
+                    "xml" => {
+                        return xml(
+                            std::str::from_utf8(data).ok()?,
+                            path,
+                            &fields,
+                            counter,
+                            conversion.as_ref(),
+                        )
+                    }
                     "protobuf" => {
-                        let pool = DescriptorPool::decode(descriptor).ok()?;
+                        let pool = descriptor_pool(descriptor)?;
                         let msg = DynamicMessage::decode(pool.get_message_by_name(message)?, data)
                             .ok()?;
                         protobuf(msg, path, &fields, scan)?
@@ -416,7 +523,13 @@ fn extract(
         };
         match conversion {
             Some((ref source, ms, prec, sort)) if prec <= 9 => Some(Output::Comments(convert(
-                &rows, None, source, ms, prec, sort, counter,
+                rows.into_iter(),
+                None,
+                source,
+                ms,
+                prec,
+                sort,
+                counter,
             )?)),
             None => Some(Output::Rows(rows)),
             _ => None,

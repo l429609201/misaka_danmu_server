@@ -1,6 +1,10 @@
 use crate::{danmaku, ProgressCounter};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyInt};
+use pyo3::pybacked::PyBackedStr;
+use pyo3::types::{PyBytes, PyDict, PyInt, PyList, PyString};
+
+const XML_BATCH: usize = 8192;
+type XmlRow = (PyBackedStr, PyBackedStr, Option<PyBackedStr>);
 
 #[pyfunction(signature=(attrs,counter=None))]
 fn normalize_batch(
@@ -21,35 +25,111 @@ fn normalize_batch(
     })
 }
 
-#[pyfunction(signature=(rows,episode,provider,server,tag,counter=None))]
+#[pyfunction(signature=(rows,episode,provider,server,tag,counter=None,*,compact=false))]
 fn generate_xml(
     py: Python<'_>,
-    rows: Vec<danmaku::Input>,
+    rows: &Bound<'_, PyAny>,
     episode: u64,
-    provider: String,
-    server: String,
-    tag: Option<String>,
+    provider: &str,
+    server: &str,
+    tag: Option<&str>,
     counter: Option<&ProgressCounter>,
-) -> Option<String> {
-    py.detach(move || {
-        danmaku::generate_counted(&rows, episode, &provider, &server, tag.as_deref(), counter)
-    })
+    compact: bool,
+) -> PyResult<Option<String>> {
+    if !compact {
+        let rows: Vec<XmlRow> = rows.extract()?;
+        return Ok(
+            py.detach(|| danmaku::generate_counted(&rows, episode, provider, server, tag, counter))
+        );
+    }
+    let rows = rows.cast::<PyList>()?;
+    let total = rows.len();
+    let Some(mut writer) = danmaku::XmlWriter::new(total, episode, provider, server, tag, counter)
+    else {
+        return Ok(None);
+    };
+    let p = PyString::new(py, "p");
+    let m = PyString::new(py, "m");
+    let cid = PyString::new(py, "cid");
+    let empty = PyString::new(py, "").into_any();
+    let mut batch = Vec::<XmlRow>::with_capacity(XML_BATCH.min(total));
+    for start in (0..total).step_by(XML_BATCH) {
+        // 每批只锁定不可变字符串，不在释放 GIL 后访问原始容器。
+        for i in start..(start + XML_BATCH).min(total) {
+            let Ok(item) = rows.get_item(i) else {
+                return Ok(None);
+            };
+            let Ok(row) = item.cast_exact::<PyDict>() else {
+                return Ok(None);
+            };
+            let Some(attr) = row.get_item(&p)? else {
+                return Ok(None);
+            };
+            let attr: PyBackedStr = attr.extract()?;
+            let text = row.get_item(&m)?;
+            let id = row
+                .get_item(&cid)?
+                .filter(|v| !v.is_none())
+                .map(|v| v.str()?.extract::<PyBackedStr>())
+                .transpose()?;
+            batch.push((attr, text.as_ref().unwrap_or(&empty).extract()?, id));
+        }
+        if py.detach(|| writer.append(&batch)).is_none() {
+            return Ok(None);
+        }
+        batch.clear();
+    }
+    Ok((rows.len() == total).then(|| writer.finish()))
 }
 
-#[pyfunction]
-fn parse_xml(py: Python<'_>, xml: String) -> Option<Vec<danmaku::Output>> {
-    py.detach(move || danmaku::parse(&xml))
+#[pyfunction(signature=(xml,*,compact=false))]
+fn parse_xml<'py>(
+    py: Python<'py>,
+    xml: &str,
+    compact: bool,
+) -> PyResult<Option<Bound<'py, PyList>>> {
+    let Some(mut reader) = py.detach(|| danmaku::XmlReader::new(xml)) else {
+        return Ok(None);
+    };
+    let result = PyList::empty(py);
+    let [p, m, t, cid] = ["p", "m", "t", "cid"].map(|key| PyString::new(py, key));
+    let mut batch = Vec::new();
+    while !reader.finished() {
+        let valid = py.detach(|| {
+            while batch.len() < XML_BATCH && !reader.finished() {
+                batch.push(reader.next()?);
+            }
+            Some(())
+        });
+        if valid.is_none() {
+            return Ok(None);
+        }
+        // 服务端直接构造最终字典；默认仍按扩展原有约定返回四元组列表。
+        for row in batch.drain(..) {
+            if compact {
+                let dict = PyDict::new(py);
+                dict.set_item(&p, row.0)?;
+                dict.set_item(&m, row.1)?;
+                dict.set_item(&t, row.2)?;
+                dict.set_item(&cid, row.3)?;
+                result.append(dict)?;
+            } else {
+                result.append(row)?;
+            }
+        }
+    }
+    Ok(Some(result))
 }
 
 #[pyfunction(signature=(xml,source,skip_admin,counter=None))]
 fn parse_danmaku_xml(
     py: Python<'_>,
-    xml: String,
+    xml: &str,
     source: String,
     skip_admin: bool,
     counter: Option<&ProgressCounter>,
 ) -> Option<Vec<crate::danmaku_xml::Row>> {
-    py.detach(move || crate::danmaku_xml::parse_counted(&xml, &source, skip_admin, counter))
+    py.detach(move || crate::danmaku_xml::parse_counted(xml, &source, skip_admin, counter))
 }
 
 #[pyfunction]
@@ -58,8 +138,8 @@ fn sample_indices(py: Python<'_>, attrs: Vec<String>, target: usize) -> Option<V
 }
 
 #[pyfunction]
-fn format_output(py: Python<'_>, attrs: Vec<String>) -> Option<Vec<String>> {
-    py.detach(move || attrs.iter().map(|s| crate::playback::output(s)).collect())
+fn format_output(py: Python<'_>, attrs: Vec<PyBackedStr>) -> Option<Vec<String>> {
+    py.detach(|| attrs.iter().map(|s| crate::playback::output(s)).collect())
 }
 
 #[pyfunction]
@@ -137,6 +217,7 @@ fn misaka_danmu_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     crate::payload::register(m)?;
     crate::extraction::register(m)?;
     m.add("PAYLOAD_PROGRESS", true)?;
+    m.add("COMPACT_XML", true)?;
     m.add_function(wrap_pyfunction!(candidate_masks, m)?)?;
     m.add_function(wrap_pyfunction!(merge_order, m)?)?;
     m.add_function(wrap_pyfunction!(adjust_times, m)?)?;

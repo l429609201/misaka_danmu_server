@@ -55,6 +55,8 @@ mod matching;
 mod payload;
 #[cfg(feature = "python")]
 mod pipeline;
+#[cfg(feature = "python")]
+mod plan;
 
 #[cfg(feature = "python")]
 mod extraction;

@@ -4,6 +4,7 @@ from typing import Any, Dict, List
 
 from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.schemas.comments import Comment
+from src.utils.danmaku.segments import run_compute
 from src.utils.misc.common import (
     handle_danmaku_likes, restyle_danmaku_likes,
     strip_danmaku_likes,
@@ -29,29 +30,29 @@ async def apply_output_config(
     patterns = ''
     if str(await config_service.get('danmakuBlacklistEnabled', 'false')).lower() == 'true':
         patterns = await config_service.get('danmakuBlacklistPatterns', '')
-    # 跨语言转换和不兼容规则的 Python 回退也不占用事件循环。
-    comments = await service.execute_async('danmaku.prepare_playback', comments_data, limit, patterns)
     likes_enabled = str(await config_service.get('danmakuLikesOutputEnabled', 'true')).lower() == 'true'
     likes_style = await config_service.get('danmakuLikesStyle', 'heart_white')
-    if not likes_enabled or likes_style == 'off':
-        comments = handle_danmaku_likes(comments, enabled=False)
-        comments = strip_danmaku_likes(comments)
-    else:
-        comments = restyle_danmaku_likes(comments, likes_style)
-        comments = handle_danmaku_likes(comments, fire_threshold, style=likes_style)
     palette = parse_color_palette(await config_service.get('danmakuRandomColorPalette', ''))
-    comments = apply_random_color(
-        comments, await config_service.get('danmakuRandomColorMode', 'off'), palette,
-    )
-    comments = service.highlight(comments, palette_list=palette)
+    color_mode = await config_service.get('danmakuRandomColorMode', 'off')
     # 输出配置不可由转换辅助器捕获后静默回退，读取失败必须传播。
     server_convert = int(await config_service.get('danmakuChConvert', '0'))
     priority = await config_service.get('danmakuChConvertPriority', 'player')
     effective_convert = server_convert if priority == 'server' else (ch_convert or server_convert)
-    comments = convert_comments(comments, effective_convert)
-    comments = convert_danmaku_position(
-        comments,
-        await config_service.get('danmakuTopConvertTo', 'none'),
-        await config_service.get('danmakuBottomConvertTo', 'none'),
-    )
-    return process_comments_for_dandanplay(comments)
+    top = await config_service.get('danmakuTopConvertTo', 'none')
+    bottom = await config_service.get('danmakuBottomConvertTo', 'none')
+
+    def render() -> List[Comment]:
+        # 配置读取留在事件循环，整批转换和模型构造共用一个名额，不在排队时持有中间副本。
+        comments = service.prepare_playback(comments_data, limit, patterns)
+        if not likes_enabled or likes_style == 'off':
+            comments = handle_danmaku_likes(comments, enabled=False)
+            comments = strip_danmaku_likes(comments)
+        else:
+            comments = restyle_danmaku_likes(comments, likes_style)
+            comments = handle_danmaku_likes(comments, fire_threshold, style=likes_style)
+        comments = apply_random_color(comments, color_mode, palette)
+        comments = service.highlight(comments, palette_list=palette)
+        comments = convert_comments(comments, effective_convert)
+        return process_comments_for_dandanplay(convert_danmaku_position(comments, top, bottom))
+
+    return await run_compute(render)

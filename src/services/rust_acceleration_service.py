@@ -1,5 +1,4 @@
 """将配置服务中的开关应用到可选原生模块。"""
-import asyncio
 import json
 import logging
 from typing import Any, Callable
@@ -8,6 +7,7 @@ from src.services._native import danmaku, filenames, fusion, grouped, mapping, m
 from src.services.payload_parser_service import parse_payload
 from src.utils.danmaku.progress import Progress, counted
 from src.utils.danmaku.p_fields import comment_source, normalize_p_attr
+from src.utils.danmaku.segments import run_compute
 from src.utils.danmaku.timing import scale_timestamp
 from src.utils.danmaku.xml_generator import generate_xml_from_comments
 from src.utils.misc.common import sample_comments_evenly
@@ -74,7 +74,7 @@ class RustAccelerationService:
                             progress_range: tuple[int, int] = (0, 100), **kwargs: Any) -> Any:
         """将整批转换和计算移出事件循环。"""
         # 兼容旧的 progress_callback / progress_range 参数，任务进度只由业务调用方上报。
-        return await asyncio.to_thread(self.execute, operation, *args, **kwargs)
+        return await run_compute(self.execute, operation, *args, **kwargs)
 
     @runtime.tracked('generate_xml')
     def generate_xml(self, comments: list, episode_id: int, provider_name: str | None = 'misaka',
@@ -159,8 +159,13 @@ class RustAccelerationService:
         if func is not None:
             try:
                 # 完整交给扩展；旧版不支持宽位图时返回 None，整批走参考实现。
-                masks = func(titles, aliases)
+                # 掩码元组不可变，相同标题共享结果，避免逐行复制重复字符串和大整数。
+                distinct = matching.distinct_titles(titles)
+                masks = func(distinct, aliases)
                 if masks is not None:
+                    if distinct is not titles:
+                        lookup = dict(zip(distinct, masks, strict=True))
+                        return [lookup[t] for t in titles]
                     return masks
             except UnicodeError:
                 pass
@@ -169,25 +174,31 @@ class RustAccelerationService:
     @runtime.tracked('merge_order')
     def merge(self, comments: list[dict], deduplicate: bool) -> list[dict]:
         """按原顺序留首条，再稳定排序；不修改源列表。"""
+        # 仅排序时直接使用稳定排序，省去构造跨语言元组和重排索引。
+        if not deduplicate:
+            runtime.mark('prefer_reference')
+            return sorted(comments, key=lambda c: c['t'])
         func = runtime.resolve('merge_order', len(comments))
         if func is not None:
             try:
-                order = func([(c['t'], c['m'] if deduplicate else '') for c in comments], deduplicate)
+                order = func([(c['t'], c['m']) for c in comments], True)
             except (TypeError, OverflowError, UnicodeError):
                 order = None
             if order is not None:
                 return [comments[i] for i in order]
-        if deduplicate:
-            unique = {}
-            for c in counted(comments):
-                unique.setdefault(f"{c['t']:.1f}_{c['m']}", c)
-            comments = list(unique.values())
-        return sorted(comments, key=lambda c: c['t'])
+        unique = {}
+        for c in counted(comments):
+            unique.setdefault(f"{c['t']:.1f}_{c['m']}", c)
+        return sorted(unique.values(), key=lambda c: c['t'])
 
     @runtime.tracked('adjust_times')
     def adjust_times(self, times: list[float], offset: float = 0, clamp: bool = False,
                      scale: tuple[float, float] | None = None) -> list[float]:
         """批量平移或缩放，极端数值交回参考算法。"""
+        # 单纯加法的两次浮点数组转换比列表推导更慢；裁剪和比例仍可融合。
+        if scale is None and not clamp:
+            runtime.mark('prefer_reference')
+            return [t + offset for t in times]
         func = runtime.resolve('adjust_times', len(times))
         if func is not None:
             result = func(times, offset, clamp, scale)

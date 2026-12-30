@@ -49,7 +49,36 @@ def merge_sources(sources: list[tuple[list[dict], float]], deduplicate: bool) ->
     """对手动选择的每组弹幕独立偏移，按请求顺序留首条后稳定排序。"""
     if any(not isfinite(offset) for _, offset in sources):
         raise ValueError('偏移秒数必须为有限数值')
-    func = runtime.resolve('merge_sources', sum(len(items) for items, _ in sources))
+    total = sum(len(items) for items, _ in sources)
+    # 直接写回要求偏移为原生浮点数，整数相加时保留 Python 原有的结果类型。
+    render = None
+    if deduplicate and all(type(offset) is float for _, offset in sources):
+        render = runtime.compact_merge(rows=True)
+    compact = (render or runtime.compact_merge()) if deduplicate else None
+    if compact is not None:
+        func = runtime.resolve('merge_sources', total, implementation=compact)
+        order = func(sources) if func is not None else None
+        if order is not None:
+            if render is not None:
+                return order
+            comments = []
+            offsets = []
+            for items, offset in sources:
+                comments.extend(items)
+                offsets.extend([offset] * len(items))
+            output = []
+            for i in order:
+                comment = comments[i]
+                time = comment['t'] + offsets[i]
+                _, sep, rest = comment['p'].partition(',')
+                output.append(dict(comment, t=time, p=f'{time:.3f}{sep}{rest}'))
+            return output
+        func = None
+    elif deduplicate and total >= 50_000:
+        runtime.mark('prefer_reference')
+        func = None
+    else:
+        func = runtime.resolve('merge_sources', total)
     result = None
     if func is not None:
         result = func([([(c['t'], c['m'] if deduplicate else '') for c in items], offset)

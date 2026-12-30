@@ -93,9 +93,12 @@ def prepare_playback(items: list[dict], limit: int, patterns: str) -> list[dict]
     if (words and runtime.is_disabled('filter_literals')) or (pattern and runtime.is_disabled('filter_regex')):
         runtime.mark('component_disabled')
         return None
-    func = runtime.resolve('playback_pipeline', len(items))
+    compact = runtime.compact_playback()
+    func = runtime.resolve('playback_pipeline', len(items), implementation=compact)
     if func is None:
         return None
+    if compact is not None:
+        return func(items, max(0, limit), words, pattern)
     texts = [item.get('m', '') for item in items] if words or pattern else []
     rows = func([item.get('p', '') for item in items], texts, max(0, limit), words, pattern)
     return [dict(items[i], p=p) for i, p in rows] if rows is not None else None

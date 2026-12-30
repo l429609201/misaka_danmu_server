@@ -19,18 +19,26 @@ const operationGroups = {
 }
 const knownOperations = new Set(Object.values(operationGroups).flat())
 
-/** 来源只统计调用次数，不推断命中或回退次数。 */
-const OperationStats = ({ stats }) => {
+/** 来源与组合覆盖均不计入额外命中；外部库没有 Rust 决策。 */
+const OperationStats = ({ stats, external = false }) => {
   const { t } = useTranslation()
   const providers = Object.entries(stats.providers ?? {}).sort((a, b) => b[1] - a[1])
   return (
     <div className="flex flex-wrap gap-x-3 gap-y-1 text-sm tabular-nums mt-1" style={{ color: 'var(--color-text-secondary)' }}>
-      {['calls', 'hits', 'fallbacks', 'errors', 'skipped'].map(key => (
+      {(external ? ['calls', 'errors'] : ['calls', 'hits', 'fallbacks', 'errors', 'skipped']).map(key => (
         <span key={key}>{t(`rust.${key}`)} {stats[key]}</span>
+      ))}
+      {Object.entries(stats.engineHits ?? {}).map(([engine, count]) => (
+        <Tag color="green" key={engine}>{t('rust.engineHits')} · {engine}: {count}</Tag>
+      ))}
+      {Object.entries(stats.coveredBy ?? {}).map(([parent, count]) => (
+        <Tag color="blue" key={parent} className="!whitespace-normal break-all">
+          {t('rust.coveredBy')} · {t(`rust.operations.${parent}`, { defaultValue: parent })}: {count}
+        </Tag>
       ))}
       {['prepareMs', 'nativeMs', 'finishMs', 'fullMs'].map(key => {
         const value = key === 'nativeMs' ? stats.totalMs : stats[key]
-        return value != null && <span key={key}>{t(`diagnostics.${key}`)} {value} ms</span>
+        return value != null && <span key={key}>{t(`diagnostics.${key}`)} {Number(value.toFixed(3))} ms</span>
       })}
       {Object.entries(stats.reasons ?? {}).filter(([reason]) => reason !== 'hit').map(([reason, count]) => (
         <Tag key={reason}>{t(`rust.reasons.${reason}`, { defaultValue: reason })}: {count}</Tag>
@@ -119,9 +127,21 @@ export const RustAcceleration = () => {
         </Button>
       ) : native && (
         <div className="mt-2 break-words">
-          <Tag color={native.enabled ? 'green' : 'default'}>{native.enabled ? 'Rust' : 'Python'}</Tag>
+          <Tag color={native.enabled ? 'green' : 'default'}>{t(native.enabled ? 'rust.active' : 'rust.inactive')}</Tag>
           <Text type="secondary">{native.available ? `v${native.version} · API ${native.api_version}` : t('rust.missing')}</Text>
           {native.architecture && <Text type="secondary"> · {native.architecture}</Text>}
+          {native.externalDecoders && (
+            <section className="mt-5">
+              <Text strong>{t('rust.external')}</Text>
+              <div><Text type="secondary">{t('rust.externalHint')}</Text></div>
+              {Object.entries(native.externalDecoders).map(([engine, stats]) => (
+                <div key={engine} className="py-2 border-b" style={{ borderColor: 'var(--color-border)' }}>
+                  <Text>{engine}</Text>
+                  <OperationStats stats={stats} external />
+                </div>
+              ))}
+            </section>
+          )}
           {operations.size > 0 && (
             <section className="mt-5">
               <div><Text strong>{t('rust.features')} ({capabilities.size}/{operations.size})</Text></div>

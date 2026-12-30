@@ -241,7 +241,9 @@ export default {
     title: 'Rust Acceleration', missing: 'Extension missing or incompatible', features: 'Available operations',
     error: 'Could not save acceleration settings', retry: 'Could not load extension status. Retry',
     refresh: 'Refresh acceleration status and statistics', unavailable: 'Unavailable',
-    statsHint: 'Totals since process start. With both switches on, Rust is preferred at any input size. Disabled calls are skipped. Missing capabilities, unsupported inputs and errors trigger fallback.',
+    statsHint: 'Since process start. Direct calls = hits + fallbacks + skips. Errors count as fallbacks. Pipeline coverage adds no component calls or hits. Full JSON decoding uses pydantic-core; path decoding uses the project extension.',
+    active: 'Rust acceleration active', inactive: 'Rust acceleration inactive', engineHits: 'Hit engine', coveredBy: 'Covered by',
+    external: 'External decoders', externalHint: 'Direct and fallback decoding are counted separately from Rust hits. Decoding a Bilibili Protobuf message is not field extraction.',
     calls: 'Calls', hits: 'Hits', fallbacks: 'Fallbacks', errors: 'Errors',
     skipped: 'Skipped', time: 'Total native time',
     providerCalls: 'Calls by provider',
@@ -262,6 +264,7 @@ export default {
       filter_regex: 'Regular expression filtering', repeat_indices: 'Repeated danmaku detection', format_output: 'Player output formatting',
     },
     reasons: {
+      prefer_reference: 'Reference implementation preferred', exception: 'Output conversion error',
       disabled: 'Global switch off', operation_disabled: 'Operation disabled', component_disabled: 'Pipeline step disabled', not_needed: 'Not needed',
       missing_extension: 'Extension missing', missing_operation: 'Capability missing', api_mismatch: 'API mismatch', error: 'Native error',
       unsupported: 'Unsupported', unsupported_input: 'Unsupported input', unsupported_regex: 'Unsupported rule', explicit_format: 'Explicit format',

@@ -36,3 +36,13 @@ FEATURE_IDEAS.md
 AGENTS.md
 .sanshu-memory/memories.json
 rust/tests/*
+# 仅保留可复现的原生对照基准和回归，不纳入构建产物。
+!rust/tests/benchmark_native.py
+!rust/tests/test_projection.py
+!rust/tests/test_play_search_opt.py
+!rust/tests/test_runtime_stats.py
+!rust/tests/test_bili_batch.py
+!rust/tests/test_compute_budget.py
+!rust/tests/test_merge_latency.py
+!rust/tests/test_xml_compact.py
+!rust/tests/test_plans.py

@@ -20,9 +20,39 @@ fn normalize_search_titles(py: Python<'_>, mut titles: Vec<String>) -> Vec<Strin
     })
 }
 
+fn score(total: usize, lcs: usize) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    // 与 RapidFuzz 的归一化 Indel 距离及 thefuzz 的银行家舍入一致。
+    ((1.0 - (total - 2 * lcs) as f64 / total as f64) * 100.0).round_ties_even() as u8
+}
+
 // 按 Unicode 码点计算最长公共子序列，复用同一查询的字符位图。
 fn ratios(query: &str, titles: &[String]) -> Vec<u8> {
     let n = query.chars().count();
+    if n <= 64 {
+        // 单字即可覆盖查询时，省去分块、进位和每个字符的单独堆分配。
+        let mut positions = HashMap::<char, u64>::with_capacity(n);
+        for (i, c) in query.chars().enumerate() {
+            *positions.entry(c).or_default() |= 1 << i;
+        }
+        return titles
+            .iter()
+            .map(|title| {
+                let mut state = 0u64;
+                let mut total = n;
+                for ch in title.chars() {
+                    total += 1;
+                    if let Some(mask) = positions.get(&ch) {
+                        let x = state | mask;
+                        state = x & !x.wrapping_sub((state << 1) | 1);
+                    }
+                }
+                score(total, state.count_ones() as usize)
+            })
+            .collect();
+    }
     let mut positions = HashMap::<char, Vec<(usize, u64)>>::new();
     for (i, c) in query.chars().enumerate() {
         let chunks = positions.entry(c).or_default();
@@ -59,12 +89,8 @@ fn ratios(query: &str, titles: &[String]) -> Vec<u8> {
                     *word = x & !d;
                 }
             }
-            if total == 0 {
-                return 100;
-            }
             let lcs: usize = state.iter().map(|w| w.count_ones() as usize).sum();
-            // 与 RapidFuzz 的归一化 Indel 距离及 thefuzz 的银行家舍入一致。
-            ((1.0 - (total - 2 * lcs) as f64 / total as f64) * 100.0).round_ties_even() as u8
+            score(total, lcs)
         })
         .collect()
 }

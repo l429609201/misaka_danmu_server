@@ -10,19 +10,41 @@ from . import runtime
 _BRACKETS = re.compile(r'[【】\[\]（）()]')
 
 
+def distinct_titles(titles: list[str]) -> list[str]:
+    """对高重复批次只传递不同标题，未压缩时原样返回。"""
+    if len(titles) >= 2048 and len(set(titles[:1024])) <= 768:
+        # 单次大字典构造会长期占有 GIL；分块更新仍按首次出现顺序去重。
+        unique = {}
+        for start in range(0, len(titles), 16384):
+            unique.update(dict.fromkeys(titles[start:start + 16384]))
+            if len(unique) * 2 > len(titles):
+                return titles
+        return list(unique)
+    return titles
+
+
 def normalize_search_titles(titles: list[str]) -> list[str]:
     """保留括号内容，按去括号、繁转简、转小写、统一空格及冒号的顺序处理。"""
     func = runtime.resolve('normalize_search_titles', len(titles))
-    cleaned = func(titles) if func is not None else None
+    batch = distinct_titles(titles) if func is not None else titles
+    cleaned = func(batch) if func is not None else None
     if cleaned is None:
+        batch = titles
         cleaned = [_BRACKETS.sub('', title).strip() if title else '' for title in titles]
 
+    normalized = _normalize(cleaned)
+    if batch is not titles:
+        lookup = {name: normalized[value] for name, value in zip(batch, cleaned, strict=True)}
+        return [lookup[title] for title in titles]
+    return [normalized[title] for title in cleaned]
+
+
+def _normalize(cleaned: list[str]) -> dict[str, str]:
     # 多个来源常返回相同标题，整批内只转换一次；避免在 OpenCC 前删除分词空格。
-    normalized = {
+    return {
         title: (title if title.isascii() else convert_title_t2s(title)).lower().replace(' ', '').replace('：', ':').strip()
         for title in dict.fromkeys(cleaned)
     }
-    return [normalized[title] for title in cleaned]
 
 
 def fallback_match_scores(rows: list[tuple[int, bool, bool | None, bool | None]],

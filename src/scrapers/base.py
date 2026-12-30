@@ -63,7 +63,7 @@ from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.p_fields import normalize_p_attr
 from src.utils.danmaku.progress import download_progress
 from src.utils.danmaku.request_gate import RequestGate
-from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments, parsing_payload, process_comment_batch
+from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments, parsing_payload, process_comment_batch, run_compute
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
 from src.utils.diagnostics.telemetry import download_early_stop, download_metric, download_timer
@@ -450,8 +450,9 @@ class BaseScraper(ABC):
         """对同一份大响应尝试原生分片；不支持的输入交回来源处理。"""
         if type(response) is not httpx.Response or not isinstance(response.content, bytes):
             return None
-        return await asyncio.to_thread(get_rust_acceleration_service().convert_grouped,
-                                       response.content, source=self.provider_name, schema=schema)
+        async with parsing_payload(response.content):
+            return await run_compute(get_rust_acceleration_service().convert_grouped,
+                                     response.content, source=self.provider_name, schema=schema)
 
     async def parse_compressed_segment(self, data: bytes, *, compression: str, decode: Callable) -> Any:
         """一次线程切换完成受限解压和源专用解码，解析期间不占用下载名额。"""
@@ -464,7 +465,7 @@ class BaseScraper(ABC):
                 return decode(raw)
 
         async with parsing_payload(data):
-            return await asyncio.to_thread(process)
+            return await run_compute(process)
 
     async def parse_payload(self, data: bytes | str, *, format: str, operation: str = 'decode',
                             compression: str | None = None, schema: dict | None = None,
@@ -477,7 +478,7 @@ class BaseScraper(ABC):
                       compression=compression, schema=schema, options=options)
         # 保留旧来源的回调形参，但工具层不再产生任务消息或启动进度轮询。
         async with parsing_payload(data):
-            return await asyncio.to_thread(parser, data, **kwargs)
+            return await run_compute(parser, data, **kwargs)
 
     async def parse_json_response(self, response: httpx.Response, *, progress_callback: Callable | None = None,
                                   progress_range: tuple[int, int] = (0, 100)) -> Any:
