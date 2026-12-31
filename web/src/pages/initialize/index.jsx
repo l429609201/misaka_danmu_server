@@ -4,7 +4,7 @@ import { MoonOutlined, SunOutlined } from '@ant-design/icons'
 import { useTranslation } from 'react-i18next'
 import { useThemeMode } from '@/ThemeProvider'
 import { SUPPORTED_LANGUAGES } from '@/i18n'
-import { setupRequest, startupStatus } from '@/apis/initialization'
+import { retryStartup, setupRequest, startupHealth } from '@/apis/initialization'
 import { RoutePaths } from '@/general/RoutePaths'
 
 export function Initialize() {
@@ -13,6 +13,9 @@ export function Initialize() {
   const { message } = App.useApp()
   const [form] = Form.useForm()
   const [status, setStatus] = useState('starting')
+  const [health, setHealth] = useState({})
+  const [probeError, setProbeError] = useState(null)
+  const [refresh, setRefresh] = useState(0)
   const [state, setState] = useState(null)
   const [busy, setBusy] = useState('')
   const [existing, setExisting] = useState(null)
@@ -28,8 +31,10 @@ export function Initialize() {
   useEffect(() => {
     let stopped = false, timer
     async function check() {
-      const result = await startupStatus().catch(() => 'offline')
+      const info = await startupHealth().catch(() => ({ status: 'offline' }))
       if (stopped) return
+      setHealth(info)
+      const result = info.status
       if (result === 'ok') return window.location.replace(RoutePaths.LOGIN)
       // 保存回调和业务启动之间可能短暂返回 setup，不重新展示验证码。
       setStatus(saved.current && result === 'setup' ? 'starting' : result)
@@ -37,7 +42,23 @@ export function Initialize() {
     }
     if (status !== 'setup') check()
     return () => { stopped = true; clearTimeout(timer) }
-  }, [status])
+  }, [status, refresh])
+
+  async function retry() {
+    setBusy('retry')
+    try { await retryStartup() }
+    catch { message.warning(t('retryFailed')) }
+    finally {
+      setRefresh(n => n + 1)
+      setBusy('')
+    }
+  }
+
+  function failure(info) {
+    return <Alert type="error" showIcon role="alert" className="my-3"
+      message={`${t(`stage.${info.stage}`)}${info.code ? ` (${info.code})` : ''}`}
+      description={t(`reason.${info.reason}`, { defaultValue: t('reason.unknown') })} />
+  }
 
   function field(key, control = <Input />, disabled = false) {
     const readOnly = locked(key)
@@ -81,7 +102,7 @@ export function Initialize() {
         setStatus('starting')
       } else {
         const section = action === 'database' ? 'database' : 'cache'
-        if (section === 'database') setExisting(null)
+        if (section === 'database') { setExisting(null); setProbeError(null) }
         else setRedisOK(false)
         await form.validateFields([[section]], { recursive: true })
         const result = await setupRequest(action, code.current, { [section]: payload(section) })
@@ -90,7 +111,10 @@ export function Initialize() {
         message.success(t('connected'))
       }
     } catch (error) {
-      if (!error.errorFields) message.error(error.message || t('offline'))
+      if (error.diagnostic) {
+        setExisting(null)
+        setProbeError(error.diagnostic)
+      } else if (!error.errorFields) message.error(error.message || t('offline'))
     } finally { setBusy('') }
   }
 
@@ -103,8 +127,15 @@ export function Initialize() {
       <Space><Button aria-label={t('theme')} type="text" icon={isDark ? <SunOutlined /> : <MoonOutlined />} onClick={toggleDarkMode} />
         <Select value={language} onChange={setLanguage} options={SUPPORTED_LANGUAGES.map(l => ({ value: l.key, label: l.name }))} /></Space>
     </header>
-    <Typography.Title level={3}>{t(saved.current ? 'saved' : 'title')}</Typography.Title>
-    {status !== 'setup' ? <Alert showIcon icon={<Spin size="small" />} message={t(status)} /> : !state ?
+    <Typography.Title level={3}>{t(status === 'database_unavailable' ? 'dbFailed' : saved.current ? 'saved' : 'title')}</Typography.Title>
+    {status === 'database_unavailable' ? <>
+      {health.diagnostic && failure(health.diagnostic)}
+      <Typography.Paragraph>{t('manualHint')}</Typography.Paragraph>
+      <Space wrap>
+        <Button type="primary" loading={busy === 'retry' || health.checking} disabled={!health.canRetry} onClick={retry}>{t('retry')}</Button>
+        <Typography.Text type="secondary" aria-live="polite">{t(health.checking ? 'checkingDB' : 'autoRetry')}</Typography.Text>
+      </Space>
+    </> : status !== 'setup' ? <Alert showIcon icon={<Spin size="small" />} message={t(status)} /> : !state ?
       <Form key="auth" layout="vertical" onFinish={values => run('state', values)} disabled={!!busy}>
         <Typography.Paragraph>{t('intro')}</Typography.Paragraph>
         <Form.Item name="code" label={t('code')} rules={[{ required: true, whitespace: true, message: t('required') }]}>
@@ -115,7 +146,7 @@ export function Initialize() {
       <Form key="setup" form={form} layout="vertical" disabled={!!busy} scrollToFirstError
         initialValues={{ ...state.values, admin: { initial_user: state.values.admin?.initial_user || 'admin' } }}
         onValuesChange={change => {
-          if (change.database || 'empty' in change) setExisting(null)
+          if (change.database || 'empty' in change) { setExisting(null); setProbeError(null) }
           if (change.database?.type && !locked('database.port')) form.setFieldValue(['database','port'], change.database.type === 'mysql' ? 3306 : 5432)
           if ('empty' in change) setEmpty(change.empty)
           if (change.cache?.backend) setRedis(change.cache.backend === 'redis')
@@ -130,7 +161,8 @@ export function Initialize() {
         </div>
         {!locked('database.password') && <Form.Item name="empty" valuePropName="checked"><Checkbox>{t('empty')}</Checkbox></Form.Item>}
         <Space wrap><Button loading={busy === 'database'} onClick={() => run('database')}>{t('testDB')}</Button>
-          {existing !== null && <Typography.Text type="success">{t('connected')}</Typography.Text>}</Space>
+          {existing !== null && <Typography.Text type="success">{t('probeOK')}</Typography.Text>}</Space>
+        {probeError && failure(probeError)}
         <Divider orientation="left">02 · {t('cacheTitle')}</Divider>
         {field('cache.backend', <Select options={options(['memory','databaseCache','hybrid','redis']).map(o => o.value === 'databaseCache' ? {...o,value:'database'} : o)} />)}
         {redis && <>{field('cache.redis_url', password)}<Space wrap><Button loading={busy === 'redis'} onClick={() => run('redis')}>{t('testRedis')}</Button>

@@ -1,6 +1,20 @@
 // 繁體中文
 export default {
   initialize: {
+    dbFailed: '資料庫啟動檢查未通過',
+    retry: '立即重試啟動', checkingDB: '正在重新檢查…', autoRetry: '失敗後 10 秒自動重試',
+    retryFailed: '未能確認重試請求，正在重新整理狀態',
+    manualHint: '重試使用已載入的設定。修復網路或授權後可直接重試；修改設定檔後須重新啟動應用程式，修改容器環境變數後須重建容器。',
+    probeOK: '連線成功。此檢查不建立資料庫、資料表或寫入資料，相關權限將在啟動時驗證。',
+    stage: { probe: '資料庫連線或讀取失敗', server: '連線伺服器或檢查資料庫失敗', create: '建立資料庫失敗', connect: '連線或檢查目標資料庫失敗', schema: '初始化資料表或執行遷移失敗' },
+    reason: {
+      auth: '驗證失敗。核對帳號、密碼與允許登入的來源主機。', access: '伺服器拒絕此來源登入。檢查 MySQL 帳號來源限制或 PostgreSQL 的 pg_hba.conf。',
+      permission: '權限不足。可請管理員預建資料庫；已有資料庫請檢查存取、讀寫、建表、改表及索引權限。PostgreSQL 也須檢查 schema 權限及資料表所有權。',
+      missing: '資料庫不存在。核對名稱或請管理員預先建立。', limit: '已達連線數上限。檢查伺服器及帳號限制。',
+      dns: '無法解析主機名稱。檢查服務名稱、DNS 及容器網路。', network: '連線失敗或中斷。檢查主機、連接埠及容器網路。橋接網路的 localhost 指應用程式容器本身。',
+      refused: '連線遭拒。檢查資料庫是否啟動並監聽指定的位址與連接埠。', timeout: '回應逾時。檢查網路、防火牆及資料庫負載。',
+      tls: '加密連線失敗。檢查 TLS 設定與憑證。', readonly: '資料庫為唯讀，請連線至可寫入的執行個體。', unknown: '無法判斷原因。請查看啟動紀錄，分享前請隱去連線資訊。',
+    },
     "mysql": "MySQL",
     "postgresql": "PostgreSQL",
     "redis": "Redis",

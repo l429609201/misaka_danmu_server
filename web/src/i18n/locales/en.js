@@ -1,6 +1,20 @@
 // English
 export default {
   initialize: {
+    dbFailed: 'Database startup check failed',
+    retry: 'Retry startup now', checkingDB: 'Checking again…', autoRetry: 'Automatic retry 10 seconds after failure',
+    retryFailed: 'Could not confirm the retry. Refreshing status…',
+    manualHint: 'Retries use the loaded settings. Retry after fixing network access or grants. Restart the app after editing the config file, or recreate the container after changing environment variables.',
+    probeOK: 'Connected. This check does not create databases or tables or write data. Startup checks those permissions as needed.',
+    stage: { probe: 'Database connection or read failed', server: 'Server connection or database lookup failed', create: 'Database creation failed', connect: 'Target database connection or inspection failed', schema: 'Schema initialization or migration failed' },
+    reason: {
+      auth: 'Authentication failed. Check the username, password and allowed client hosts.', access: 'Login rejected. Check MySQL host grants or PostgreSQL pg_hba.conf.',
+      permission: 'Insufficient privileges. An administrator can create the database first. For existing databases check access, read/write, table creation, alteration and index permissions. On PostgreSQL check schema permissions and table ownership too.',
+      missing: 'Database not found. Check the name or ask an administrator to create it.', limit: 'Connection limit reached. Check server and account limits.',
+      dns: 'Host lookup failed. Check the service name, DNS and container network.', network: 'Connection failed or dropped. Check host, port and container networking. In bridge mode localhost refers to the app container.',
+      refused: 'Connection refused. Check that the database is running and listening on the configured address and port.', timeout: 'Database timed out. Check networking, firewall and server load.',
+      tls: 'Secure connection failed. Check TLS settings and certificates.', readonly: 'Database is read-only. Connect to a writable instance.', unknown: 'Check the startup logs. Remove connection details before sharing.',
+    },
     "mysql": "MySQL",
     "postgresql": "PostgreSQL",
     "redis": "Redis",

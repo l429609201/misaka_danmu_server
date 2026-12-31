@@ -8,10 +8,11 @@ from fastapi import FastAPI, Request
 from sqlalchemy.engine.url import URL
 from sqlalchemy import NullPool
 from sqlalchemy.pool import AsyncAdaptedQueuePool
-from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError, DBAPIError # Import specific SQLAlchemy exceptions
 from src.core.config import DatabaseConfig, settings
+from src.utils.diagnostics.database_failure import database_failure
 from .orm_models import Base # type: ignore
 from src.core.timezone import get_app_timezone, get_timezone_offset_str, get_now
 from .migrations import run_migrations, mark_all_migrations_done
@@ -22,7 +23,9 @@ logger = logging.getLogger(__name__)
 
 class DatabaseStartupError(Exception):
     """数据库启动失败异常，用于在 lifespan 中捕获并干净退出"""
-    pass
+    def __init__(self, message: str, *, diagnostic: dict[str, str] | None = None) -> None:
+        super().__init__(message)
+        self.diagnostic = diagnostic or {'reason': 'unknown', 'stage': 'connect'}
 
 # 全局 session_factory，在应用启动时设置
 _global_session_factory = None
@@ -232,7 +235,7 @@ async def create_db_engine_and_session(app: FastAPI):
         logger.info("数据库引擎和会话工厂创建成功。")
     except Exception as e:
         _log_db_connection_error(f"连接目标数据库 '{settings.database.name}'", e)
-        raise DatabaseStartupError("数据库连接失败") from None
+        raise DatabaseStartupError("数据库连接失败", diagnostic=database_failure(e, 'connect')) from None
 
 async def _create_db_if_not_exists():
     """如果数据库不存在，则使用 SQLAlchemy 引擎创建它。"""
@@ -256,7 +259,8 @@ async def _create_db_if_not_exists():
         "isolation_level": "AUTOCOMMIT"
     }
 
-    engine = create_async_engine(server_url, **engine_args)
+    stage = 'server'
+    engine = create_async_engine(server_url, connect_args=_get_connect_args(), **engine_args)
     try:
         async with engine.connect() as conn:
             # 检查数据库是否存在
@@ -266,13 +270,14 @@ async def _create_db_if_not_exists():
                 # 标识符不能绑定参数，交由当前方言转义。
                 quoted = engine.dialect.identifier_preparer.quote_identifier(db_name)
                 suffix = ' CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci' if db_type == 'mysql' else ''
+                stage = 'create'
                 await conn.exec_driver_sql(f'CREATE DATABASE {quoted}{suffix}')
                 logger.info(f"数据库 '{db_name}' 创建成功。")
             else:
                 logger.info(f"数据库 '{db_name}' 已存在，跳过创建。")
     except Exception as e:
         _log_db_connection_error("检查或创建数据库时连接服务器", e)
-        raise DatabaseStartupError("数据库连接失败") from None
+        raise DatabaseStartupError("数据库连接失败", diagnostic=database_failure(e, stage)) from None
     finally:
         await engine.dispose()
 
@@ -339,9 +344,25 @@ async def init_db_tables(app: FastAPI):
     # 3. 检测是否为全新数据库（在 create_all 之前检查）
     try:
         is_fresh = await _is_fresh_database(engine)
-    except (DBAPIError, OSError, TimeoutError) as exc:
+    except Exception as exc:
+        diagnostic = database_failure(exc, 'connect')
+        if diagnostic['reason'] == 'unknown' and not isinstance(exc, (DBAPIError, OSError)):
+            raise
         _log_db_connection_error("连接目标数据库", exc)
-        raise DatabaseStartupError("数据库连接失败") from None
+        raise DatabaseStartupError("数据库连接失败", diagnostic=diagnostic) from None
+
+    # 登录成功不代表有建表、改表权限。只重试可识别的故障，迁移代码错误仍向上抛出。
+    try:
+        await _prepare_schema(engine, is_fresh)
+    except Exception as exc:
+        diagnostic = database_failure(exc, 'schema')
+        if diagnostic['reason'] == 'unknown':
+            raise
+        logger.error('数据库结构初始化失败：%s', diagnostic)
+        raise DatabaseStartupError('数据库结构初始化失败', diagnostic=diagnostic) from None
+
+
+async def _prepare_schema(engine: AsyncEngine, is_fresh: bool) -> None:
 
     # 4. 创建所有表（基于 ORM 模型）
     async with engine.begin() as conn:

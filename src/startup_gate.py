@@ -1,12 +1,14 @@
 """在同一 ASGI 生命周期内隔离首次安装、断库等待和正常业务。"""
 import asyncio
 import logging
+from time import monotonic
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import anyio
 from anyio.abc import TaskStatus
 from fastapi import FastAPI
+from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
@@ -26,6 +28,9 @@ class StartupGate:
         self.settings = settings
         self.active: FastAPI | None = None
         self.status = 'starting'
+        self.diagnostic: dict[str, str] | None = None
+        self.retry: anyio.Event | None = None
+        self.retry_after = 0.0
         self.controller = FastAPI(lifespan=self._lifespan, openapi_url=None)
         # 安装和断库等待共用 React 入口，业务启动后改由正式应用提供。
         register_pwa_routes(self.controller)
@@ -72,21 +77,28 @@ class StartupGate:
             try:
                 async with self.business.router.lifespan_context(self.business):
                     self.active = self.business
+                    self.diagnostic = None
                     self.status = 'ok'
                     if not announced:
                         task_status.started()
                     await self.stop.wait()
                     self.active = None
                     return
-            except DatabaseStartupError:
+            except DatabaseStartupError as exc:
                 if self.status == 'ok':
                     raise
                 self.status = 'database_unavailable'
+                self.diagnostic = exc.diagnostic
+                self.retry = anyio.Event()
                 if not announced:
                     task_status.started()
                     announced = True
                 logger.warning('数据库连接失败，10 秒后自动重试，不开放初始化接口')
-                await anyio.sleep(10)
+                # 手动重试只唤醒已有循环，不并发启动、不接受客户端指定的连接参数。
+                with anyio.move_on_after(10):
+                    await self.retry.wait()
+                self.retry = None
+                self.retry_after = monotonic() + 3
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope['type'] == 'lifespan':
@@ -100,6 +112,22 @@ class StartupGate:
             await send({'type': 'websocket.close', 'code': 1013})
         else:
             message = '数据库连接失败，正在自动重试' if self.status == 'database_unavailable' else '正在启动服务'
-            response = JSONResponse({'status': self.status, 'detail': message}, status_code=503)
+            payload = {'status': self.status, 'detail': message}
+            status_code = 503
+            if self.status == 'database_unavailable':
+                if (scope['path'] == '/api/startup/retry' and scope['method'] == 'POST'
+                        and Headers(scope=scope).get('x-startup-retry') == '1'):
+                    if self.retry is not None and not self.retry.is_set() and monotonic() >= self.retry_after:
+                        self.retry.set()
+                        status_code = 202
+                        payload['detail'] = '正在重试启动'
+                    else:
+                        status_code = 429
+                if scope['path'] in ('/api/health', '/api/startup/retry'):
+                    payload.update(diagnostic=self.diagnostic,
+                                   checking=self.retry is None or self.retry.is_set(),
+                                   canRetry=self.retry is not None and not self.retry.is_set()
+                                   and monotonic() >= self.retry_after)
+            response = JSONResponse(payload, status_code=status_code)
             response.headers['Cache-Control'] = 'no-store'
             await response(scope, receive, send)

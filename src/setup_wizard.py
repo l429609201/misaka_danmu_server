@@ -13,6 +13,7 @@ from pydantic import ValidationError
 
 from src.core.config import Settings, environment_values
 from src.services.setup_probe import probe_database, probe_redis
+from src.utils.diagnostics.database_failure import database_failure
 
 _FIELDS = {'database': {'type', 'host', 'port', 'name', 'user', 'password'},
            'cache': {'backend', 'redis_url'}, 'admin': {'initial_user', 'initial_password'}}
@@ -116,8 +117,9 @@ def create_setup_app(settings: Settings, config_path: Path, on_complete: Callabl
                     raise HTTPException(400, '请完整填写数据库配置，包括密码或明确选择空密码')
                 try:
                     has_users = await probe_database(db)
-                except Exception:
-                    raise HTTPException(400, '数据库连接失败，请检查地址、凭据及权限') from None
+                except Exception as exc:
+                    # 探测与保存复检共用同一脱敏结果，不能回显连接串或 SQL。
+                    raise HTTPException(400, database_failure(exc, 'probe')) from None
                 if action == 'database':
                     return {'has_users': has_users}
             if cache.backend not in {'memory', 'hybrid', 'database', 'redis'}:
