@@ -7,21 +7,28 @@
  */
 import { useEffect, useState } from 'react'
 import { ImageRenderer } from './renderers/ImageRenderer'
-import { LayeredRenderer } from './renderers/LayeredRenderer'
+import { BuiltinRenderer } from './renderers/BuiltinRenderer'
+import { Live2DRenderer } from './renderers/Live2DRenderer'
+import { CodexRenderer } from './renderers/CodexRenderer'
 
 /**
  * @param {string} state 当前情绪状态
  * @param {number} size 渲染尺寸
  * @param {boolean} floating 是否启用呼吸浮动（右下角悬浮时开，面板内可关）
  */
-export function PetStage({ state = 'idle', size = 120, floating = true, pet }) {
+export function PetStage({ state = 'idle', size = 120, floating = true, pet, onGroups, hidden = false, interacting = false }) {
   const [pageVisible, setPageVisible] = useState(() => typeof document === 'undefined' || !document.hidden)
   useEffect(() => {
     const updateVisibility = () => setPageVisible(!document.hidden)
     document.addEventListener('visibilitychange', updateVisibility)
     return () => document.removeEventListener('visibilitychange', updateVisibility)
   }, [])
-  const animClass = {
+  const live = pet?.mode === 'live2d' && pet.live?.path
+  const codex = pet?.mode === 'codex' && pet.managed === true && pet.codex
+  const assetKey = `${pet?.key}:${pet?.revision}`
+  // 实时骨架已经驱动呼吸与头部，不再给整个画布叠加浮动。
+  const rigged = !pet && ['idle', 'thinking', 'talking', 'queued'].includes(state)
+  const animClass = live || codex || rigged ? '' : {
     queued: 'pet-anim-queued',
     working: 'pet-anim-working',
     tool: 'pet-anim-tool',
@@ -34,13 +41,15 @@ export function PetStage({ state = 'idle', size = 120, floating = true, pet }) {
 
   return (
     <div className={`assistant-pet-stage ${animClass} ${pageVisible ? '' : 'is-page-hidden'}`}>
-      {/* 渲染器可插拔：idle 用分层渲染（眼睛跟随+眨眼），其余情绪用静态图渲染器 */}
-      {pet ? (
+      {/* 内置动作只适配原画，导入的形象仍使用自己的素材。 */}
+      {live ? (
+        <Live2DRenderer key={`${assetKey}:${live}:${size}`} pet={pet} state={state} size={size} visible={pageVisible && !hidden} onGroups={onGroups} />
+      ) : codex ? (
+        <CodexRenderer key={assetKey} pet={pet} state={state} size={size} visible={pageVisible && !hidden} interacting={interacting} onGroups={onGroups} />
+      ) : pet ? (
         <ImageRenderer state={state} size={size} images={pet.images} />
-      ) : state === 'idle' ? (
-        <LayeredRenderer size={size} />
       ) : (
-        <ImageRenderer state={state} size={size} />
+        <BuiltinRenderer state={state} size={size} visible={pageVisible && !hidden} interacting={interacting || !floating} />
       )}
     </div>
   )

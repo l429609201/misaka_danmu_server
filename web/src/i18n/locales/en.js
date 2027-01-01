@@ -4428,6 +4428,14 @@ Singer 2024 => {[rules=extra|pure version|preview|behind the scenes]}`,
   // Misaka Assistant (mascot chat component)
   assistant: {
     appearance: {
+      import: 'Import', export: 'Export', market: 'Pet market', closeMarket: 'Hide market', saveUse: 'Save and use',
+      importLimits: 'ZIP character pack, PNG or WebP, up to 32 MiB. Imports are shared with all dashboard users.',
+      imported: 'Added to the library. Preview the character and choose Use to select it.', importError: 'Import failed. Check the file format, size and connection.',
+      exportError: 'Export failed. Check that the character is available or try again later.', liveExport: 'Exports settings and the idle image only, not the administrator’s local Live2D model.',
+      codex: 'Codex pet', codexError: 'Animation unavailable. Showing the fallback image.', randomIdle: 'Random idle motions', state: 'Preview state', motion: 'Motion group for this state',
+      live2d: 'Live2D model', tap: 'Tap', drag: 'Drag', autoMotion: 'Auto match', loadModel: 'Load model',
+      liveHint: 'Upload a fallback idle image. Before startup, place the official live2dcubismcore.min.js and model files suitable for public access under static/live2d/. Enter the relative model path, load it and assign motion groups to states.',
+      liveError: 'Showing fallback image. Check the model path, textures, Cubism Core and browser WebGL support.',
       title: 'Appearance and personas', builtin: 'Built-in Misaka', follow: 'Follow default', global: 'Global default',
       personas: 'Manage personas', newPersona: 'New persona', personaName: 'Persona name', style: 'Describe tone, forms of address and style. Do not enter secrets.',
       personaHint: 'Applies to your web chats from the next message. Linking a character is optional. Tool permissions do not change.',

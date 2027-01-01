@@ -18,28 +18,6 @@ import thinkingImg from '@/assets/assistant/misaka-thinking.webp'
 import talkingImg from '@/assets/assistant/misaka-talking.webp'
 import avatarImg from '@/assets/assistant/misaka-avatar.webp'
 
-// idle 的分层素材：本体（已把眼珠涂成眼白）+ 独立眼睛层，用于"眼睛跟随鼠标 + 眨眼"
-import idleBodyImg from '@/assets/assistant/parts/人物本体.webp'
-import idleEyesImg from '@/assets/assistant/parts/眼睛.webp'
-
-/**
- * idle 分层配置（在 eye-demo.html 中实测标定）
- * bodyImg/eyesImg：两张分层素材
- * eyeWidthRatio：眼睛小图宽 / 本体图宽 = 170 / 512，用于按舞台尺寸等比换算眼睛渲染宽
- * eyeAspect：眼睛小图 高/宽 = 49 / 170
- * cx/cy：眼睛中心相对舞台的百分比定位（demo 实测：34.5 / 34.5）
- * followAmp：跟随鼠标的最大位移（px）。Q版小尺寸下 4 太夸张，降到 1.5 只微微瞟
- */
-export const IDLE_LAYERS = {
-  bodyImg: idleBodyImg,
-  eyesImg: idleEyesImg,
-  eyeWidthRatio: 170 / 512,
-  eyeAspect: 49 / 170,
-  cx: 34.5,
-  cy: 34.5,
-  followAmp: 1.5,
-}
-
 /** 所有合法情绪状态（渲染器/状态机的唯一真源） */
 export const PET_STATES = ['idle', 'queued', 'working', 'paused', 'thinking', 'tool', 'happy', 'sad', 'surprised', 'talking', 'greeting']
 

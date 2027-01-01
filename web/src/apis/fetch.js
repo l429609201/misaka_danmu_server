@@ -98,6 +98,8 @@ const api = {
       headers: { ...other.headers },
       params: data,
       signal: other.signal,
+      // 二进制形象资源仍走统一鉴权与会话续期。
+      responseType: other.responseType,
       timeout: other.timeout,
       onDownloadProgress: other.onDownloadProgress,
     })

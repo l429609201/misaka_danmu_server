@@ -14,6 +14,8 @@ venv/
 .idea/
 docker-compose.yml
 docs/
+# 建模源稿与制作预览不参与运行镜像构建。
+/artwork/
 *.md
 README*
 LICENSE

@@ -4992,6 +4992,14 @@ export default {
   // 御坂助手（看板娘对话组件）
   assistant: {
     appearance: {
+      import: '导入形象', export: '导出', market: '桌宠市场', closeMarket: '收起市场', saveUse: '保存并使用',
+      importLimits: '支持 ZIP 形象包、PNG 或 WebP，最大 32 MiB。导入后所有后台用户均可使用。',
+      imported: '已导入形象库，预览后可选择使用。', importError: '导入失败，请检查文件格式、大小和网络连接。',
+      exportError: '导出失败，请检查形象是否可用或稍后重试。', liveExport: '仅导出配置和待机图，不包含管理员本地的 Live2D 模型。',
+      codex: 'Codex 桌宠', codexError: '动画加载失败，已显示备用图。', randomIdle: '随机待机动作', state: '预览状态', motion: '状态动作组',
+      live2d: 'Live2D 模型', tap: '点击', drag: '拖拽', autoMotion: '自动匹配动作', loadModel: '加载模型',
+      liveHint: '先上传备用待机图。管理员需将官方 live2dcubismcore.min.js 和可公开的模型目录放入 static/live2d/ 后启动服务。填写模型相对路径，加载后为各状态选择动作组。',
+      liveError: '已显示备用图。请检查模型路径、纹理、Cubism Core 和浏览器 WebGL 支持。',
       title: '助手形象与人设', builtin: '内置御坂', follow: '跟随全局', global: '全局默认',
       personas: '管理人设', newPersona: '新建人设', personaName: '人设名称', style: '描述助手的语气、称呼与表达习惯，不要填入密钥。',
       personaHint: '人设仅用于当前账号的网页对话，从下一条消息生效。可选绑定形象，不改变工具权限。',

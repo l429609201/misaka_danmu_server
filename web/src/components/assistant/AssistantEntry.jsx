@@ -44,6 +44,7 @@ export function AssistantEntry({
   const { t } = useTranslation()
   const [walkMotion, setWalkMotion] = useState(null)
   const [pressed, setPressed] = useState(false)
+  const [hovering, setHovering] = useState(false)
   const [reaction, setReaction] = useState('')
   const wasDragging = useRef(false)
   const previousHide = useRef('')
@@ -204,8 +205,8 @@ export function AssistantEntry({
       }}
       onFocus={useDock ? enter : undefined}
       onBlur={useDock ? leave : undefined}
-      onMouseEnter={useDock && !isMobile ? enter : undefined}
-      onMouseLeave={useDock && !isMobile ? leave : undefined}
+      onMouseEnter={!isMobile ? () => { setHovering(true); if (useDock) enter() } : undefined}
+      onMouseLeave={!isMobile ? () => { setHovering(false); if (useDock) leave() } : undefined}
       role="button"
       tabIndex={0}
       aria-label={taskPhase ? `${t('assistant.title')} · ${getPetLabel(state, t)}` : t('assistant.title')}
@@ -222,7 +223,13 @@ export function AssistantEntry({
         </div>
       )}
       <div className="assistant-pet-dock-motion">
-        <PetStage pet={pet} state={dragging && state === 'idle' ? 'surprised' : state} size={size} floating />
+        {/* 点击和拖拽只驱动模型，不改变原有会话状态。 */}
+        <PetStage pet={pet} size={size} floating hidden={!!hideClass}
+          interacting={hovering || pressed || walking || !!notice}
+          state={['live2d', 'codex'].includes(pet?.mode) ? (dragging ? 'drag' : reaction === 'tap' ? 'tap' : state)
+            : dragging && state === 'idle' ? 'surprised'
+            : !pet && state === 'idle' && reaction === 'released' ? 'hips'
+            : !pet && state === 'idle' && reaction === 'tap' ? 'tap' : state} />
         {!walking && (hideClass === 'is-hide-left' || hideClass === 'is-hide-right') && (
           <img
             className="assistant-pet-peek"

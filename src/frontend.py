@@ -48,6 +48,10 @@ def mount_frontend(app: FastAPI, app_settings: Any, *, public_only: bool = False
     # 初始化期间只提供构建产物，不依赖或暴露用户图片目录。
     if not public_only:
         app.mount("/data/images", StaticFiles(directory="config/image"), name="cached_images")
+        # 只挂载管理员单独部署的公开运行资源，不从形象上传接口接收脚本。
+        live2d = _WEB_DIST.parents[1] / 'static' / 'live2d'
+        if live2d.is_dir():
+            app.mount('/static/live2d', StaticFiles(directory=live2d), name='live2d')
 
     if app_settings.environment == "development":
         @app.get("/{full_path:path}", include_in_schema=False)

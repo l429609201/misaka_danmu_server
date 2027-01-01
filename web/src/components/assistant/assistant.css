@@ -4,6 +4,19 @@
  * ============================================================ */
 
 /* ---------- 形象与伪动效 ---------- */
+.assistant-sleep {
+  position: absolute;
+  top: 31%; left: 66%;
+  color: #355977;
+  font: bold 16px/1 system-ui;
+  text-shadow: 0 0 3px white, 0 0 5px white;
+  animation: assistantSleep 2.8s ease-out infinite;
+}
+@keyframes assistantSleep {
+  from { opacity: 0; transform: translateY(6px) scale(.7); }
+  35% { opacity: 1; }
+  to { opacity: 0; transform: translate(9px, -16px) rotate(12deg); }
+}
 .assistant-pet-stage {
   display: flex;
   justify-content: center;

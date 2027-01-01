@@ -21,10 +21,10 @@ import json
 import logging
 import secrets
 from datetime import timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from src.api.auth import get_current_user
@@ -34,6 +34,7 @@ from src.workflows.assistant_code import get_assistant_code_workflow
 from src.workflows import assistant_pets as pets
 from src.workflows import assistant_personas as profiles
 from src.services.config_service import ConfigService
+from src.services import pet_market
 from src.services.ai_service import get_ai_service
 from src.services.service_container import get_database_service
 from src.core.timezone import get_app_timezone, get_now
@@ -106,6 +107,70 @@ async def select_pet(selection: pets.Selection, user: ui_models.User = Depends(g
         await pets.choose_pet(config, user.id, selection)
     except ValueError as exc:
         raise HTTPException(400, '所选形象不可用') from exc
+
+
+@router.post('/assistant/pets/import')
+async def import_pet(request: Request, filename: str = Query(min_length=1, max_length=255),
+                     user: ui_models.User = Depends(get_current_user)) -> dict:
+    """流式限量接收形象包，返回已安装但尚未选用的形象。"""
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > pets.MAX_UPLOAD:
+            raise HTTPException(413, '素材包不能超过 32 MiB')
+        body.extend(chunk)
+    try:
+        return await pets.import_pet(bytes(body), filename)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(500, '形象写入失败') from exc
+
+
+@router.get('/assistant/pets/{key}/asset')
+async def pet_asset(key: str, path: str, user: ui_models.User = Depends(get_current_user)) -> Response:
+    """按登录权限提供模型数据，不公开挂载上传目录。"""
+    try:
+        data, mime = await pets.read_asset(key, path)
+    except ValueError as exc:
+        raise HTTPException(404, '形象资源不可用') from exc
+    return Response(data, media_type=mime, headers={'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store'})
+
+
+@router.get('/assistant/pets/{key}/export')
+async def export_pet(key: str, user: ui_models.User = Depends(get_current_user)) -> Response:
+    """下载可再次导入的形象归档。"""
+    try:
+        archive = await pets.export_pet(key)
+    except ValueError as exc:
+        raise HTTPException(400, '无法导出此形象') from exc
+    return Response(archive, media_type='application/zip', headers={
+        'Content-Disposition': f'attachment; filename="pet-{key}.zip"', 'Cache-Control': 'no-store'})
+
+
+Market = Literal['codex-pets', 'openpets', 'petdex']
+
+
+@router.get('/assistant/pet-market/items')
+async def market_items(market: Market, keyword: str = Query('', max_length=100), page: int = Query(1, ge=1, le=20000),
+                       page_size: int = Query(8, alias='pageSize', ge=1, le=50),
+                       user: ui_models.User = Depends(get_current_user)) -> dict:
+    """查询预设市场，不接受任意远程地址。"""
+    try:
+        return await pet_market.list_items(market, keyword, page, page_size)
+    except ValueError as exc:
+        raise HTTPException(502, '市场暂不可用') from exc
+
+
+@router.get('/assistant/pet-market/{action}')
+async def market_asset(action: Literal['download', 'preview'], market: Market,
+                       item_id: str = Query(alias='id', pattern=r'^[A-Za-z0-9_-]{1,128}$'),
+                       user: ui_models.User = Depends(get_current_user)) -> Response:
+    """市场下载只返回数据，用户选定后经本地导入器统一校验。"""
+    try:
+        data, mime = await pet_market.get_asset(market, item_id, action == 'preview')
+    except ValueError as exc:
+        raise HTTPException(502, '素材不可用，请刷新市场') from exc
+    return Response(data, media_type=mime, headers={'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store'})
 
 
 @router.get('/assistant/pets/{key}')

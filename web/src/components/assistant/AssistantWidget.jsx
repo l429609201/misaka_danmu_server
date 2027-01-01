@@ -25,12 +25,11 @@ import './assistant.css'
 export function AssistantWidget() {
   const { t } = useTranslation()
   const isMobile = useAtomValue(isMobileAtom)
-  // 助手形象开关（默认关闭）：关闭时只显示简洁按钮，可在头像菜单开启
+  // 形象默认开启，不改变助手总开关和已保存的简洁按钮偏好。
   const [petVisible, setPetVisible] = useAtom(assistantPetVisibleAtom)
-  // 助手形象开关以后端配置为准：挂载时读取一次（读取失败保持默认关闭）
   useEffect(() => {
     getConfig(ASSISTANT_PET_CONFIG_KEY)
-      .then(res => setPetVisible(res?.data?.value === 'true'))
+      .then(res => setPetVisible((res?.data?.value ?? 'true') === 'true'))
       .catch(() => {})
   }, [setPetVisible])
   // 助手总开关以后端配置为准（默认关闭，只有明确为 true 才显示）

@@ -2,23 +2,27 @@
  * 分层渲染器（LayeredRenderer）
  * ------------------------------------------------------------
  * 用于 idle 状态：本体（眼珠已涂成眼白）打底 + 独立眼睛层叠加，
- * 眼睛层随鼠标小幅移动（跟随）并定时眨眼（scaleY 压扁）。
- * 定位参数在 eye-demo.html 中实测标定，集中放在 petActions 的 IDLE_LAYERS。
+ * 眼睛层随鼠标小幅移动，眨眼时以闭眼画层遮住眼白。
+ * 旧版定位参数和拆层素材仅在本渲染器中引用，避免默认舞台打包两套素材。
  *
  * 与 ImageRenderer 接口保持一致（state/size/className），可被 PetStage 无缝调用。
  */
 import { useEffect, useRef } from 'react'
-import { IDLE_LAYERS } from '../petActions'
+import bodyImg from '@/assets/assistant/parts/人物本体.webp'
+import eyesImg from '@/assets/assistant/parts/眼睛.webp'
+import lids from '@/assets/assistant/parts/lids.webp'
+
+const eyeWidthRatio = 170 / 512, eyeAspect = 49 / 170
+const cx = 34.5, cy = 34.5, followAmp = 1.5
 
 export function LayeredRenderer({ size = 120, className = '' }) {
-  const { bodyImg, eyesImg, eyeWidthRatio, eyeAspect, cx, cy, followAmp } = IDLE_LAYERS
 
   const stageRef = useRef(null)
   const eyesRef = useRef(null)
-  // 目标位移与当前位移（rAF 平滑插值），眨眼缩放
+  const lidsRef = useRef(null)
+  // 目标位移与当前位移（rAF 平滑插值）
   const target = useRef({ x: 0, y: 0 })
   const cur = useRef({ x: 0, y: 0 })
-  const blink = useRef(1)
 
   // 眼睛层布局：按舞台实际宽度等比换算尺寸与居中定位
   const layout = () => {
@@ -44,7 +48,7 @@ export function LayeredRenderer({ size = 120, className = '' }) {
     const applyEyes = () => {
       if (eyesRef.current) {
         eyesRef.current.style.transform =
-          `translate(${cur.current.x}px, ${cur.current.y}px) scaleY(${blink.current})`
+          `translate(${cur.current.x}px, ${cur.current.y}px)`
       }
     }
     const tick = () => {
@@ -77,11 +81,12 @@ export function LayeredRenderer({ size = 120, className = '' }) {
     let blinkResetTimer = 0
     const scheduleBlink = () => {
       blinkTimer = setTimeout(() => {
-        blink.current = 0.1
-        applyEyes()
+        if (!lidsRef.current?.naturalWidth) return scheduleBlink()
+        lidsRef.current.style.opacity = '1'
+        eyesRef.current.style.opacity = '0'
         blinkResetTimer = setTimeout(() => {
-          blink.current = 1
-          applyEyes()
+          lidsRef.current.style.opacity = '0'
+          eyesRef.current.style.opacity = '1'
         }, 110)
         scheduleBlink()
       }, 2500 + Math.random() * 2500)
@@ -125,6 +130,8 @@ export function LayeredRenderer({ size = 120, className = '' }) {
         }}
         onLoad={layout}
       />
+      <img ref={lidsRef} src={lids} alt="" draggable={false}
+        style={{ position: 'absolute', inset: 0, width: '100%', opacity: 0 }} />
     </div>
   )
 }

@@ -160,9 +160,9 @@ const AutoMatchSetting = () => {
         getConfig('assistantFrequencyPenalty').catch(() => ({ data: { value: '0.0' } })),
         getConfig('assistantTimeout').catch(() => ({ data: { value: '120' } })),
         getConfig('assistantProxyEnabled').catch(() => ({ data: { value: 'false' } })),
-        // 助手总开关与形象展示开关（都默认关）
+        // 总开关默认关闭；启用后默认展示内置动态形象。
         getConfig(ASSISTANT_ENABLED_CONFIG_KEY).catch(() => ({ data: { value: 'false' } })),
-        getConfig(ASSISTANT_PET_CONFIG_KEY).catch(() => ({ data: { value: 'false' } }))
+        getConfig(ASSISTANT_PET_CONFIG_KEY).catch(() => ({ data: { value: 'true' } }))
       ])
 
       const enabled = enabledRes.data.value === 'true'
@@ -228,7 +228,7 @@ const AutoMatchSetting = () => {
         assistantTimeout: parseInt(asstTimeoutRes.data.value || '120', 10),
         assistantProxyEnabled: asstProxyEnabledRes.data.value === 'true',
         assistantEnabled: asstEnabledRes.data.value === 'true',
-        assistantPetVisible: asstPetVisibleRes.data.value === 'true',
+        assistantPetVisible: (asstPetVisibleRes.data.value ?? 'true') === 'true',
       })
 
       // 设置当前选中的提供商配置
