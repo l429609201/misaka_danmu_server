@@ -10,16 +10,19 @@ const result = await build({
     import {createRoot} from 'react-dom/client'
     import {PetPicker} from './src/components/assistant/pet/PetPicker'
     import {useAppearance} from './src/components/assistant/pet/useAppearance'
+    import {BrowserRouter} from 'react-router-dom'
+    import AIPage from './src/pages/ai'
     import i18n from 'i18next'
     import {initReactI18next} from 'react-i18next'
     i18n.use(initReactI18next).init({lng:'zh',resources:{zh:{translation:{}}},initImmediate:false})
     function App(){
       const a=useAppearance(true)
+      if (location.search) return <><output>{a.catalog?.selection}</output><BrowserRouter><AIPage/></BrowserRouter></>
       return <><output>{a.catalog?.persona?.name || 'builtin'}:{a.pet?.key || 'builtin'}</output><PetPicker appearance={a}/></>
     }
     createRoot(document.querySelector('#root')).render(<App/>)` },
   alias: { '@': root+'src' }, jsx: 'automatic', bundle: true, write: false, outdir: 'memory',
-  loader: { '.webp': 'dataurl', '.png': 'dataurl' }, define: { 'process.env.NODE_ENV': '"production"' },
+  loader: { '.webp': 'dataurl', '.png': 'dataurl', '.svg': 'dataurl', '.css': 'empty' }, define: { 'process.env.NODE_ENV': '"production"' },
 })
 const browser = await launch({ headless: true })
 try {
@@ -30,10 +33,17 @@ try {
   const key = 'a'.repeat(24)
   let book = { items: [], selected: 'misaka_20001', revision: '' }
   let writes = 0
+  let selection = 'builtin'
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url())
     if (url.hostname !== 'test.invalid') return route.abort()
-    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' })
+    if (['/', '/ai'].includes(url.pathname)) return route.fulfill({ contentType: 'text/html', body: '<div id="root"></div>' })
+    if (url.pathname.endsWith('/providers')) return route.fulfill({ json: [] })
+    if (url.pathname.includes('/config/')) return route.fulfill({ json: { value: 'false' } })
+    if (url.pathname.endsWith('/pets/selection')) {
+      selection = req.postDataJSON().key
+      return route.fulfill({ status: 204 })
+    }
     if (url.pathname.endsWith('/personas')) {
       if (req.method() === 'PUT') {
         book = req.postDataJSON()
@@ -43,7 +53,7 @@ try {
       return route.fulfill({ json: book })
     }
     if (url.pathname.endsWith('/pets')) return route.fulfill({ json: {
-      selection: 'builtin', default: 'builtin', items: [{ name: '画像甲', key }], versions: { [key]: 1 }, persona: book.items.find(i => i.key === book.selected),
+      selection, default: 'builtin', items: [{ name: '画像甲', key }], versions: { [key]: 1 }, persona: book.items.find(i => i.key === book.selected),
     } })
     if (url.pathname.endsWith(key)) return route.fulfill({ json: { key, images: { idle: await page.evaluate(() => document.createElement('canvas').toDataURL('image/webp')) } } })
     return route.abort()
@@ -69,4 +79,14 @@ try {
   assert.equal(writes, 3)
   assert.deepEqual(errors, [])
   console.log('PASS 人设新增、绑定、切换、删除及恢复个人选择')
+  // 助手关闭时也应能从 AI 分页进入，选择后通知同页的悬浮实例。
+  await page.goto('https://test.invalid/ai?key=assistant')
+  await page.addScriptTag({ content: result.outputFiles.find(f => f.path.endsWith('.js')).text })
+  await page.locator('.ant-alert-action button').filter({ hasText: 'assistant.appearance.title' }).click()
+  await page.locator('section .pet-choice canvas').waitFor()
+  assert.equal(new URL(page.url()).searchParams.get('key'), 'appearance')
+  await page.locator('section .pet-choice').filter({ hasText: '画像甲' }).locator('button').first().click()
+  await page.locator('output').filter({ hasText: key }).waitFor()
+  assert.deepEqual(errors, [])
+  console.log('PASS AI 分页入口、内嵌形象列表、选择同步')
 } finally { await browser.close() }

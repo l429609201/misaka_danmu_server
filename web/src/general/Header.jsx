@@ -128,6 +128,7 @@ const navItems = [
     { key: 'match', label: 'nav.aiMatch', icon: 'jingzhun' },
     { key: 'recognition', label: 'nav.aiRecognition', icon: 'renlianshibie_o' },
     { key: 'assistant', label: 'nav.aiAssistant', icon: 'ai' },
+    { key: 'appearance', label: 'assistant.appearance.title', icon: 'ai1' },
     { key: 'skills', label: 'nav.aiSkills', icon: 'MCP' },
     { key: 'metrics', label: 'nav.aiMetrics', icon: 'tongji-jinhangzhongderenwushuliang' },
   ]},

@@ -8,6 +8,7 @@ import api from '@/apis/fetch'
 import { QuestionCircleOutlined, SaveOutlined, ThunderboltOutlined, CheckCircleOutlined, CloseCircleOutlined, ReloadOutlined } from '@ant-design/icons'
 import AIMetrics from './AIMetrics'
 import { SkillManager } from './SkillManager'
+import { AppearanceSettings } from '@/components/assistant/pet/PetPicker'
 import { useAtomValue, useSetAtom } from 'jotai'
 import {
   isMobileAtom, assistantEnabledAtom, assistantPetVisibleAtom,
@@ -18,7 +19,7 @@ import { useHashTab } from '@/hooks/useHashTab'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 
 // AI 页面子 Tab key（与 Header.jsx 中 AI 分组的二级菜单一致）
-export const AI_TAB_KEYS = ['connection', 'match', 'recognition', 'assistant', 'skills', 'metrics']
+export const AI_TAB_KEYS = ['connection', 'match', 'recognition', 'assistant', 'appearance', 'skills', 'metrics']
 
 // 功能搜索锚点 -> 内层 Tab key。定义在模块级保证引用稳定。
 const AUTOMATCH_ANCHOR_TABS = {
@@ -1339,6 +1340,7 @@ const AutoMatchSetting = () => {
                 type="info"
                 message={t('autoMatch.assistantAlertTitle')}
                 description={t('autoMatch.assistantAlertDesc')}
+                action={<Button onClick={() => setActiveTab('appearance')}>{t('assistant.appearance.title')}</Button>}
                 style={{ marginBottom: 16 }}
               />
               <Row gutter={[16, 16]}>
@@ -1471,6 +1473,10 @@ const AutoMatchSetting = () => {
               </Card>
             </TabPane>
 
+            <TabPane tab={t('assistant.appearance.title')} key="appearance">
+              {/* 离开分页即释放预览和市场请求，不依赖助手总开关。 */}
+              {activeTab === 'appearance' && <Card><AppearanceSettings /></Card>}
+            </TabPane>
             {/* 标签页: 御坂技能管理（用户可自制 skill 到 config/skills/） */}
             <TabPane tab={t('autoMatch.skillsTab')} key="skills">
               <Card>

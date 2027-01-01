@@ -17,7 +17,7 @@ export async function fetchPet(key, signal) {
   return data
 }
 
-export function useAppearance(enabled) {
+export function useAppearance(enabled, inline = false) {
   const [pet, setPet] = useState(null)
   const [catalog, setCatalog] = useState(null)
   const [failed, setFailed] = useState(false)
@@ -62,18 +62,28 @@ export function useAppearance(enabled) {
       setFailed(false)
       return
     }
-    reload()
+    reload(inline)
+    // 设置页与悬浮助手各自维护预览；只通知另一实例重新读取已保存的选择。
+    const onChanged = event => {
+      if (event.detail !== request) reload(showingPreviews.current)
+    }
+    window.addEventListener('assistant:appearance', onChanged)
     const onFocus = () => { if (Date.now() - last.current > 30000) reload(showingPreviews.current) }
     window.addEventListener('focus', onFocus)
     return () => {
       request.current?.abort()
       request.current = null
       window.removeEventListener('focus', onFocus)
+      window.removeEventListener('assistant:appearance', onChanged)
     }
-  }, [enabled, reload])
+  }, [enabled, inline, reload])
+  const refreshAfterSave = () => {
+    window.dispatchEvent(new CustomEvent('assistant:appearance', { detail: request }))
+    return reload(true)
+  }
   const closePicker = () => {
     showingPreviews.current = false
     setCatalog(previous => previous && { ...previous, items: [] })
   }
-  return { pet, catalog, failed, reload, closePicker }
+  return { pet, catalog, failed, reload, refreshAfterSave, closePicker }
 }

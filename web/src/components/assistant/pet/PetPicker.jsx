@@ -7,7 +7,7 @@ import { PetStage } from './PetStage'
 import { PersonaEditor } from './PersonaEditor'
 import PetMarket from './PetMarket'
 import { exportPet, importPet } from './petAssets'
-import { fetchPet, petsUrl } from './useAppearance'
+import { fetchPet, petsUrl, useAppearance } from './useAppearance'
 
 const empty = () => ({ name: '', mode: 'renderer', images: {} })
 const readImage = file => new Promise((resolve, reject) => {
@@ -18,11 +18,17 @@ const readImage = file => new Promise((resolve, reject) => {
 })
 
 /** 管理共享形象库、个人选择和人设绑定。 */
-export function PetPicker({ appearance }) {
+export function AppearanceSettings() {
+  const appearance = useAppearance(true, true)
+  return <PetPicker appearance={appearance} inline />
+}
+
+// 设置页直接展示形象列表，聊天头像继续沿用弹窗，二者共享编辑与选择逻辑。
+export function PetPicker({ appearance, inline = false }) {
   const { t } = useTranslation()
   const tr = key => t(`assistant.appearance.${key}`)
-  const { pet, catalog, failed, reload } = appearance
-  const [open, setOpen] = useState(false)
+  const { pet, catalog, failed, reload, refreshAfterSave = reload } = appearance
+  const [open, setOpen] = useState(inline)
   const [profiles, setProfiles] = useState(false)
   const [market, setMarket] = useState(false)
   const fileInput = useRef(null)
@@ -72,7 +78,7 @@ export function PetPicker({ appearance }) {
   const choose = (key, scope) => run(async () => {
     await api.put(`${petsUrl}/selection`, { key, scope })
     edit(null)
-    await reload(true)
+    await refreshAfterSave(true)
   })
   const save = (use = false) => run(async () => {
     const { name, mode, images, key } = draft
@@ -82,7 +88,7 @@ export function PetPicker({ appearance }) {
     edit(null)
     try {
       if (use) await api.put(`${petsUrl}/selection`, { key: data.key, scope: 'user' })
-    } finally { await reload(true) }
+    } finally { await refreshAfterSave(true) }
   })
   const label = name => PET_STATES.includes(name) ? getPetLabel(name, t) : tr(name)
   const slots = [...PET_STATES, 'avatar', ...(draft?.mode === 'stage' ? ['walk', 'peekLeft', 'peekRight'] : [])]
@@ -99,16 +105,10 @@ export function PetPicker({ appearance }) {
       if (PET_STATES.includes(slot)) setPreview(slot)
     })
   }
-  return <>
-    <button type="button" className="pet-picker-trigger" title={tr('title')} aria-label={tr('title')}
-      onClick={() => { setOpen(true); run(() => reload(true)) }}>
-      <Avatar className="assistant-title-avatar" size={36} src={pet?.images.avatar || pet?.images.idle || AVATAR_IMG} />
-    </button>
-    <Modal open={open} title={tr('title')} width={580} zIndex={1200} footer={null}
-      onCancel={() => { if (!busy) { edit(null); setProfiles(false); setOpen(false); appearance.closePicker() } }}>
+  const content = <>
       {failed && <Alert type="warning" message={tr('fallback')} action={<Button disabled={busy} onClick={() => run(() => reload(true))}>{tr('retry')}</Button>} />}
       {!profiles && catalog?.persona?.pet && <Alert type="info" message={tr('bound')} />}
-      {profiles ? <PersonaEditor pets={items} busy={busy} setBusy={setBusy} reload={reload} back={() => setProfiles(false)} />
+      {profiles ? <PersonaEditor pets={items} busy={busy} setBusy={setBusy} reload={refreshAfterSave} back={() => setProfiles(false)} />
       : draft ? <Space direction="vertical" style={{ width: '100%' }}>
         <Alert type="info" message={tr('limits')} description={tr('shared')} />
         <Input placeholder={tr('name')} value={draft.name} maxLength={40} disabled={busy}
@@ -195,7 +195,7 @@ export function PetPicker({ appearance }) {
                 <Button size="small" disabled={busy || item.broken} onClick={() => run(async () => edit(await fetchPet(item.key)))}>{tr('edit')}</Button>
                 <Button size="small" disabled={busy || item.broken} onClick={() => run(() => exportPet(item.key), 'exportError')}>{tr('export')}</Button>
                 <Popconfirm title={tr('confirmDelete')} onConfirm={() => run(async () => {
-                  await api.delete(`${petsUrl}/${item.key}`); await reload(true)
+                   await api.delete(`${petsUrl}/${item.key}`); await refreshAfterSave(true)
                 })}><Button size="small" danger disabled={busy || catalog?.default === item.key}>{tr('remove')}</Button></Popconfirm>
               </>}
             </Space></div>
@@ -203,6 +203,16 @@ export function PetPicker({ appearance }) {
           </div>
         </div>)}
       </>}
+  </>
+  if (inline) return <section aria-label={tr('title')}>{content}</section>
+  return <>
+    <button type="button" className="pet-picker-trigger" title={tr('title')} aria-label={tr('title')}
+      onClick={() => { setOpen(true); run(() => reload(true)) }}>
+      <Avatar className="assistant-title-avatar" size={36} src={pet?.images.avatar || pet?.images.idle || AVATAR_IMG} />
+    </button>
+    <Modal open={open} title={tr('title')} width={580} zIndex={1200} footer={null}
+      onCancel={() => { if (!busy) { edit(null); setProfiles(false); setOpen(false); appearance.closePicker() } }}>
+      {content}
     </Modal>
   </>
 }
