@@ -126,7 +126,8 @@ export function MisakaRenderer({ state, size, fallback }) {
   }, [size])
 
   const height = Math.round(size * 617 / 512)
-  const ratio = Math.min(2, window.devicePixelRatio || 1)
+  // 小卡片使用双倍采样，避免低像素密度屏幕丢失眼睛和发丝细节。
+  const ratio = size <= 104 ? 2 : Math.min(2, window.devicePixelRatio || 1)
   return <div className="assistant-pet-layered" data-builtin-action={state} style={{ position: 'relative', width: size, height }}>
     {!ready && <img src={fallback} draggable={false} alt="" style={{ width: size, height, objectFit: 'contain' }} />}
     <canvas ref={canvas} aria-hidden="true" className="assistant-pet-img is-visible"

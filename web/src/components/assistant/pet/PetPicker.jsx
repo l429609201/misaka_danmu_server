@@ -48,7 +48,9 @@ export function PetPicker({ appearance, inline = false }) {
   const builtin = { key: 'builtin', name: tr('builtin'), preview: getPetImage('idle') }
   const items = [builtin, ...(catalog?.items || [])]
   const global = items.find(item => item.key === catalog?.default) || builtin
-  const choices = [{ ...global, key: 'default', name: `${tr('follow')} · ${global.name}` }, ...items]
+  // 跟随是账号偏好，不是额外的形象；关闭跟随时固定当前全局选择。
+  const following = catalog?.selection === 'default'
+  const selectedKey = following ? global.key : catalog?.selection
   const run = async (action, error = 'error') => {
     setBusy(true)
     try { return await action() } catch (e) {
@@ -179,19 +181,24 @@ export function PetPicker({ appearance, inline = false }) {
           <Button disabled={busy} onClick={() => setProfiles(true)}>{tr('personas')}</Button></Space>
         <p>{tr('importLimits')}</p>
         {open && market && <PetMarket busy={busy} onInstall={install} />}
-        {choices.map(item => <div key={item.key} className="pet-choice">
+        <Space wrap>
+          <Switch aria-label={tr('follow')} checked={following} disabled={busy || !catalog || global.broken}
+            onChange={checked => choose(checked ? 'default' : global.key, 'user')} />
+          {tr('follow')}
+        </Space>
+        {items.map(item => <div key={item.key} className="pet-choice">
           {/* 与悬浮入口共用实时御坂，关闭弹窗后不保留动画循环。 */}
-          {item.key === 'builtin' && open ? <PetStage size={60} floating={false} />
-            : item.preview && <img width={60} height={72} style={{ objectFit: 'contain' }} src={item.preview} alt="" />}
+          {item.key === 'builtin' && open ? <PetStage size={96} floating={false} />
+            : item.preview && <img width={96} height={116} style={{ objectFit: 'contain' }} src={item.preview} alt="" />}
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
             <strong>{item.name}</strong> {item.mode && tr(item.mode)} {item.broken && tr('error')}
             <div><Space wrap size={4}>
-              <Button size="small" type={catalog?.selection === item.key ? 'primary' : 'default'} disabled={busy || item.broken}
-                onClick={() => choose(item.key, 'user')}>{catalog?.selection === item.key ? tr('selected') : tr('use')}</Button>
-              {item.key !== 'default' && <Popconfirm title={tr('confirmGlobal')} onConfirm={() => choose(item.key, 'global')}>
+              <Button size="small" type={selectedKey === item.key ? 'primary' : 'default'} disabled={busy || item.broken}
+                onClick={() => { if (selectedKey !== item.key) choose(item.key, 'user') }}>{selectedKey === item.key ? tr('selected') : tr('use')}</Button>
+              <Popconfirm title={tr('confirmGlobal')} onConfirm={() => choose(item.key, 'global')}>
                 <Button size="small" disabled={busy || item.broken || catalog?.default === item.key}>{catalog?.default === item.key ? tr('global') : tr('setGlobal')}</Button>
-              </Popconfirm>}
-              {!['builtin', 'default'].includes(item.key) && <>
+              </Popconfirm>
+              {item.key !== 'builtin' && <>
                 <Button size="small" disabled={busy || item.broken} onClick={() => run(async () => edit(await fetchPet(item.key)))}>{tr('edit')}</Button>
                 <Button size="small" disabled={busy || item.broken} onClick={() => run(() => exportPet(item.key), 'exportError')}>{tr('export')}</Button>
                 <Popconfirm title={tr('confirmDelete')} onConfirm={() => run(async () => {
@@ -199,7 +206,7 @@ export function PetPicker({ appearance, inline = false }) {
                 })}><Button size="small" danger disabled={busy || catalog?.default === item.key}>{tr('remove')}</Button></Popconfirm>
               </>}
             </Space></div>
-            {item.mode === 'live2d' && !item.managed && item.key !== 'default' && <small>{tr('liveExport')}</small>}
+            {item.mode === 'live2d' && !item.managed && <small>{tr('liveExport')}</small>}
           </div>
         </div>)}
       </>}
