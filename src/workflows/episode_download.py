@@ -3,11 +3,13 @@ import asyncio
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import nullcontext
 from time import monotonic
 from typing import Any, TypeVar
 
 from src.rate_limiter import RateLimiter, RateLimitExceededError
 from src.utils.danmaku.progress import BatchProgress
+from src.utils.danmaku.segment_cache import bypass_segment_cache
 from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, share_segment_pool
 from src.utils.diagnostics import telemetry
 
@@ -39,6 +41,7 @@ async def iter_episode_comments(
     scraper: Any, episodes: Sequence, rate_limiter: RateLimiter, progress_callback: Callable,
     first_episode_comments: list | None = None, is_fallback: bool = False,
     fallback_type: str | None = None, *, wait_all_limits: bool = False,
+    force_refresh: bool = False,
 ) -> AsyncIterator[tuple[int, list | Exception | None]]:
     """返回原始位置而非集号，避免同集号不同记录错配。"""
     total = len(episodes)
@@ -63,8 +66,10 @@ async def iter_episode_comments(
                 else:
                     await rate_limiter.check(scraper.provider_name)
                 # 只读预检后仍须由统一入口原子占额，不能绕过许可直接调用源。
-                result = await scraper.get_comments(episode.episodeId, progress_callback=progress,
-                                                    pool=fallback_type if is_fallback else 'global')
+                # 仅手动刷新在抓取期间跳过分片缓存，不影响自动下载或后续入库。
+                with bypass_segment_cache() if force_refresh else nullcontext():
+                    result = await scraper.get_comments(episode.episodeId, progress_callback=progress,
+                                                        pool=fallback_type if is_fallback else 'global')
                 await report(i, 100, f'{episode.title} 获取完成，共 {len(result or [])} 条')
                 return result
             except RateLimitExceededError as exc:
@@ -103,11 +108,13 @@ async def iter_episode_comments(
 async def download_episode_comments_concurrent(
     scraper: Any, episodes: list, rate_limiter: RateLimiter, progress_callback: Callable,
     first_episode_comments: list | None = None, is_fallback: bool = False, fallback_type: str | None = None,
+    *, force_refresh: bool = False,
 ) -> list[tuple[int, list | None]]:
     """兼容单集刷新等列表调用方；限流不能冒充无弹幕。"""
     results = []
     async for i, result in iter_episode_comments(scraper, episodes, rate_limiter, progress_callback,
-                                                  first_episode_comments, is_fallback, fallback_type):
+                                                  first_episode_comments, is_fallback, fallback_type,
+                                                  force_refresh=force_refresh):
         if isinstance(result, Exception):
             logger.error('分集 %s 下载失败: %s', episodes[i].title, result)
             result = None

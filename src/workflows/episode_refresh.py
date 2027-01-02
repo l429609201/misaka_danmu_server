@@ -24,7 +24,7 @@ async def update_empty_refresh_time(episode_id: int) -> None:
 async def refresh_one_episode(
     episode_id: int, manager: Any, rate_limiter: Any,
     progress_callback: Callable, config_service: Any, profiler: Any,
-    *, unlock_version: int | None = None,
+    *, unlock_version: int | None = None, force_refresh: bool = False,
 ) -> str:
     """使用短事务解析源信息，空响应保留旧抓取时间以允许后续重试。"""
     await progress_callback(0, "正在获取分集信息...")
@@ -74,7 +74,7 @@ async def refresh_one_episode(
     # 并发下载工具已经映射到 30–90%，不再进行第二次缩放。
     async with profiler.step("下载弹幕"):
         results = await download_episode_comments_concurrent(
-            scraper, [episode], rate_limiter, progress_callback,
+            scraper, [episode], rate_limiter, progress_callback, force_refresh=force_refresh,
         )
     comments = results[0][1] if results else None
     if not comments:

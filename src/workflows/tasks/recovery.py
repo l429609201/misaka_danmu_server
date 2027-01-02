@@ -135,6 +135,8 @@ class TaskRecoveryResolver:
                     "refresh_episode", episodeId=episode_id,
                     manager=scraper_manager, rate_limiter=rate_limiter,
                     config_service=self.task_manager.config_service,
+                    # 旧任务和自动补下载没有手动标记，仍使用分片缓存。
+                    force_refresh=task_parameters.get("force_refresh") is True,
                 )
 
             elif task_type == "incremental_refresh":

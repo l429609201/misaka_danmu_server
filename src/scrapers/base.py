@@ -25,11 +25,12 @@ from contextlib import aclosing, asynccontextmanager
 from contextvars import ContextVar
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import unescape
 from html.parser import HTMLParser
-from typing import Any, AsyncIterator, Callable, ClassVar, Dict, List, Mapping, Optional, Tuple, Union
+from typing import Any, AsyncIterator, Awaitable, Callable, ClassVar, Dict, List, Mapping, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlparse, urlsplit
 
 import aiohttp
@@ -63,7 +64,11 @@ from src.services.rust_acceleration_service import get_rust_acceleration_service
 from src.utils.danmaku.p_fields import normalize_p_attr
 from src.utils.danmaku.progress import download_progress
 from src.utils.danmaku.request_gate import RequestGate
-from src.utils.danmaku.segments import DOWNLOAD_CONCURRENCY, iter_comment_segments, parsing_payload, process_comment_batch, run_compute
+from src.utils.danmaku.segment_cache import decode_segment, encode_segment, segment_cache_bypassed
+from src.utils.danmaku.segments import (
+    DOWNLOAD_CONCURRENCY, iter_comment_segments, parsing_payload, process_comment_batch,
+    run_compute, wait_shared_segment,
+)
 from src.utils.diagnostics.buffered_logging import search_logger
 from src.utils.diagnostics.performance_tracker import track_performance
 from src.utils.diagnostics.telemetry import download_early_stop, download_metric, download_timer
@@ -120,6 +125,7 @@ class BaseScraper(ABC):
     """
 
     scraper_api_version = SCRAPER_API_VERSION
+    _uses_segment_gate = False
 
     @property
     def _search_timeout(self) -> float:
@@ -156,6 +162,12 @@ class BaseScraper(ABC):
         self._scraper_manager_ref: Optional[Any] = None
         self._api_lock = asyncio.Lock()
         self._request_gate = RequestGate()
+        # 分片预算按来源共享，不能随分集数或同时提交的任务数成倍放大。
+        self._segment_gate = RequestGate()
+        self._segment_slots = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+        self._fixed_segment_interval: float | None = None
+        self._pending_segments: dict[tuple, asyncio.Future] = {}
+        self._segment_owner = object()
         self._request_users: dict[int, int] = {}
         self._last_request_time: float = 0.0
         self._min_interval: float = 0.0
@@ -366,13 +378,115 @@ class BaseScraper(ABC):
                 if client is not self.client:
                     await client.aclose()
 
+    async def _shared_segment(self, key: tuple, fetch: Callable[[], Awaitable[Any]]) -> Any:
+        """只合并已获下载许可的同源在途分片；结果只读，不跨请求缓存。"""
+        while (pending := self._pending_segments.get(key)) is not None:
+            try:
+                return await wait_shared_segment(pending)
+            except asyncio.CancelledError:
+                # 等待者取消不能影响其他人；发起者取消后，由仍在下载的调用方接手。
+                if not pending.cancelled() or asyncio.current_task().cancelling():
+                    raise
+
+        pending = self._pending_segments[key] = asyncio.get_running_loop().create_future()
+        try:
+            result = await fetch()
+            pending.set_result(result)
+            return result
+        except Exception as exc:
+            pending.set_exception(exc)
+            pending.exception()  # 没有等待者时也消费异常，避免事件循环重复告警。
+            raise
+        finally:
+            self._pending_segments.pop(key, None)
+            if not pending.done():
+                pending.cancel()
+
+    async def _cached_segment(
+        self, key: tuple, fetch: Callable[[], Awaitable[Any]], *, cacheable: Callable[[Any], bool] = bool,
+    ) -> Any:
+        """已获许可的下载共用预算；强刷不等待更早的普通请求。"""
+        service = get_cache_service()
+        cache = service.segments if service is not None else None
+        identity = (self._segment_owner, key)
+        force = segment_cache_bypassed()
+        fresh_key = ('refresh', key)
+        if fresh_key in self._pending_segments:
+            force = True
+        if cache is not None and not force:
+            raw = cache.get(identity)
+            if raw is not None:
+                return await run_compute(decode_segment, raw)
+
+        original = None
+
+        async def load() -> tuple[bytes | None, Any]:
+            nonlocal original
+            writer = object()
+            if cache is not None:
+                cache.pop(identity)
+                cache.writers[identity] = writer
+            try:
+                original = await fetch()
+                if cache is not None and cacheable(original):
+                    raw = await run_compute(encode_segment, original)
+                    if raw is not None and cache.writers.get(identity) is writer:
+                        cache.put(identity, raw)
+                    if raw is not None:
+                        return raw, None
+                return None, original
+            finally:
+                if cache is not None and cache.writers.get(identity) is writer:
+                    cache.writers.pop(identity)
+
+        request_key = fresh_key if force else ('normal', key)
+        snapshot, result = await self._shared_segment(request_key, load)
+        # 去重、排序等后处理可能原地修改弹幕，等待者不能与发起者共用可变对象。
+        if snapshot is not None:
+            return original if original is not None else await run_compute(decode_segment, snapshot)
+        if original is None and isinstance(result, (dict, list)):
+            return await run_compute(deepcopy, result)
+        return result
+
+    def _clear_segment_cache(self) -> None:
+        service = get_cache_service()
+        if service is not None:
+            service.segments.clear(self._segment_owner)
+
+    async def _configure_segments(self) -> None:
+        """每集只读取一次间隔；已保存的数值始终优先于自动提速。"""
+        raw = await self.config_service.get(f'{self.provider_name}_segment_interval', 'auto')
+        try:
+            seconds = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            seconds = 0
+        self._fixed_segment_interval = seconds if 0.05 <= seconds <= 5 else None
+
+    async def _send_segment(self, method: str, url: str, *, initial: float, **kwargs: Any) -> httpx.Response:
+        """独立调度弹幕分片；重试、解析和通道选择仍由来源决定。"""
+        gate = self._segment_gate
+        async with self._segment_slots:
+            interval = self._fixed_segment_interval or gate.segment_interval(initial)
+            async with self._paced_client(gate, interval) as client:
+                try:
+                    response = await client.request(method, url, **kwargs)
+                except httpx.RequestError:
+                    gate.record_segment(False)
+                    raise
+                gate.record_segment(200 <= response.status_code < 300)
+                self._record_rate_limit(response)
+                return response
+
     async def _wait_request_start(self) -> None:
         """按来源共享单调时钟，只控制发起时刻，不占用响应等待时间。"""
         await self._request_gate.wait(self._min_interval)
 
     def _record_rate_limit(self, response: httpx.Response) -> None:
         """仅影响后续调度，不重放已发送的请求。"""
-        if response.status_code == 429:
+        if response.status_code in (429, 503) and self._uses_segment_gate:
+            for gate in (self._request_gate, self._segment_gate):
+                gate.defer(response.headers.get('Retry-After'), 2.0, recovery=120)
+        elif response.status_code == 429:
             self._request_gate.defer(response.headers.get('Retry-After'), 2.0)
 
     async def _request_with_rate_limit(

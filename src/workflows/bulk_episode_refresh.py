@@ -8,6 +8,7 @@ from src.rate_limiter import RateLimitExceededError
 from src.schemas.import_schemas import ImportCounts
 from src.services.service_container import get_database_service
 from src.utils.danmaku.progress import BatchProgress, progress_range
+from src.utils.danmaku.segment_cache import bypass_segment_cache
 from src.utils.diagnostics.task_exceptions import DanmakuLocked
 from src.workflows.danmaku_import import save_danmaku_for_episode
 from src.workflows.episode_download import iter_episode_batches
@@ -46,7 +47,9 @@ async def iter_bulk_refresh(
         while provider not in limited:
             try:
                 await rate_limiter.check(provider)
-                comments = await scraper.get_comments(provider_id, pool='global', progress_callback=download)
+                # 批量刷新由用户主动发起，每次重试也必须向源站请求新分片。
+                with bypass_segment_cache():
+                    comments = await scraper.get_comments(provider_id, pool='global', progress_callback=download)
                 await download(100, '下载结束，等待处理')
                 return index, comments or []
             except RateLimitExceededError as exc:

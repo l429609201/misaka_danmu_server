@@ -354,12 +354,12 @@ async def refresh_episode(
     task_id, _ = await task_manager.submit_task(
         task_manager.build_task_coro_factory(
             "refresh_episode", episodeId=episodeId, manager=manager,
-            rate_limiter=rate_limiter, config_service=config_service,
+            rate_limiter=rate_limiter, config_service=config_service, force_refresh=True,
         ),
         f"外部API刷新分集: {info['episodeTitle']} [{info.get('providerName', '?')}] (mediaId={info.get('mediaId', '?')})",
         unique_key=unique_key,
         task_type="refresh_episode",
-        task_parameters={"episodeId": episodeId}
+        task_parameters={"episodeId": episodeId, "force_refresh": True}
     )
     return {"message": "刷新分集任务已提交", "taskId": task_id}
 

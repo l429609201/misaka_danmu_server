@@ -54,6 +54,7 @@ async def full_refresh_task(sourceId: int, session: AsyncSession, scraper_manage
 async def refresh_episode_task(
     episodeId: int, session: AsyncSession, manager: ScraperManager, rate_limiter: RateLimiter,
     progress_callback: Callable, config_service: Any = None, *, unlock_version: int | None = None,
+    force_refresh: bool = False,
 ) -> None:
     """后台任务：刷新单个分集的弹幕"""
     profiler = TaskProfiler(FLOW_SINGLE_REFRESH)
@@ -62,7 +63,7 @@ async def refresh_episode_task(
         # 单集刷新策略统一由 Workflow 承担，任务仅记录完成信号。
         message = await refresh_one_episode(
             episodeId, manager, rate_limiter, progress_callback, config_service, profiler,
-            unlock_version=unlock_version,
+            unlock_version=unlock_version, force_refresh=force_refresh,
         )
         raise TaskSuccess(message)
     except DanmakuLocked:

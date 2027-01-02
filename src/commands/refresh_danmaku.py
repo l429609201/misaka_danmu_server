@@ -444,7 +444,7 @@ class RefreshDanmakuCommand(CommandHandler):
                 task_manager.build_task_coro_factory(
                     "refresh_episode", episodeId=episode_id,
                     manager=scraper_manager, rate_limiter=rate_limiter,
-                    config_service=config_service,
+                    config_service=config_service, force_refresh=True,
                 ),
                 f"指令刷新: {anime_title} - {episode_title}",
                 unique_key=unique_key

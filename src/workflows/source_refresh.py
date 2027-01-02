@@ -48,7 +48,7 @@ async def refresh_stored_source(
                                     episodeId=provider_id or '', url=url or '')
                 for _, index, provider_id, title, url in episodes]
     async for position, comments in iter_episode_comments(
-        scraper, requests, rate_limiter, progress_callback, wait_all_limits=True,
+        scraper, requests, rate_limiter, progress_callback, wait_all_limits=True, force_refresh=True,
     ):
         episode_id, index, *_ = episodes[position]
         try:

@@ -37,6 +37,7 @@ from src.core.cache import (
 )
 from src.core.config import CacheConfig
 from src.db.cache import DatabaseBackend
+from src.utils.danmaku.segment_cache import SegmentCache
 from src.utils.dandan.serialization import convert_to_serializable, fix_bangumi_mapping
 
 logger = logging.getLogger(__name__)
@@ -71,6 +72,8 @@ class CacheService:
             database: 数据库驱动（database 模式的主驱动，hybrid 模式的 L2）
         """
         self._backend_type = backend_type
+        # 下载窗口不写入 Redis、数据库或混合模式的后台持久化队列。
+        self.segments = SegmentCache()
         self._memory = memory
         self._redis = redis
         self._database = database
@@ -186,6 +189,8 @@ class CacheService:
 
     async def clear(self, region: Optional[str] = None) -> int:
         """清除缓存，指定 region 只清该区域，否则全清。返回清除数量。"""
+        if region is None:
+            self.segments.clear()
         if not self.is_hybrid:
             return await self._primary.clear(region=region)
         mem_count = await self._memory.clear(region=region)
@@ -307,6 +312,7 @@ class CacheService:
 
     async def close(self) -> None:
         """关闭底层驱动连接（主要针对 Redis）。"""
+        self.segments.clear()
         for driver in (self._memory, self._redis, self._database):
             if driver is None:
                 continue

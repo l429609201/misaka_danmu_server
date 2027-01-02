@@ -14,6 +14,18 @@ class RequestGate:
         self._last = float('-inf')
         self._blocked_until = 0.0
         self._slow_until = 0.0
+        self._successes = 0
+
+    def segment_interval(self, initial: float) -> float:
+        """同一来源每成功八片提速一档，自动档最多每秒十次。"""
+        return max(0.1, initial - 0.1 * (self._successes // 8))
+
+    def record_segment(self, success: bool) -> None:
+        """失败后重新预热，冷却期间的在途成功响应不计入提速。"""
+        if not success:
+            self._successes = 0
+        elif time.monotonic() >= self._slow_until:
+            self._successes = min(16, self._successes + 1)
 
     async def wait(self, interval: float) -> None:
         """仅在发起前等待，不把响应耗时叠加到下一次间隔。"""
@@ -41,5 +53,6 @@ class RequestGate:
             except (TypeError, ValueError, OverflowError, OSError):
                 pass
         self._blocked_until = max(self._blocked_until, time.monotonic() + delay)
+        self._successes = 0
         if recovery:
             self._slow_until = max(self._slow_until, self._blocked_until + recovery)

@@ -76,6 +76,19 @@ _pool: ContextVar[_Pipeline | None] = ContextVar('comment_segment_pool', default
 _lease: ContextVar[_Lease | None] = ContextVar('segment_lease', default=None)
 
 
+async def wait_shared_segment(pending: asyncio.Future[_V]) -> _V:
+    """等待相同分片时归还网络槽，避免发起者解析完毕后无法重新取得名额。"""
+    lease = _lease.get()
+    if lease is None or not lease.held:
+        return await asyncio.shield(pending)
+    lease.release()
+    try:
+        return await asyncio.shield(pending)
+    finally:
+        if not asyncio.current_task().cancelling():
+            await lease.acquire()
+
+
 @asynccontextmanager
 async def parsing_payload(data: Any) -> AsyncIterator[None]:
     """响应就绪后才交接。解析队列满时保留网络槽，向上游施加背压。"""

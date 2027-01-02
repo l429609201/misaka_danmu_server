@@ -149,6 +149,7 @@ async def refresh_single_episode(
     task_coro = task_manager.build_task_coro_factory(
         "refresh_episode", episodeId=episodeId, manager=scraper_manager, rate_limiter=rate_limiter,
         config_service=config_service, unlock_version=lockVersion if unlockAndRefresh else None,
+        force_refresh=True,
     )
     # 传入 unique_key，使任务完成后 _determine_event_type 能正确归类为 refresh 通知。
     # 否则空 unique_key 会导致通知事件类型判定为 None，刷新完成后不发任何通知。
