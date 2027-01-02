@@ -6,7 +6,7 @@
  */
 import { useCallback, useRef } from 'react'
 import Cookies from 'js-cookie'
-import { fetchEventSource } from '@microsoft/fetch-event-source'
+import { fetchEventSource } from 'fetch-sse-kit'
 import { useTranslation } from 'react-i18next'
 import { AssistantDisplaySanitizer, safeMessageContent, sanitizeAssistantText } from './assistantDisplaySanitizer'
 

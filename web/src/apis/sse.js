@@ -1,4 +1,4 @@
-import { fetchEventSource } from '@microsoft/fetch-event-source'
+import { fetchEventSource } from 'fetch-sse-kit'
 import Cookies from 'js-cookie'
 
 /** 请求时读取最新会话；无令牌时由后端判断白名单，不发送空 Bearer。 */

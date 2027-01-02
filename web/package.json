@@ -18,7 +18,7 @@
     "@dnd-kit/sortable": "^10.0.0",
     "@dnd-kit/utilities": "^3.2.2",
     "@floating-ui/react": "^0.27.16",
-    "@microsoft/fetch-event-source": "^2.0.1",
+    "fetch-sse-kit": "^0.1.0",
     "@tailwindcss/vite": "^4.0.0",
     "antd": "^5.26.7",
     "axios": "^1.11.0",
